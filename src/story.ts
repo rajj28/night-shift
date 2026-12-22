@@ -442,19 +442,19 @@ export function resolveRunId(events: LedgerEvent[], runDir: string): string {
 }
 
 export const RULE_MEANINGS: Record<string, string> = {
-  S2259: "a value that could be null or undefined is no longer used without a check",
+  S2259: "a value that SonarQube flagged as possibly null or undefined is now checked before use",
   S2871: "a sort now says how to compare, instead of sorting everything as text",
-  S3403: "a strict comparison between two different types, which can never be equal, was corrected",
-  S3923: "an if/else whose branches all did the same thing was cleaned up",
+  S3403: "a strict comparison that SonarQube flagged as always having the same result was rewritten",
+  S3923: "an if/else that SonarQube flagged as having identical branches was simplified",
   S5850: "a regular expression with ^ or $ and | now groups its parts explicitly",
-  S6861: "the module no longer exports a variable that can be reassigned",
-  S7737: "a default parameter no longer relies on an object literal that is dropped as soon as the caller passes one option",
+  S6861: "an exported variable is now declared with const instead of let or var",
+  S7737: "a default parameter no longer uses an object literal",
   S7767: "number truncation now uses Math.trunc instead of a bit trick",
   S7773: "number helpers now come from Number (Number.parseInt, Number.isNaN) instead of the old globals",
-  S930: "a call no longer passes arguments the function does not take",
-  S2310: "a loop counter is no longer changed inside the loop body",
-  S6324: "a regular expression no longer contains raw control characters",
-  S8786: "a regular expression that could become very slow on long input was rewritten"
+  S930: "arguments SonarQube flagged as extra were removed from a call",
+  S2310: "a loop that SonarQube flagged as changing its counter inside the body was rewritten",
+  S6324: "a regular expression that SonarQube flagged as containing raw control characters was rewritten",
+  S8786: "a regular expression that SonarQube flagged as possibly slow on long input was rewritten"
 };
 
 export function ruleMeaning(rule: string): string | null {
