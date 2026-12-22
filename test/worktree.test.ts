@@ -1,13 +1,21 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createWorkspace } from "../src/worktree.ts";
+import { childEnv, createWorkspace, RefusedError } from "../src/worktree.ts";
 import type { Config, Item } from "../src/types.ts";
 
 const dirs: string[] = [];
-const envNames = ["PATH", "GIT_ARG_LOG", "GITHUB_TOKEN_FILE"] as const;
+const envNames = [
+  "PATH",
+  "GIT_ARG_LOG",
+  "GITHUB_TOKEN_FILE",
+  "SONAR_TOKEN_FILE",
+  "SARVAM_KEY_FILE",
+  "GITHUB_TOKEN",
+  "TIRION_API_KEY"
+] as const;
 const savedEnv = new Map<string, string | undefined>();
 
 function tempDir(): string {
@@ -28,7 +36,12 @@ function installGitWrapper(root: string): void {
 if [ -n "$GIT_ARG_LOG" ]; then
   printf '%s\\n' "$*" >> "$GIT_ARG_LOG"
 fi
-if [ "$1" = "push" ]; then
+is_push=0
+for arg in "$@"; do
+  if [ "$arg" = "push" ]; then is_push=1; break; fi
+done
+if [ "$is_push" = "1" ]; then
+  while [ "$1" != "push" ]; do shift; done
   shift
   remote=""
   refspec=""
@@ -224,6 +237,7 @@ describe("createWorkspace", () => {
     const item = makeItem();
     const ws = await workspace.prepare(item);
     writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
 
     const first = await workspace.commit(item, "Fix unused variable");
     expect(first.committed).toBe(true);
@@ -243,6 +257,7 @@ describe("createWorkspace", () => {
     const item = makeItem();
     const ws = await workspace.prepare(item);
     writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
     const commit = await workspace.commit(item, "Fix");
 
     const first = await workspace.push(item);
@@ -261,6 +276,7 @@ describe("createWorkspace", () => {
     const item = makeItem();
     const ws = await workspace.prepare(item);
     writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
     await workspace.commit(item, "Fix");
 
     const token = "ghp_supersecrettoken123";
@@ -295,6 +311,7 @@ describe("createWorkspace", () => {
     const item = makeItem();
     const first = await workspace.prepare(item);
     writeFileSync(join(first.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
     await workspace.commit(item, "Fix");
     await workspace.cleanup(item);
 
@@ -412,6 +429,8 @@ describe("createWorkspace", () => {
     const second = await workspace.prepare(item);
     expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
     writeFileSync(join(gitDir, "index.lock"), "");
+    await workspace.diff(item);
+    writeFileSync(join(gitDir, "index.lock"), "");
     const commit = await workspace.commit(item, "Fix");
     expect(commit.committed).toBe(true);
     expect(gitSync(second.path, ["show", "HEAD:file.txt"])).toBe("changed\n");
@@ -457,5 +476,154 @@ describe("createWorkspace", () => {
     expect(existsSync(join(ws.path, "file.txt"))).toBe(true);
     expect(existsSync(join(ws.path, "many", "file-0.txt"))).toBe(true);
     expect((await workspace.diff(item)).trim()).toBe("");
+  });
+
+  it("refuses to commit files changed after the guard", async () => {
+    const { root, repo, remote } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    const base = gitSync(repo, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim();
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
+    writeFileSync(join(ws.path, "new.txt"), "new\n");
+    writeFileSync(join(ws.path, "file.txt"), "changed again\n");
+
+    await expect(workspace.commit(item, "Fix")).rejects.toThrow(RefusedError);
+    await expect(workspace.commit(item, "Fix")).rejects.toThrow(/new\.txt/);
+    await expect(workspace.commit(item, "Fix")).rejects.toThrow(/file\.txt/);
+    expect(gitSync(repo, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim()).toBe(base);
+    expect(gitSync(remote, ["branch", "--list", "night-shift/rule-file"]).trim()).toBe("");
+  });
+
+  it("never runs pre-commit, pre-push or post-checkout hooks", async () => {
+    const { root, repo } = setupRepo();
+    const marker = join(root, "hook-ran");
+    const hooksDir = join(repo, ".git", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    for (const hook of ["pre-commit", "pre-push", "post-checkout"]) {
+      const path = join(hooksDir, hook);
+      writeFileSync(path, `#!/bin/sh\ntouch '${marker}'\n`);
+      chmodSync(path, 0o755);
+    }
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
+    await workspace.commit(item, "Fix");
+    await workspace.push(item);
+
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("hides secret env vars from run() and keeps PATH and HOME in childEnv", async () => {
+    const { root, repo } = setupRepo();
+    process.env.GITHUB_TOKEN_FILE = "/tmp/github-token";
+    process.env.SONAR_TOKEN_FILE = "/tmp/sonar-token";
+    process.env.SARVAM_KEY_FILE = "/tmp/sarvam-key";
+    process.env.GITHUB_TOKEN = "ghp_secret";
+    process.env.TIRION_API_KEY = "kept";
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    await workspace.prepare(item);
+
+    const result = await workspace.run(
+      item,
+      "node -e \"console.log(Object.keys(process.env).join(' '))\"",
+      5000
+    );
+    expect(result.exitCode).toBe(0);
+    const names = result.stdout.trim().split(/\s+/);
+    expect(names).not.toContain("GITHUB_TOKEN_FILE");
+    expect(names).not.toContain("SONAR_TOKEN_FILE");
+    expect(names).not.toContain("SARVAM_KEY_FILE");
+    expect(names).not.toContain("GITHUB_TOKEN");
+    expect(names).toContain("PATH");
+    expect(names).toContain("HOME");
+
+    const env = childEnv();
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(env.HOME).toBe(process.env.HOME);
+    expect(env.TIRION_API_KEY).toBeUndefined();
+    expect(childEnv({ keepTirion: true }).TIRION_API_KEY).toBe("kept");
+  });
+
+  it("ignores commits made inside the worktree and pins the base commit", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    const base = gitSync(repo, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim();
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    gitSync(ws.path, ["add", "."]);
+    gitSync(ws.path, ["commit", "-m", "coder commit"]);
+    gitSync(ws.path, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+
+    const diff = await workspace.diff(item);
+    expect(diff).toContain("changed");
+    const commit = await workspace.commit(item, "Fix");
+    const parents = gitSync(repo, ["rev-list", "--parents", "-n", "1", commit.sha]).trim().split(" ");
+    expect(parents).toEqual([commit.sha, base]);
+  });
+
+  it("removes ignored node_modules after diff but keeps a symlink target outside", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, ".git", "info"), { recursive: true });
+    writeFileSync(join(repo, ".git", "info", "exclude"), "node_modules\n");
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    mkdirSync(join(ws.path, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(ws.path, "node_modules", ".bin", "x"), "#!/bin/sh\n");
+    gitSync(ws.path, ["add", "-f", "node_modules/.bin/x"]);
+
+    await workspace.diff(item);
+    expect(existsSync(join(ws.path, "node_modules", ".bin", "x"))).toBe(false);
+
+    const outside = join(root, "outside", "node_modules", ".bin");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "y"), "keep\n");
+    symlinkSync(join(root, "outside", "node_modules"), join(ws.path, "node_modules"));
+    await workspace.diff(item);
+    expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
+    expect(readFileSync(join(outside, "y"), "utf8")).toBe("keep\n");
+  });
+
+  it("refuses commit without diff and stacks a second commit on the first", async () => {
+    const { root, repo, remote } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "one\n");
+    await expect(workspace.commit(item, "Fix")).rejects.toThrow(RefusedError);
+
+    await workspace.diff(item);
+    const first = await workspace.commit(item, "First");
+    expect(first.committed).toBe(true);
+    const firstPush = await workspace.push(item);
+    expect(firstPush.pushed).toBe(true);
+
+    writeFileSync(join(ws.path, "file.txt"), "two\n");
+    await workspace.diff(item);
+    const second = await workspace.commit(item, "Second");
+    expect(second.committed).toBe(true);
+    expect(gitSync(repo, ["rev-parse", `${second.sha}^`]).trim()).toBe(first.sha);
+    const secondPush = await workspace.push(item);
+    expect(secondPush.pushed).toBe(true);
+    expect(gitSync(remote, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim()).toBe(second.sha);
+  });
+
+  it("reads a gitdir file with a long whitespace run quickly", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    const gitDir = gitSync(ws.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    writeFileSync(join(ws.path, ".git"), `gitdir:${" ".repeat(50_000)}${gitDir}\n`);
+    const started = Date.now();
+    const diff = await workspace.diff(item);
+    expect(diff.trim()).toBe("");
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

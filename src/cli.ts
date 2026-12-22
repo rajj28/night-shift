@@ -10,6 +10,7 @@ import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
+import { superviseNight } from "./night.ts";
 import { writeMorningReport } from "./report.ts";
 import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
@@ -124,6 +125,8 @@ interface ParsedArgs {
   integrationsPath: string | undefined;
   dryRun: boolean;
   once: boolean;
+  continueOnly: boolean;
+  afterExit: number | undefined;
   json: boolean;
   help: boolean;
 }
@@ -425,6 +428,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     integrationsPath: undefined,
     dryRun: false,
     once: false,
+    continueOnly: false,
+    afterExit: undefined,
     json: false,
     help: false
   };
@@ -448,6 +453,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       parsed.once = true;
       continue;
     }
+    if (arg === "--continue") {
+      parsed.continueOnly = true;
+      continue;
+    }
     if (
       arg === "--config" ||
       arg === "--run-id" ||
@@ -455,7 +464,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       arg === "--shift-config" ||
       arg === "--shift-id" ||
       arg === "--keys" ||
-      arg === "--integrations"
+      arg === "--integrations" ||
+      arg === "--after-exit"
     ) {
       const value = argv[index + 1];
       index += 1;
@@ -466,6 +476,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       else if (arg === "--shift-id") parsed.shiftId = value;
       else if (arg === "--keys") parsed.keysDir = value;
       else if (arg === "--integrations") parsed.integrationsPath = value;
+      else if (arg === "--after-exit") parsed.afterExit = parseAfterExit(value);
       else parsed.maxItems = parseMaxItems(value);
       continue;
     }
@@ -497,6 +508,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       parsed.integrationsPath = arg.slice("--integrations=".length);
       continue;
     }
+    if (arg.startsWith("--after-exit=")) {
+      parsed.afterExit = parseAfterExit(arg.slice("--after-exit=".length));
+      continue;
+    }
     if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
     positional.push(arg);
   }
@@ -513,6 +528,14 @@ function parseMaxItems(value: string): number {
   return parsed;
 }
 
+function parseAfterExit(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`--after-exit must be a non-negative integer, got ${value}`);
+  }
+  return parsed;
+}
+
 function usage(): string {
   return [
     "Usage: node src/cli.ts <command> [options]",
@@ -521,6 +544,8 @@ function usage(): string {
     "  run [--max-items N] [--run-id ID]   Start a night or resume an interrupted one",
     "  resume [RUN_ID] [--max-items N]     Resume an interrupted run",
     "  shift [--shift-id ID]               Run every target in shift.json in order",
+    "  night [--shift-id ID] [--shift-config PATH] [--continue] [--after-exit N]",
+    "                                      Supervise a night and restart the crew when it dies",
     "  check                               Preflight every target of the shift",
     "  status [RUN_ID]                     Show the current run and queue status",
     "  stop                                Write the STOP file in the state directory",
@@ -536,6 +561,8 @@ function usage(): string {
     "  --integrations FILE                 Integrations JSON file",
     "  --dry-run                           Print what would be sent, without sending",
     "  --once                              Run a single pass and exit",
+    "  --continue                          Continue only an unfinished night",
+    "  --after-exit N                      Exit code of the previous session (started by script)",
     "  --json                              Print JSON where supported"
   ].join("\n");
 }
@@ -621,6 +648,14 @@ export async function main(argv: string[]): Promise<number> {
         else printShiftResult(result);
         return 0;
       }
+      case "night": {
+        return await superviseNight({
+          shiftConfigPath: parsed.shiftConfigPath,
+          shiftId: parsed.shiftId,
+          continueOnly: parsed.continueOnly,
+          afterExit: parsed.afterExit
+        });
+      }
       case "check": {
         const summary = await check({ shiftConfigPath: parsed.shiftConfigPath });
         for (const result of summary.results) {
@@ -693,7 +728,10 @@ export async function main(argv: string[]): Promise<number> {
 
 const entry = process.argv[1];
 if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2)).then((code) => {
-    process.exitCode = code;
-  });
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

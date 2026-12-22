@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
+import { compareStrings, heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
 import type { Config, Item, SonarIssue } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -316,5 +316,41 @@ describe("issuesToItems", () => {
       "javascript-s7773-src-lib-b-js",
       "javascript-s6861-src-lib-b-js"
     ]);
+  });
+
+  it("slugifies normal, edge and 50,000-character hostile names deterministically", () => {
+    const normal = issuesToItems([issue("k1", "javascript:S7773", "src/lib/a.js")], config());
+    expect(normal[0]?.id).toBe("javascript-s7773-src-lib-a-js");
+    const edge = issuesToItems([issue("k2", "javascript:S7773", "src/lib/---a.js---")], config());
+    expect(edge[0]?.id).toBe("javascript-s7773-src-lib-a-js");
+    const hostileFile = `src/lib/${"-".repeat(50_000)}a${"-".repeat(50_000)}`;
+    const started = Date.now();
+    const hostile = issuesToItems([issue("k3", "javascript:S7773", hostileFile)], config());
+    expect(hostile[0]?.id).toBe("javascript-s7773-src-lib-a");
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+
+  it("sorts files by code units, not locale", () => {
+    const items = issuesToItems(
+      [
+        issue("k1", "javascript:S7773", "src/lib/B.js"),
+        issue("k2", "javascript:S7773", "src/lib/a.js"),
+        issue("k3", "javascript:S7773", "src/lib/A.js")
+      ],
+      config()
+    );
+    expect(items.map((entry) => entry.file)).toEqual(["src/lib/A.js", "src/lib/B.js", "src/lib/a.js"]);
+  });
+});
+
+describe("compareStrings", () => {
+  it("orders by code units and handles equal and hostile strings", () => {
+    expect(["b", "A", "a"].sort(compareStrings)).toEqual(["A", "a", "b"]);
+    expect(compareStrings("a", "a")).toBe(0);
+    expect(compareStrings("", "a")).toBe(-1);
+    const hostile = "a".repeat(50_000);
+    const started = Date.now();
+    expect(compareStrings(hostile, `${hostile}b`)).toBe(-1);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });

@@ -1,4 +1,11 @@
 import { readSecret } from "./config.ts";
+import {
+  defaultSleep,
+  requestJson,
+  stripTrailingSlashes,
+  type FetchLike,
+  type RequestOptions
+} from "./http.ts";
 import type {
   Config,
   PullRequestFindings,
@@ -6,8 +13,6 @@ import type {
   SonarIssue,
   SonarPort
 } from "./types.ts";
-
-type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 interface SonarOptions {
   fetch?: FetchLike;
@@ -48,87 +53,6 @@ interface SonarProjectStatusResponse {
   };
 }
 
-interface HttpError extends Error {
-  status: number;
-}
-
-interface RequestOptions {
-  fetch: FetchLike;
-  sleep: (ms: number) => Promise<void>;
-  retries: number;
-  baseDelayMs: number;
-  timeoutMs: number;
-}
-
-function httpError(status: number, message: string): HttpError {
-  return Object.assign(new Error(message), { status });
-}
-
-function isHttpError(error: unknown): error is HttpError {
-  return error instanceof Error && typeof (error as { status?: unknown }).status === "number";
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function retryAfterMs(response: Response): number | undefined {
-  const header = response.headers.get("retry-after");
-  if (header === null) return undefined;
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-  const date = Date.parse(header);
-  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
-  return undefined;
-}
-
-async function fetchWithTimeout(
-  fetchFn: FetchLike,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function requestJson<T>(url: string, init: RequestInit, options: RequestOptions): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= options.retries; attempt += 1) {
-    try {
-      const response = await fetchWithTimeout(options.fetch, url, init, options.timeoutMs);
-      if (response.status === 429 || response.status >= 500) {
-        const body = await response.text().catch(() => "");
-        if (attempt < options.retries) {
-          const delay = retryAfterMs(response) ?? options.baseDelayMs * 2 ** attempt;
-          await options.sleep(delay);
-          continue;
-        }
-        throw httpError(response.status, `HTTP ${response.status} for ${url}: ${body}`);
-      }
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw httpError(response.status, `HTTP ${response.status} for ${url}: ${body}`);
-      }
-      return (await response.json()) as T;
-    } catch (error) {
-      if (isHttpError(error)) throw error;
-      lastError = error;
-      if (attempt < options.retries) {
-        await options.sleep(options.baseDelayMs * 2 ** attempt);
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
 /** Create the SonarCloud port for the configured project. */
 export function createSonar(config: Config, options: SonarOptions = {}): SonarPort {
   const fetchFn = options.fetch ?? globalThis.fetch;
@@ -144,7 +68,7 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
     ...requestOptions,
     retries: Math.min(requestOptions.retries, 1)
   };
-  const baseUrl = config.sonar.hostUrl.replace(/\/+$/, "");
+  const baseUrl = stripTrailingSlashes(config.sonar.hostUrl);
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/json"

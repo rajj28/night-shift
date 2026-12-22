@@ -12,6 +12,7 @@ import {
   loadShiftConfig,
   reportShift,
   runShift,
+  satisfiesComparator,
   shiftStatus,
   stopShift
 } from "../src/shift.ts";
@@ -1579,5 +1580,25 @@ describe("checkShift", () => {
     expect(tirion?.ok).toBe(false);
     expect(tirion?.detail).toContain("[redacted]");
     expect(tirion?.detail).not.toContain(secret);
+  });
+});
+
+describe("satisfiesComparator", () => {
+  const version = { major: 22, minor: 18, patch: 0 };
+
+  it("handles normal and edge comparator inputs", () => {
+    expect(satisfiesComparator(version, ">=22.18")).toBe(true);
+    expect(satisfiesComparator(version, ">=22.18.0")).toBe(true);
+    expect(satisfiesComparator(version, ">=22.19.0")).toBe(false);
+    expect(satisfiesComparator(version, ">=")).toBe(true);
+    expect(satisfiesComparator(version, ">= \n 22.18.0")).toBe(true);
+    expect(satisfiesComparator(version, "22.18.0\nx")).toBe(false);
+  });
+
+  it("handles a 50,000-character hostile input quickly", () => {
+    const hostile = `>=${' '.repeat(50_000)}x\ny`;
+    const started = Date.now();
+    expect(satisfiesComparator(version, hostile)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });

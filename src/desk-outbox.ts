@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ServiceName } from "./integrations.ts";
-import { appendLine } from "./store.ts";
 
 export interface Attempt {
   id: string;
@@ -164,6 +164,17 @@ function createOutbox(write: (line: string) => void, now: () => Date, lines: str
   };
 }
 
+function appendRaw(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, "a");
+  try {
+    writeSync(fd, text);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Open the file-backed outbox, reading existing records without writing. */
 export function openOutbox(path: string, now: () => Date = () => new Date()): Outbox {
   let text = "";
@@ -175,10 +186,10 @@ export function openOutbox(path: string, now: () => Date = () => new Date()): Ou
   let needsNewline = exists && text.length > 0 && !text.endsWith("\n");
   const write = (line: string): void => {
     if (needsNewline) {
-      appendLine(path, `\n${line}`);
+      appendRaw(path, `\n${line}\n`);
       needsNewline = false;
     } else {
-      appendLine(path, line);
+      appendRaw(path, `${line}\n`);
     }
   };
   return createOutbox(write, now, text.split("\n"));

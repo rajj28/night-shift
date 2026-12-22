@@ -11,7 +11,7 @@ import {
   writeSync
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isSameProcess, processIdentity } from "./process-id.ts";
+import { isSameProcess, processIdentity, type ProcessIdentity } from "./process-id.ts";
 
 export interface StateLock {
   release(): void;
@@ -118,6 +118,14 @@ function releaseLock(lockPath: string, token: string): void {
   } catch {
     // release never throws
   }
+}
+
+/** Return the live owner of the state lock, or null when there is none. */
+export function stateLockOwner(stateDir: string): ProcessIdentity | null {
+  const record = readLockRecord(join(stateDir, "lock.json"));
+  if (record === null) return null;
+  if (!isSameProcess(record)) return null;
+  return { pid: record.pid, startTime: record.startTime, bootId: record.bootId };
 }
 
 /** Take the state-directory lock, taking over a stale lock when its owner is gone. */

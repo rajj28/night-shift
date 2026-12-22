@@ -290,6 +290,7 @@ export async function runDesk(options: DeskOptions = {}): Promise<number> {
             }
             if (found === "unknown" && !refusedBySlack.has(note.id)) {
               sayOnce(`unknown:${note.id}`, `Could not check whether ${note.id} was already posted; leaving it.`);
+              pending = true;
               continue;
             }
           }

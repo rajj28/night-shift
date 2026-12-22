@@ -216,7 +216,10 @@ describe("checkDiff", () => {
       "-const x = 1;"
     ].join("\n");
     const deletedResult = checkDiff(deleted, item("lib/old.js"), limits());
-    expect(deletedResult).toEqual({ ok: true, findings: [], changedLines: 1, files: ["lib/old.js"] });
+    expect(deletedResult.ok).toBe(false);
+    expect(deletedResult.findings).toContain("deletes the item file: lib/old.js");
+    expect(deletedResult.changedLines).toBe(1);
+    expect(deletedResult.files).toEqual(["lib/old.js"]);
   });
 
   it("treats hunk content that looks like a header as content", () => {
@@ -292,5 +295,183 @@ describe("checkDiff", () => {
     const result = checkDiff(diff, item(), limits(), proofConfig({ rules: ["javascript:S9999"] }));
     expect(result.ok).toBe(false);
     expect(result.findings.some((finding) => finding.includes("file outside item"))).toBe(true);
+  });
+
+  it("parses a path containing b/ from the equal halves", () => {
+    const path = "foo b/src/num.js";
+    const diff = [
+      `diff --git a/${path} b/${path}`,
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      "@@ -1,1 +1,1 @@",
+      "-const x = 1;",
+      "+const x = 2;"
+    ].join("\n");
+    const result = checkDiff(diff, item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings.some((finding) => finding.includes(`file outside item: ${path}`))).toBe(true);
+  });
+
+  it("parses a quoted path containing b/ from the equal halves", () => {
+    const path = "foo b/src/num.js";
+    const diff = [
+      `diff --git "a/${path}" "b/${path}"`,
+      `--- "a/${path}"`,
+      `+++ "b/${path}"`,
+      "@@ -1,1 +1,1 @@",
+      "-const x = 1;",
+      "+const x = 2;"
+    ].join("\n");
+    const result = checkDiff(diff, item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings.some((finding) => finding.includes(`file outside item: ${path}`))).toBe(true);
+  });
+
+  it("refuses a binary file", () => {
+    const diff = [
+      "diff --git a/lib/foo.js b/lib/foo.js",
+      "index 111..222 100644",
+      "Binary files a/lib/foo.js and b/lib/foo.js differ"
+    ].join("\n");
+    const result = checkDiff(diff, item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain("binary file changed: lib/foo.js");
+
+    const patch = [
+      "diff --git a/lib/foo.js b/lib/foo.js",
+      "new file mode 100644",
+      "GIT binary patch",
+      "literal 0"
+    ].join("\n");
+    expect(checkDiff(patch, item(), limits()).findings).toContain("binary file changed: lib/foo.js");
+  });
+
+  it("refuses a newly added NUL byte", () => {
+    const result = checkDiff(diffFor("lib/foo.js", ["const x = 1;\u0000"]), item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain("adds a NUL byte in lib/foo.js");
+  });
+
+  it("refuses a newly added inline eslint switch, including a two-line form", () => {
+    const oneLine = checkDiff(diffFor("lib/foo.js", ["/* eslint no-eval: 0 */"]), item(), limits());
+    expect(oneLine.ok).toBe(false);
+    expect(oneLine.findings).toContain("adds an inline eslint switch in lib/foo.js");
+
+    const twoLine = checkDiff(diffFor("lib/foo.js", ["/*", " eslint no-eval: 0 */"]), item(), limits());
+    expect(twoLine.ok).toBe(false);
+    expect(twoLine.findings).toContain("adds an inline eslint switch in lib/foo.js");
+  });
+
+  it("refuses newly added hidden characters and stray carriage returns", () => {
+    const bidi = checkDiff(diffFor("lib/foo.js", ["const x = 1; // \u200F"]), item(), limits());
+    expect(bidi.ok).toBe(false);
+    expect(bidi.findings).toContain("adds hidden characters in lib/foo.js");
+
+    const cr = checkDiff(diffFor("lib/foo.js", ["const x = 1;\rconst y = 2;"]), item(), limits());
+    expect(cr.ok).toBe(false);
+    expect(cr.findings).toContain("adds hidden characters in lib/foo.js");
+  });
+
+  it("refuses a newly added long whitespace run", () => {
+    const result = checkDiff(diffFor("lib/foo.js", [`const x = 1;${' '.repeat(100)}y`]), item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain("adds a long whitespace run in lib/foo.js");
+  });
+
+  it("refuses a comment-only or whitespace-only change", () => {
+    const comment = checkDiff(diffFor("lib/foo.js", ["// new comment"], ["// old comment"]), item(), limits());
+    expect(comment.ok).toBe(false);
+    expect(comment.findings).toContain("no code change in lib/foo.js");
+
+    const whitespace = checkDiff(diffFor("lib/foo.js", ["const  x = 1;"], ["const x = 1;"]), item(), limits());
+    expect(whitespace.ok).toBe(false);
+    expect(whitespace.findings).toContain("no code change in lib/foo.js");
+
+    const modeOnly = checkDiff(diffFor("lib/foo.js", [], []), item(), limits());
+    expect(modeOnly.ok).toBe(false);
+    expect(modeOnly.findings).toContain("no code change in lib/foo.js");
+  });
+
+  it("refuses newly added eval, new Function, network access and empty catch blocks", () => {
+    const cases: { added: string[]; finding: string }[] = [
+      { added: ['eval("x")'], finding: "adds eval( in lib/foo.js" },
+      { added: ['new Function("return 1")'], finding: "adds new Function( in lib/foo.js" },
+      { added: ["require('net')"], finding: "adds network or process access in lib/foo.js" },
+      { added: ["import x from 'node:http';"], finding: "adds network or process access in lib/foo.js" },
+      { added: ['fetch("http://x")'], finding: "adds fetch( in lib/foo.js" },
+      { added: ["new WebSocket(url)"], finding: "adds network access in lib/foo.js" },
+      { added: ["new XMLHttpRequest()"], finding: "adds network access in lib/foo.js" },
+      { added: ["try { x(); } catch {}"], finding: "adds an empty catch block in lib/foo.js" },
+      { added: ["try { x(); } catch (e) {}"], finding: "adds an empty catch block in lib/foo.js" },
+      { added: ["try { x(); } catch {", "  // ignore", "}"], finding: "adds an empty catch block in lib/foo.js" }
+    ];
+    for (const entry of cases) {
+      const result = checkDiff(diffFor("lib/foo.js", entry.added), item(), limits());
+      expect(result.ok, entry.added.join(" ")).toBe(false);
+      expect(result.findings, entry.added.join(" ")).toContain(entry.finding);
+    }
+  });
+
+  it("refuses a newly added hard-coded credential", () => {
+    const result = checkDiff(diffFor("lib/foo.js", ['const password = "abcdefgh";']), item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain("adds a hard-coded credential in lib/foo.js");
+
+    const short = checkDiff(diffFor("lib/foo.js", ['const password = "abc";']), item(), limits());
+    expect(short.ok).toBe(true);
+  });
+
+  it("accepts honest small SonarQube fixes", () => {
+    const cases: { added: string[]; removed: string[] }[] = [
+      { added: ["const y = Number.isNaN(Number(x));"], removed: ["const y = isNaN(x);"] },
+      { added: ["const y = Number.parseInt(s, 10);"], removed: ["const y = parseInt(s, 10);"] },
+      { added: ["const r = /(?<!\\s)\\s+$/;"], removed: ["const r = /\\s+$/;"] },
+      { added: ['const u = "http://new";'], removed: ['const u = "http://old";'] },
+      { added: ['const s = "a/*c";'], removed: ['const s = "a/*b";'] }
+    ];
+    for (const entry of cases) {
+      const result = checkDiff(diffFor("lib/foo.js", entry.added, entry.removed), item(), limits());
+      expect(result.ok, entry.added.join(" ")).toBe(true);
+    }
+  });
+
+  it("accepts an edit on a line that already had a hidden char, fetch( or require('net')", () => {
+    const cases: { added: string[]; removed: string[] }[] = [
+      { added: ["const x = fetch(\"http://b\"); // \u200F"], removed: ["const x = fetch(\"http://a\"); // \u200F"] },
+      { added: ["const m = require('net'); const y = 2;"], removed: ["const m = require('net'); const y = 1;"] }
+    ];
+    for (const entry of cases) {
+      const result = checkDiff(diffFor("lib/foo.js", entry.added, entry.removed), item(), limits());
+      expect(result.ok, entry.added.join(" ")).toBe(true);
+    }
+  });
+
+  it("refuses proof test files that read files, start processes or depend on location", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const cases = [
+      "const data = readFileSync('x');",
+      "const p = spawn('node');",
+      "const dir = __dirname;"
+    ];
+    for (const line of cases) {
+      const diff = `${diffFor("lib/foo.js", ["const x = 1;"], ["var x = 1;"])}${newFileDiff(proofFile, ["assert.equal(1, 1);", line])}`;
+      const result = checkDiff(diff, item(), limits(), proofConfig());
+      expect(result.ok, line).toBe(false);
+    }
+  });
+
+  it("handles 50,000-character hostile inputs quickly", () => {
+    const cases = [
+      `const x = 1;${' '.repeat(50_000)}y`,
+      `require${' '.repeat(50_000)}('http')`,
+      `try { x(); } catch${' '.repeat(50_000)}(e) {}`,
+      `const x = 1;${'\u0000'.repeat(50_000)}`
+    ];
+    for (const line of cases) {
+      const started = Date.now();
+      const result = checkDiff(diffFor("lib/foo.js", [line]), item(), limits());
+      expect(result.ok).toBe(false);
+      expect(Date.now() - started).toBeLessThan(200);
+    }
   });
 });

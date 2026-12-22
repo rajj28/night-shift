@@ -4,6 +4,8 @@ import { runTracked, type TrackedResult } from "./children.ts";
 import { briefSection } from "./investigator.ts";
 import { sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
+import { matchesStatusPattern } from "./http.ts";
+import { childEnv } from "./worktree.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
@@ -14,7 +16,6 @@ const NOT_COMPLETED_NOTE =
 
 const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i,
-  /\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|402|403|429|5\d\d)\b/i,
   /\b(?:401|402|403|429)\s+(?:unauthorized|payment required|forbidden|too many requests)\b/i,
   /\b5\d\d\s+(?:internal server error|bad gateway|service unavailable|gateway timeout)\b/i,
   /rate.?limit|too many requests|quota|credit|insufficient|payment required|unauthorized|forbidden|invalid api key|api key|authentication|provider|unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|socket hang up|network|connection refused|connection reset|service unavailable|overloaded|timed out|timeout/i
@@ -196,7 +197,16 @@ function usageHasTokens(usage: TirionTurnUsage | undefined): boolean {
 }
 
 function isTirionServiceText(text: string): boolean {
+  if (matchesStatusPattern(text)) return true;
   return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function isProviderRefusal(text: string): boolean {
+  if (text.trim() === "") return false;
+  const quota = /insufficient credits?|insufficient_quota|rate.?limit|quota exceeded/i.test(text);
+  if (quota) return true;
+  if (!/provider request failed/i.test(text)) return false;
+  return /\b(?:401|402|403|429|5\d\d)\b/.test(text);
 }
 
 function isSessionExistsError(parsed: TirionResultFile | null, execResult: TrackedResult): boolean {
@@ -217,20 +227,34 @@ function classifyTirionServiceProblem(
   changedFiles: string[]
 ): TirionServiceProblem | null {
   const didWork = changedFiles.length > 0 || usageHasTokens(file?.usage?.turn);
-  if (didWork) return null;
   if (file !== null) {
     if (file.outcome?.status === "completed") return null;
+    const errorText = file.error ?? "";
+    if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
+      const reason =
+        errorText.trim() !== "" ? errorText : `Tirion exited with code ${execResult.exitCode}`;
+      return { service: "tirion", reason };
+    }
+    if (didWork) return null;
     const text = file.error ?? file.final_text ?? "";
     if (isTirionServiceText(text) || execResult.timedOut) {
       return { service: "tirion", reason: text.trim() === "" ? "Tirion timed out before doing any work" : text };
     }
     return null;
   }
+  const stderr = execResult.stderr.trim();
+  if (execResult.exitCode === 75) {
+    return { service: "tirion", reason: stderr || "Tirion exited with code 75" };
+  }
+  if (isProviderRefusal(stderr)) {
+    return { service: "tirion", reason: stderr };
+  }
+  if (didWork) return null;
   if (execResult.timedOut) {
     return { service: "tirion", reason: "Tirion timed out before doing any work" };
   }
   const message =
-    execResult.stderr.trim() || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
+    stderr || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
   if (isTirionServiceText(message)) return { service: "tirion", reason: message };
   return null;
 }
@@ -267,7 +291,8 @@ interface ChangedFilesResult {
 async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> {
   const result = await runTracked("git", ["-C", workspacePath, "status", "--porcelain"], {
     cwd: workspacePath,
-    timeoutMs: GIT_STATUS_TIMEOUT_MS
+    timeoutMs: GIT_STATUS_TIMEOUT_MS,
+    env: childEnv()
   });
   if (result.exitCode !== 0) {
     const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
@@ -332,7 +357,8 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
   const runTirion = (resumeExisting: boolean): Promise<TrackedResult> =>
     runTracked("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
       cwd: dir,
-      timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS
+      timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS,
+      env: childEnv({ keepTirion: true })
     });
   let execResult = await runTirion(false);
   let parsed = parseResultFile(resultPath);

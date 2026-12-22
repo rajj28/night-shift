@@ -27,12 +27,14 @@ import type {
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
+import { stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
+import { childEnv, RefusedError } from "./worktree.ts";
 import type {
   AgentName,
   CheckRun,
@@ -269,21 +271,52 @@ function isIssueGoneError(error: unknown): boolean {
   return /not found/i.test(errorMessage(error));
 }
 
+interface OpenOutage {
+  service: string;
+  waits: number;
+  waitedMs: number;
+}
+
+function openOutage(events: LedgerEvent[]): OpenOutage | null {
+  let waits = 0;
+  let waitedMs = 0;
+  let service = "";
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.kind === "service.recovered") break;
+    if (event.kind !== "service.waiting") continue;
+    waits += 1;
+    const data = isRecord(event.data) ? event.data : {};
+    const waitMs = typeof data.waitMs === "number" && Number.isFinite(data.waitMs) ? data.waitMs : 0;
+    waitedMs += Math.max(0, waitMs);
+    if (service === "") service = stringField(data, "service") ?? "unknown";
+  }
+  if (waits === 0) return null;
+  return { service: service === "" ? "unknown" : service, waits, waitedMs };
+}
+
 function serviceWaitDelayMs(
   ledger: Ledger,
   itemId: string,
   attempt: number,
   step: StepName
 ): number {
-  const count = ledger
-    .read()
-    .filter(
-      (event) =>
-        event.kind === "service.waiting" &&
-        event.itemId === itemId &&
-        event.attempt === attempt &&
-        event.step === step
-    ).length;
+  const events = ledger.read();
+  let count = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.kind === "service.recovered") break;
+    if (
+      event.kind === "service.waiting" &&
+      event.itemId === itemId &&
+      event.attempt === attempt &&
+      event.step === step
+    ) {
+      count += 1;
+    }
+  }
   const delay = SERVICE_BACKOFF_BASE_MS * 2 ** Math.min(count, 10);
   return Math.min(delay, SERVICE_BACKOFF_MAX_MS);
 }
@@ -1012,12 +1045,19 @@ function writeReportIfPossible(config: Config, runId: string): void {
   }
 }
 
+function gitBinary(): string {
+  for (const candidate of ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error("git not found at /usr/bin/git, /usr/local/bin/git or /bin/git");
+}
+
 function gitOutput(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolveResult, reject) => {
     execFile(
-      "git",
+      gitBinary(),
       ["-C", cwd, ...args],
-      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024, env: childEnv() },
       (error, stdout, stderr) => {
         if (error === null) {
           resolveResult(String(stdout));
@@ -1370,6 +1410,19 @@ function handleWorkflowEvent(
           step
         });
       }
+      const outage = openOutage(ctx.deps.ledger.read());
+      if (outage !== null) {
+        ctx.deps.ledger.append({
+          ts: now.toISOString(),
+          runId: ctx.runId,
+          itemId: ctx.item.id,
+          attempt: ctx.attempt,
+          agent: agentName,
+          kind: "service.recovered",
+          step,
+          data: { service: outage.service, waits: outage.waits, waitedMs: outage.waitedMs }
+        });
+      }
     }
     if (stopFileExists(ctx.deps.config)) drain.abort();
     return;
@@ -1585,16 +1638,24 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
 
 async function pushStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
-  const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
-  const result = await deps.workspace.push(item);
-  return {
-    ok: true,
-    branch: result.branch,
-    sha: result.sha,
-    pushed: result.pushed,
-    committed: commit.committed,
-    commitSha: commit.sha
-  };
+  try {
+    const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
+    const result = await deps.workspace.push(item);
+    return {
+      ok: true,
+      branch: result.branch,
+      sha: result.sha,
+      pushed: result.pushed,
+      committed: commit.committed,
+      commitSha: commit.sha
+    };
+  } catch (error) {
+    if (error instanceof RefusedError) {
+      const message = errorMessage(error);
+      return { ok: false, findings: [message], error: message };
+    }
+    throw error;
+  }
 }
 
 async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
@@ -1705,7 +1766,7 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   if (pr === null) {
     return { ok: false, findings: ["pull request not found"], error: "pull request not found" };
   }
-  const gateUrl = `${deps.config.sonar.hostUrl.replace(/\/+$/, "")}/project/issues?id=${encodeURIComponent(deps.config.sonar.projectKey)}`;
+  const gateUrl = `${stripTrailingSlashes(deps.config.sonar.hostUrl)}/project/issues?id=${encodeURIComponent(deps.config.sonar.projectKey)}`;
   if (pr.merged) {
     return {
       ok: true,
@@ -2451,6 +2512,66 @@ async function finishRun(
   return result;
 }
 
+function logStartFailed(deps: CrewDeps, runId: string, error: unknown, now: () => Date): void {
+  deps.ledger.append({
+    ts: now().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "crew.start-failed",
+    data: { error: shortReason(errorMessage(error)) }
+  });
+}
+
+async function prepareTargetWithRetry(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  nightEnd: number,
+  nightNow: () => number,
+  now: () => Date
+): Promise<void> {
+  let waitMs = SERVICE_BACKOFF_BASE_MS;
+  while (true) {
+    try {
+      await prepareTarget(deps);
+      const outage = openOutage(deps.ledger.read());
+      if (outage !== null) {
+        deps.ledger.append({
+          ts: now().toISOString(),
+          runId,
+          agent: "dispatcher",
+          kind: "service.recovered",
+          data: { service: outage.service, waits: outage.waits, waitedMs: outage.waitedMs }
+        });
+      }
+      return;
+    } catch (error) {
+      const problem = classifyServiceError(error, "github");
+      if (problem === null) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      if (stopFileExists(deps.config) || nightNow() >= nightEnd) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      deps.ledger.append({
+        ts: now().toISOString(),
+        runId,
+        agent: "dispatcher",
+        kind: "service.waiting",
+        data: { service: problem.service, reason: shortReason(problem.reason), waitMs }
+      });
+      await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
+      if (stopFileExists(deps.config) || nightNow() >= nightEnd) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      waitMs = Math.min(waitMs * 2, SERVICE_BACKOFF_MAX_MS);
+    }
+  }
+}
+
 async function runNight(
   deps: CrewDeps,
   runId: string,
@@ -2459,19 +2580,6 @@ async function runNight(
   resume: boolean
 ): Promise<CrewResult> {
   const now = nowOf(deps);
-  try {
-    await prepareTarget(deps);
-  } catch (error) {
-    const message = errorMessage(error);
-    deps.ledger.append({
-      ts: now().toISOString(),
-      runId,
-      agent: "dispatcher",
-      kind: "crew.start-failed",
-      data: { error: shortReason(message) }
-    });
-    throw error;
-  }
   const shouldResume = resume || isInterrupted(deps.ledger.read());
   const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
   const nightEnd =
@@ -2482,6 +2590,7 @@ async function runNight(
   const injectedStart = now().getTime();
   const nightNow = (): number =>
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
+  await prepareTargetWithRetry(deps, runId, options, nightEnd, nightNow, now);
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
   for (const item of deps.queue.list()) {

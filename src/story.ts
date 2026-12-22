@@ -604,8 +604,14 @@ function trimPeriod(text: string): string {
   return text.endsWith(".") ? text.slice(0, -1) : text;
 }
 
+function stripTrailingDots(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === ".") end -= 1;
+  return text.slice(0, end);
+}
+
 function endWithPeriod(text: string): string {
-  const trimmed = text.trim().replace(/\.+$/, "");
+  const trimmed = stripTrailingDots(text.trim());
   if (trimmed === "") return "";
   if (/[!?]$/.test(trimmed)) return trimmed;
   return `${trimmed}.`;

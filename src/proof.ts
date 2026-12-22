@@ -93,12 +93,31 @@ const MISSING_EXPORT_PATTERNS: readonly RegExp[] = [
   /has no exported member/i,
   /is not exported from/i,
   /\bERR_EXPORT_NOT_FOUND\b/,
-  /The requested module .* does not provide an export/i
+  /The requested module [^\n]{0,300}? does not provide an export/i
 ];
 const TYPE_ERROR_PATTERNS: readonly RegExp[] = [
-  /TypeError: .* is not a function/,
-  /TypeError: .* is not a constructor/
+  /TypeError: [^\n]{0,300}? is not a function/,
+  /TypeError: [^\n]{0,300}? is not a constructor/
 ];
+
+const PROOF_FILE_READ = /\b(?:readFile|readFileSync|createReadStream|readdir|readdirSync|openSync|readSync)\b/;
+const PROOF_PROCESS = /\b(?:child_process|execSync|execFile|execFileSync|spawnSync|process\.binding)\b|\bspawn\s*\(/;
+const PROOF_LOCATION = /\b(?:__dirname|__filename|import\.meta|process\.env\.PWD|process\.argv|module\.filename|module\.path)\b|\bprocess\.cwd\s*\(/;
+
+/** Refuse proof test lines that read files, start processes or depend on their location. */
+export function proofFileProblems(lines: string[]): string[] {
+  const text = lines.join("\n");
+  const problems: string[] = [];
+  const fileRead = PROOF_FILE_READ.exec(text);
+  if (fileRead !== null) problems.push(`proof test reads files from disk: ${fileRead[0]}`);
+  const process = PROOF_PROCESS.exec(text);
+  if (process !== null) problems.push(`proof test starts a process: ${process[0]}`);
+  const location = PROOF_LOCATION.exec(text);
+  if (location !== null) {
+    problems.push(`proof test depends on its folder or how it was started: ${location[0]}`);
+  }
+  return problems;
+}
 
 function firstMatchingLine(text: string, patterns: readonly RegExp[]): string | null {
   for (const line of text.split(/\r?\n/)) {
@@ -121,7 +140,7 @@ function crashReason(output: string): string | null {
 
 function foundNoTests(output: string, file: string): boolean {
   if (/No tests were run\./i.test(output)) return true;
-  if (/\b0 passing\b/.test(output) && !/\b[1-9]\d* failing\b/.test(output)) return true;
+  if (/\b0 passing\b/.test(output) && !/\b[1-9]\d{0,8} failing\b/.test(output)) return true;
   if (/# tests 0\b/.test(output) || /ℹ tests 0\b/.test(output)) return true;
   const base = basename(file);
   const subtestNames = [...output.matchAll(/^# Subtest: (.+)$/gm)].map((match) =>
@@ -139,25 +158,25 @@ function foundNoTests(output: string, file: string): boolean {
 function assertionFailed(output: string): boolean {
   if (
     /\bAssertionError\b/.test(output) &&
-    (/\b[1-9]\d* failing\b/.test(output) || /^\s*[1-9]\d*\)\s/m.test(output))
+    (/\b[1-9]\d{0,8} failing\b/.test(output) || /^[ \t]*[1-9]\d{0,8}\)[ \t]/m.test(output))
   ) {
     return true;
   }
   if (
     /(?:\bERR_ASSERTION\b|\bAssertionError\b)/.test(output) &&
-    (/# fail [1-9]\d*\b/.test(output) || /ℹ fail [1-9]\d*\b/.test(output))
+    (/# fail [1-9]\d{0,8}\b/.test(output) || /ℹ fail [1-9]\d{0,8}\b/.test(output))
   ) {
     return true;
   }
   if (
-    /^not ok \d+ (?!global failure)/m.test(output) &&
-    /^# fail [1-9]\d*\b/m.test(output) &&
-    /^\s+actual\s*:/m.test(output) &&
-    /^\s+expected\s*:/m.test(output)
+    /^not ok \d{1,9} (?!global failure)/m.test(output) &&
+    /^# fail [1-9]\d{0,8}\b/m.test(output) &&
+    /^[ \t]+actual[ \t]*:/m.test(output) &&
+    /^[ \t]+expected[ \t]*:/m.test(output)
   ) {
     return true;
   }
-  const summary = /(\d+) tests, (\d+) assertions, (\d+) failed tests, (\d+) failed assertions/.exec(output);
+  const summary = /(\d{1,9}) tests, (\d{1,9}) assertions, (\d{1,9}) failed tests, (\d{1,9}) failed assertions/.exec(output);
   if (summary !== null) {
     const tests = Number(summary[1]);
     const failedTests = Number(summary[3]);
@@ -166,7 +185,7 @@ function assertionFailed(output: string): boolean {
       tests > 0 &&
       failedTests > 0 &&
       failedAssertions > 0 &&
-      !/^\s*[A-Za-z]*Error:/m.test(output)
+      !/^[ \t]*[A-Za-z]*Error:/m.test(output)
     ) {
       return true;
     }
@@ -258,6 +277,15 @@ export async function checkProof(input: CheckProofInput): Promise<ProofCheckResu
         ok: false,
         findings: [reason],
         proof: { file, failedOnOld: true, passedOnNew: false, oldOutput }
+      };
+    }
+    const repeatResult = await workspace.runProof(item, command, timeoutMs);
+    const repeatCheck = oldCodeFailed(repeatResult, item.rule, file);
+    if (!repeatCheck.failed) {
+      return {
+        ok: false,
+        findings: ["proof test is not repeatable: it did not fail on the old code the second time"],
+        proof: { file, failedOnOld: true, passedOnNew: true, oldOutput }
       };
     }
     return {
