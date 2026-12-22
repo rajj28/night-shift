@@ -34,6 +34,7 @@ import {
   renderFailureEntries,
   renderLessonEntriesFor,
   renderMergedEntriesFor,
+  renderModelSection,
   renderNeedsHumanEntries,
   renderServiceWaitLines,
   renderSonarSection,
@@ -501,6 +502,8 @@ function buildShiftMorningReport(
   const parts: string[] = [`# Morning report — ${shiftId}`, "", story, ""];
   const mergedEntries = renderMergedEntriesFor(data.map((entry) => ({ events: entry.events, repo: entry.repo })));
   if (mergedEntries.length > 0) parts.push("## Merged", "", ...mergedEntries, "");
+  const modelSection = renderModelSection(allEvents);
+  if (modelSection !== "") parts.push(modelSection, "");
   const proofSection = renderBugsProvenSection({ lines: bugsLines, provenCount, hasResults: hasProofResults });
   if (proofSection !== "") parts.push(proofSection, "");
   const wrongLines = [
@@ -654,6 +657,29 @@ function describeLedgerEvent(event: LedgerEvent): string {
         settle = ", counts not settled";
       }
       return `finished ${kind} scan: ${result}${settle}${reason === null ? "" : ` (${reason})`}`;
+    }
+    case "model.switch": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const from = firstString(data, ["from"]) ?? "main";
+      const to = firstString(data, ["to"]) ?? "main";
+      const reason = firstString(data, ["reason"]);
+      const action =
+        to === "main"
+          ? `${role} went back to main`
+          : `${role} switched from ${from} to ${to}`;
+      return `${action}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "model.skip": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const backup = firstString(data, ["backup"]) ?? "backup";
+      const reason = firstString(data, ["reason"]);
+      return `skipped ${backup} for ${role}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "model.probe": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const reason = firstString(data, ["reason"]);
+      if (data.ok === true) return `main provider works for ${role}`;
+      return `main provider still failing for ${role}${reason === null ? "" : `: ${reason}`}`;
     }
     default:
       return event.kind;

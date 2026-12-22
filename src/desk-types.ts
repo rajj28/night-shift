@@ -79,6 +79,14 @@ export interface CreditOutageView {
   waits: number;
 }
 
+export interface ModelSwitchView {
+  ts: string;
+  role: string;
+  from: string;
+  to: string;
+  reason: string;
+}
+
 export interface NightView {
   id: string;
   dir: string;
@@ -96,6 +104,7 @@ export interface NightView {
     alerts: CreditAlertView[];
     outages: CreditOutageView[];
   };
+  switches: ModelSwitchView[];
   /** Finished steps or merges that happened again; null when the log can't prove it either way. */
   repeatedSteps: number | null;
   unreadableLines: number;

@@ -37,6 +37,7 @@ import type {
   Config,
   CrewDeps,
   CrewResult,
+  FallbackPort,
   ForgePort,
   InvestigatorPort,
   LedgerEvent,
@@ -52,6 +53,7 @@ export interface CliPorts {
   coder?: CoderPort;
   investigator?: InvestigatorPort;
   scan?: ScanPort;
+  fallback?: FallbackPort;
 }
 
 export interface CliRunOptions {
@@ -257,6 +259,7 @@ function buildDeps(
   const scan = options.ports?.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
+  if (options.ports?.fallback !== undefined) deps.fallback = options.ports.fallback;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

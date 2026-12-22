@@ -7,6 +7,7 @@ import type {
   CreditOutageView,
   HeldView,
   JobView,
+  ModelSwitchView,
   NightView,
   RepoView,
   RestartView,
@@ -781,6 +782,25 @@ function repeatedSteps(raw: RawNight, runs: RawRun[]): number | null {
   return anySteps ? total : null;
 }
 
+function extractSwitches(runs: RawRun[]): ModelSwitchView[] {
+  const switches: ModelSwitchView[] = [];
+  for (const run of runs) {
+    for (const event of run.events) {
+      if (event.kind !== "model.switch") continue;
+      const data = eventData(event);
+      switches.push({
+        ts: event.ts,
+        role: firstString(data, ["role"]) ?? "model",
+        from: firstString(data, ["from"]) ?? "main",
+        to: firstString(data, ["to"]) ?? "main",
+        reason: firstString(data, ["reason"]) ?? ""
+      });
+    }
+  }
+  switches.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  return switches;
+}
+
 function extractCredits(runs: RawRun[]): NightView["credits"] {
   const events = runs
     .flatMap((run) => run.events)
@@ -862,6 +882,7 @@ export function buildView(raw: RawNight, until?: string): NightView | null {
     jobs,
     restarts: buildRestarts(raw, shiftEvents, runs),
     credits: extractCredits(runs),
+    switches: extractSwitches(runs),
     repeatedSteps: repeatedSteps(raw, runs),
     unreadableLines: raw.unreadable
   };

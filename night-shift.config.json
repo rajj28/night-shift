@@ -74,6 +74,44 @@
   "investigator": {
     "baseUrl": "https://api.sarvam.ai/v2"
   },
+  "fallback": [
+    {
+      "name": "claude-code",
+      "coder": {
+        "configSet": "night-shift-coder-claude",
+        "model": "claude-haiku-5-5"
+      },
+      "agents": {
+        "kind": "claude-code",
+        "model": "claude-haiku-5-5"
+      }
+    },
+    {
+      "name": "nvidia",
+      "coder": {
+        "configSet": "night-shift-coder-nvidia",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      },
+      "agents": {
+        "kind": "chat",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "keyEnv": "NVIDIA_API_KEY",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      }
+    }
+  ],
   "paths": {
     "stateDir": "state",
     "runsDir": "runs",

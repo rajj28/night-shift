@@ -28,7 +28,16 @@ export interface NoteOptions {
 
 export interface Note {
   id: string;
-  kind: "start" | "merged" | "needs-you" | "restart" | "end" | "credits-low" | "credits-out" | "credits-back";
+  kind:
+    | "start"
+    | "merged"
+    | "needs-you"
+    | "restart"
+    | "end"
+    | "credits-low"
+    | "credits-out"
+    | "credits-back"
+    | "model-switch";
   text: string;
   jobKey?: string;
 }
@@ -204,6 +213,28 @@ function creditsBackNote(view: NightView, outage: CreditOutageView, index: numbe
   };
 }
 
+function modelSwitchNote(
+  view: NightView,
+  sw: NightView["switches"][number],
+  index: number,
+  options: NoteOptions
+): Note {
+  const id = `${view.id}/model/${index}`;
+  const role = sw.role === "coder" ? "Coder" : sw.role === "agents" ? "Omega agents" : sw.role;
+  const action =
+    sw.to === "main"
+      ? `${role} went back to main`
+      : `${role} switched from ${sw.from} to ${sw.to}`;
+  const reason = sw.reason === "" ? "" : ` (${slackText(sw.reason, 200)})`;
+  return {
+    id,
+    kind: "model-switch",
+    text: withRef(id, [
+      `:arrows_counterclockwise: *Model switch* at ${timeAt(sw.ts, options.timeZone)}: ${action}${reason}.`
+    ])
+  };
+}
+
 /** Build the Slack notes for a night, in the order things happened. */
 export function buildNotes(view: NightView, options: NoteOptions = {}): Note[] {
   const middle: { ts: string; order: number; note: Note }[] = [];
@@ -232,6 +263,11 @@ export function buildNotes(view: NightView, options: NoteOptions = {}): Note[] {
     if (outage.recoveredAt !== null) {
       middle.push({ ts: outage.recoveredAt, order: order++, note: creditsBackNote(view, outage, index) });
     }
+  }
+  for (let index = 0; index < view.switches.length; index += 1) {
+    const sw = view.switches[index];
+    if (sw === undefined) continue;
+    middle.push({ ts: sw.ts, order: order++, note: modelSwitchNote(view, sw, index, options) });
   }
   middle.sort((a, b) => {
     const diff = Date.parse(a.ts) - Date.parse(b.ts);

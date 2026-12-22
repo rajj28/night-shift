@@ -43,6 +43,10 @@ export interface UsageTotals {
   cachedInputTokens: number;
   outputTokens: number;
   costInr: number | null;
+  provider?: string;
+  model?: string;
+  backup?: string;
+  planUsage?: boolean;
 }
 
 export interface SonarCounts {
@@ -281,7 +285,12 @@ export function extractUsage(event: LedgerEvent): UsageTotals | null {
     return null;
   }
   const costInr = typeof usage.costInr === "number" && Number.isFinite(usage.costInr) ? usage.costInr : null;
-  return { inputTokens, cachedInputTokens, outputTokens, costInr };
+  const result: UsageTotals = { inputTokens, cachedInputTokens, outputTokens, costInr };
+  if (typeof usage.provider === "string" && usage.provider !== "") result.provider = usage.provider;
+  if (typeof usage.model === "string" && usage.model !== "") result.model = usage.model;
+  if (typeof usage.backup === "string" && usage.backup !== "") result.backup = usage.backup;
+  if (usage.planUsage === true) result.planUsage = true;
+  return result;
 }
 
 export function sumUsage(events: LedgerEvent[]): UsageTotals | null {
@@ -427,6 +436,114 @@ export function formatCost(cost: number | null): string {
 
 export function formatTokens(value: number | null): string {
   return value === null ? NOT_RECORDED : String(value);
+}
+
+export interface ModelUsageSummary {
+  provider: string;
+  model: string;
+  backup: string | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costInr: number | null;
+  planUsage: boolean;
+}
+
+/** Sum usage per provider and model, keeping backup costs apart from the main provider. */
+export function extractModelUsage(events: LedgerEvent[]): ModelUsageSummary[] {
+  const groups = new Map<string, ModelUsageSummary>();
+  for (const event of events) {
+    const usage = extractUsage(event);
+    if (usage === null) continue;
+    const provider = usage.provider ?? "main";
+    const model = usage.model ?? "main";
+    const backup = usage.backup ?? null;
+    const planUsage = usage.planUsage === true;
+    const key = `${provider}\u0000${model}\u0000${backup ?? ""}\u0000${planUsage ? "plan" : "cost"}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = {
+        provider,
+        model,
+        backup,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        costInr: 0,
+        planUsage
+      };
+      groups.set(key, group);
+    }
+    group.inputTokens += usage.inputTokens;
+    group.cachedInputTokens += usage.cachedInputTokens;
+    group.outputTokens += usage.outputTokens;
+    if (planUsage || usage.costInr === null) group.costInr = null;
+    else if (group.costInr !== null) group.costInr += usage.costInr;
+  }
+  return [...groups.values()];
+}
+
+function formatModelTime(ts: string): string {
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return ts;
+  const date = new Date(ms);
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absolute = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} ${offset}`;
+}
+
+function modelRoleLabel(role: string): string {
+  if (role === "coder") return "Coder";
+  if (role === "agents") return "Omega agents";
+  return role;
+}
+
+function modelCostText(group: ModelUsageSummary): string {
+  if (group.planUsage) return "plan usage (unknown)";
+  if (group.costInr === null) return NOT_RECORDED;
+  return `${group.costInr.toFixed(2)} INR`;
+}
+
+/** Render the Models section: switches and usage per provider and model. */
+export function renderModelSection(events: LedgerEvent[]): string {
+  const switches = events.filter((event) => event.kind === "model.switch");
+  const usage = extractModelUsage(events);
+  const hasModelUsage = usage.some(
+    (group) =>
+      group.provider !== "main" ||
+      group.model !== "main" ||
+      group.backup !== null ||
+      group.planUsage
+  );
+  if (switches.length === 0 && !hasModelUsage) return "";
+  const lines: string[] = ["## Models", ""];
+  for (const event of switches) {
+    const data = eventData(event);
+    const role = firstString(data, ["role"]) ?? "model";
+    const from = firstString(data, ["from"]) ?? "main";
+    const to = firstString(data, ["to"]) ?? "main";
+    const reason = firstString(data, ["reason"]);
+    const time = formatModelTime(event.ts);
+    const action =
+      to === "main"
+        ? `${modelRoleLabel(role)} went back to main`
+        : `${modelRoleLabel(role)} switched from ${from} to ${to}`;
+    lines.push(`- ${time}: ${action}${reason === null ? "" : ` (${reason})`}.`);
+  }
+  if (usage.length > 0) {
+    if (switches.length > 0) lines.push("");
+    lines.push("Usage by provider and model:");
+    for (const group of usage) {
+      const backupPart = group.backup === null ? "" : ` (backup ${group.backup})`;
+      lines.push(
+        `- ${group.provider} / ${group.model}${backupPart}: ${group.inputTokens} input, ${group.cachedInputTokens} cached, ${group.outputTokens} output, cost ${modelCostText(group)}`
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 export function formatPr(item: MergedItem): string {
@@ -1449,6 +1566,8 @@ export function buildMorningReport(events: LedgerEvent[], runId: string): string
   if (mergedEntries.length > 0) {
     parts.push("## Merged", "", ...mergedEntries, "");
   }
+  const modelSection = renderModelSection(events);
+  if (modelSection !== "") parts.push(modelSection, "");
   const proofSection = renderBugsProvenSection(collectBugsProven(events));
   if (proofSection !== "") {
     parts.push(proofSection, "");

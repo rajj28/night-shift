@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { reapOrphans, recordChildrenIn, runTracked } from "./children.ts";
 import { createValidators, loadConfig, readSecret } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
+import { createFallbackPort } from "./fallback.ts";
 import { createForge } from "./forge.ts";
 import { stripTrailingSlashes, type FetchLike } from "./http.ts";
 import { createOmegaInvestigator } from "./investigator.ts";
@@ -21,6 +22,8 @@ import type {
   CreditsConfig,
   CrewDeps,
   CrewResult,
+  FallbackConfig,
+  FallbackPort,
   ForgePort,
   InvestigatorPort,
   LedgerEvent,
@@ -55,6 +58,7 @@ export interface ShiftPorts {
   coder?: CoderPort;
   investigator?: InvestigatorPort;
   scan?: ScanPort;
+  fallback?: FallbackPort;
 }
 
 export type ShiftPortsFactory = (config: Config, configPath: string) => ShiftPorts;
@@ -175,6 +179,7 @@ export interface CheckOptions {
   nodeVersion?: string;
   tirionBin?: string;
   tirionArgs?: string[];
+  fallbackPort?: (config: Config) => FallbackPort;
 }
 
 const RETRY_MIN_REMAINING_MS = 20 * 60 * 1000;
@@ -411,13 +416,20 @@ function redactText(text: string, secrets: string[], maxLength = 500): string {
   return value;
 }
 
-function secretsFromEnv(): string[] {
+function secretsFromEnv(loaded?: LoadedShiftConfig): string[] {
   const secrets: string[] = [];
   for (const name of ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE", "SARVAM_KEY_FILE"]) {
     try {
       secrets.push(readSecret(name));
     } catch {
       // A missing secret is reported by the check command, not here.
+    }
+  }
+  for (const target of loaded?.targets ?? []) {
+    for (const entry of target.config.fallback ?? []) {
+      if (entry.agents?.kind !== "chat") continue;
+      const value = process.env[entry.agents.keyEnv];
+      if (value !== undefined && value.trim() !== "") secrets.push(value);
     }
   }
   return secrets;
@@ -471,6 +483,7 @@ function buildDepsForTarget(
   const scan = ports.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
+  if (ports.fallback !== undefined) deps.fallback = ports.fallback;
   if (options.now !== undefined) deps.now = options.now;
   if (shift !== undefined) {
     if (shift.loaded.config.credits !== undefined) deps.credits = shift.loaded.config.credits;
@@ -644,7 +657,7 @@ async function runShiftLocked(
   };
   let stopped = false;
   let finishReason = "all targets finished";
-  const secrets = secretsFromEnv();
+  const secrets = secretsFromEnv(loaded);
   const firstPassRemaining = loaded.targets.filter(
     (target) => !terminal.has(target.config.target.repo)
   );
@@ -1326,6 +1339,34 @@ function decisionDenies(output: string): boolean {
   });
 }
 
+async function checkBackup(
+  repo: string,
+  entry: FallbackConfig,
+  config: Config,
+  options: CheckOptions,
+  secrets: string[]
+): Promise<CheckResult> {
+  const check = `backup-${entry.name}`;
+  const port = options.fallbackPort?.(config) ?? createFallbackPort(config);
+  let availability;
+  try {
+    availability = await port.available(entry);
+  } catch (error) {
+    availability = { available: false, reason: errorMessage(error) };
+  }
+  if (!availability.available) {
+    return checkResult(repo, check, false, `not set: ${redactText(availability.reason ?? "not available", secrets, 200)}`);
+  }
+  if (port.probeBackup === undefined) return checkResult(repo, check, true, "ok");
+  try {
+    const probe = await port.probeBackup(entry);
+    if (probe.ok) return checkResult(repo, check, true, "ok");
+    return checkResult(repo, check, false, `failing: ${redactText(probe.reason ?? "request failed", secrets, 200)}`);
+  } catch (error) {
+    return checkResult(repo, check, false, `failing: ${redactText(errorMessage(error), secrets, 200)}`);
+  }
+}
+
 async function checkTirionConfigSet(
   tirionBin: string | undefined,
   configSet: string
@@ -1349,7 +1390,7 @@ async function checkTirionConfigSet(
 export async function checkShift(options: CheckOptions = {}): Promise<CheckSummary> {
   const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
   const fetchFn = options.fetch ?? globalThis.fetch;
-  const secrets = secretsFromEnv();
+  const secrets = secretsFromEnv(loaded);
   if (options.githubToken !== undefined) secrets.push(options.githubToken);
   if (options.sonarToken !== undefined) secrets.push(options.sonarToken);
   const githubToken = options.githubToken ?? readSecretOrNull("GITHUB_TOKEN_FILE");
@@ -1368,14 +1409,22 @@ export async function checkShift(options: CheckOptions = {}): Promise<CheckSumma
       results.push(checkNodeModules(repo, targetDir));
       results.push(await checkGithubPush(repo, config, githubToken, fetchFn, secrets));
       results.push(await checkSonarProject(repo, config, sonarToken, fetchFn, secrets));
+      for (const entry of config.fallback ?? []) {
+        results.push(await checkBackup(repo, entry, config, options, secrets));
+      }
     }
     recordChildrenIn(null);
     results.push(await checkTirion(options.tirionBin, options.tirionArgs, secrets));
     const configSets = [
       ...new Set(
-        loaded.targets
-          .map((target) => target.config.tirion.configSet)
-          .filter((configSet): configSet is string => configSet !== undefined)
+        loaded.targets.flatMap((target) => {
+          const sets: string[] = [];
+          if (target.config.tirion.configSet !== undefined) sets.push(target.config.tirion.configSet);
+          for (const entry of target.config.fallback ?? []) {
+            if (entry.coder !== undefined) sets.push(entry.coder.configSet);
+          }
+          return sets;
+        })
       )
     ];
     for (const configSet of configSets) {

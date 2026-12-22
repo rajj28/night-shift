@@ -37,7 +37,10 @@ export type LedgerKind =
   | "service.recovered"
   | "credits.low"
   | "scan.started"
-  | "scan.finished";
+  | "scan.finished"
+  | "model.switch"
+  | "model.skip"
+  | "model.probe";
 
 export interface ItemMessage {
   line: number;
@@ -172,6 +175,74 @@ export interface CreditsConfig {
   currency: "INR";
 }
 
+export interface FallbackCoderConfig {
+  configSet: string;
+  model: string;
+  pricing?: PricingConfig;
+}
+
+export interface FallbackClaudeCodeAgentsConfig {
+  kind: "claude-code";
+  model: string;
+}
+
+export interface FallbackChatAgentsConfig {
+  kind: "chat";
+  baseUrl: string;
+  model: string;
+  keyEnv: string;
+  pricing?: PricingConfig;
+}
+
+export type FallbackAgentsConfig = FallbackClaudeCodeAgentsConfig | FallbackChatAgentsConfig;
+
+export interface FallbackConfig {
+  name: string;
+  coder?: FallbackCoderConfig;
+  agents?: FallbackAgentsConfig;
+}
+
+export type ModelRole = "coder" | "agents";
+
+export interface ModelProbeResult {
+  ok: boolean;
+  reason?: string;
+  retryAt?: string;
+}
+
+export interface FallbackAvailability {
+  available: boolean;
+  reason?: string;
+}
+
+export interface FallbackPort {
+  available(backup: FallbackConfig): Promise<FallbackAvailability>;
+  probeMain(role: ModelRole): Promise<ModelProbeResult>;
+  probeBackup?(backup: FallbackConfig): Promise<ModelProbeResult>;
+}
+
+export interface CoderProviderConfig {
+  name: string;
+  provider: string;
+  model: string;
+  configSet?: string;
+  pricing?: PricingConfig;
+  planUsage?: boolean;
+  keyEnv?: string;
+  backup?: boolean;
+}
+
+export interface AgentProviderSelection {
+  name: string;
+  kind: "main" | "claude-code" | "chat";
+  provider: string;
+  model: string;
+  baseUrl?: string;
+  keyEnv?: string;
+  pricing?: PricingConfig;
+  backup?: boolean;
+}
+
 export interface Config {
   target: TargetConfig;
   github: GitHubConfig;
@@ -183,6 +254,7 @@ export interface Config {
   proof?: ProofConfig;
   reports?: ReportConfig[];
   investigator?: InvestigatorConfig;
+  fallback?: FallbackConfig[];
   paths: PathsConfig;
 }
 
@@ -361,6 +433,8 @@ export interface WorkspacePort {
   cleanupProof(item: Item): Promise<void>;
   /** True when the file exists in the item's worktree. */
   proofFileExists(item: Item, relativePath: string): Promise<boolean>;
+  /** Reset the item's worktree to the base commit, discarding uncommitted work. */
+  reset?(item: Item): Promise<void>;
 }
 
 export interface TokenUsage {
@@ -368,6 +442,10 @@ export interface TokenUsage {
   cachedInputTokens: number;
   outputTokens: number;
   costInr?: number;
+  provider?: string;
+  model?: string;
+  backup?: string;
+  planUsage?: boolean;
 }
 
 export interface CoderRequest {
@@ -377,6 +455,7 @@ export interface CoderRequest {
   attempt: number;
   lessons?: string[];
   brief?: InvestigationBrief;
+  provider?: CoderProviderConfig;
 }
 
 export interface CoderResult {
@@ -388,6 +467,10 @@ export interface CoderResult {
   serviceProblem?: boolean;
   /** True when the provider refused for lack of model credits. */
   creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
   service?: string;
   reason?: string;
   /** Extra note for the ledger when the code step is accepted with a caveat. */
@@ -411,6 +494,7 @@ export interface InvestigationBrief {
 export interface InvestigatorRequest {
   item: Item;
   workspace: Workspace;
+  provider?: AgentProviderSelection;
 }
 
 export interface InvestigatorResult {
@@ -419,6 +503,10 @@ export interface InvestigatorResult {
   reason?: string;
   /** True when the provider refused for lack of model credits. */
   creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
   modelCalls: number;
   toolCalls: number;
   durationMs: number;
@@ -508,6 +596,8 @@ export interface CrewDeps {
   credits?: CreditsConfig;
   /** Read every ledger of the shift (all targets), including this run's. */
   creditLedgers?: () => LedgerEvent[][];
+  /** Backup model availability and main provider probes. */
+  fallback?: FallbackPort;
 }
 
 export interface CrewResult {

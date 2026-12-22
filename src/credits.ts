@@ -89,6 +89,12 @@ function hasUsageWithoutCost(event: LedgerEvent): boolean {
   return isRecord(data.usage) && extractCostInr(event) === null;
 }
 
+function isBackupUsage(event: LedgerEvent): boolean {
+  const data = isRecord(event.data) ? event.data : {};
+  if (!isRecord(data.usage)) return false;
+  return typeof data.usage.backup === "string" && data.usage.backup !== "";
+}
+
 /** Estimate the credits left from the balance at readAt minus every recorded costInr since then. */
 export function estimateCredits(credits: CreditsConfig, ledgers: LedgerEvent[][]): CreditEstimate {
   const readAtMs = Date.parse(credits.readAt);
@@ -98,6 +104,7 @@ export function estimateCredits(credits: CreditsConfig, ledgers: LedgerEvent[][]
     for (const event of events) {
       const ts = Date.parse(event.ts);
       if (!Number.isFinite(ts) || ts < readAtMs) continue;
+      if (isBackupUsage(event)) continue;
       const cost = extractCostInr(event);
       if (cost !== null) {
         spent += cost;
