@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { briefSection } from "./investigator.ts";
 import { sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
@@ -140,6 +141,7 @@ function buildTask(request: CoderRequest, config: Config): string {
       lines.push(`- ${lesson}`);
     }
   }
+  if (request.brief !== undefined) lines.push(...briefSection(request.brief));
   const note = config.rules.notes?.[item.rule];
   if (note !== undefined) {
     lines.push("", "## Rule note", "", note);

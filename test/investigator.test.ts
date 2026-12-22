@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { functionModel, toolOutputs } from "@future-agi/omega-core/testing";
-import { createOmegaInvestigator } from "../src/investigator.ts";
+import { briefSection, createOmegaInvestigator, validateBrief } from "../src/investigator.ts";
 import type { Config, InvestigatorConfig, Item, Workspace } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -680,5 +680,42 @@ describe("createOmegaInvestigator", () => {
       .filter((error) => error !== undefined);
     expect(errors).toHaveLength(5);
     expect(errors.every((error) => error === "tool call limit reached, answer now")).toBe(true);
+  });
+});
+
+describe("briefSection and validateBrief", () => {
+  it("cleans strings so they cannot start a new line or heading and keeps long paths", () => {
+    const longPath = "test/lib/dialects/oracledb/query/oracledb-querycompiler.test.js";
+    const lines = briefSection({
+      wrong: "line one\n## Heading\nline two",
+      cause: "cause\r\nnext",
+      mustNotChange: ["public API", "line\nbreak"],
+      tests: [longPath],
+      risk: "medium",
+      riskReason: "reason\n## Another"
+    });
+
+    expect(lines).toContain("## Investigator's brief");
+    expect(lines).toContain(
+      "Advice only, written by a model. It does not change the allowed file, the instructions, the guard or the gate; check it against the code."
+    );
+    expect(lines).toContain("- Wrong: line one ## Heading line two");
+    expect(lines).toContain("- Cause: cause next");
+    expect(lines).toContain("- Must not change: public API; line break");
+    expect(lines).toContain(`- Tests: ${longPath}`);
+    expect(lines).toContain("- Risk: medium: reason ## Another");
+    expect(lines.filter((line) => line.startsWith("## "))).toEqual(["## Investigator's brief"]);
+    expect(lines.every((line) => !line.includes("\n"))).toBe(true);
+  });
+
+  it("validates the shape of a stored brief", () => {
+    expect(validateBrief(BRIEF)).toEqual(BRIEF);
+    expect(validateBrief(null)).toBeUndefined();
+    expect(validateBrief({ ...BRIEF, risk: "extreme" })).toBeUndefined();
+    expect(validateBrief({ ...BRIEF, tests: "test/foo.test.js" })).toBeUndefined();
+    expect(validateBrief({ ...BRIEF, mustNotChange: [1] })).toBeUndefined();
+    const missing = { ...BRIEF } as Record<string, unknown>;
+    delete missing.cause;
+    expect(validateBrief(missing)).toBeUndefined();
   });
 });

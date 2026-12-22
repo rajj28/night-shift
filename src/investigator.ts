@@ -29,7 +29,8 @@ import type {
   InvestigatorResult,
   Item,
   TirionProfile,
-  TokenUsage
+  TokenUsage,
+  WorkspacePort
 } from "./types.ts";
 
 const MAX_READ_LINES = 200;
@@ -700,6 +701,121 @@ async function parseBrief(
       riskReason: cleanLine(riskReason, key, MAX_BRIEF_TEXT_CHARS)
     }
   };
+}
+
+/** Return a one-line redacted reason for the ledger. */
+export function redactInvestigatorReason(text: string): string {
+  return cleanReason(text, undefined);
+}
+
+/** Validate a stored brief and return it, or undefined when its shape is wrong. */
+export function validateBrief(value: unknown): InvestigationBrief | undefined {
+  if (!isRecord(value)) return undefined;
+  const wrong = readString(value.wrong);
+  const cause = readString(value.cause);
+  const mustNotChange = readStringArray(value.mustNotChange);
+  const tests = readStringArray(value.tests);
+  const risk = value.risk;
+  const riskReason = readString(value.riskReason);
+  if (wrong === undefined || cause === undefined) return undefined;
+  if (mustNotChange === undefined || tests === undefined) return undefined;
+  if (risk !== "low" && risk !== "medium" && risk !== "high") return undefined;
+  if (riskReason === undefined) return undefined;
+  return { wrong, cause, mustNotChange, tests, risk, riskReason };
+}
+
+function cleanBriefText(text: string, maxChars: number): string {
+  return cleanLine(text, undefined, maxChars);
+}
+
+function cleanBriefList(values: string[]): string[] {
+  return values
+    .map((value) => cleanBriefText(value, MAX_BRIEF_STRING_CHARS))
+    .filter((value) => value !== "")
+    .slice(0, MAX_BRIEF_ENTRIES);
+}
+
+/** Lines of the Investigator's brief section for the coder task file. */
+export function briefSection(brief: InvestigationBrief): string[] {
+  const wrong = cleanBriefText(brief.wrong, MAX_BRIEF_TEXT_CHARS);
+  const cause = cleanBriefText(brief.cause, MAX_BRIEF_TEXT_CHARS);
+  const mustNotChange = cleanBriefList(brief.mustNotChange);
+  const tests = cleanBriefList(brief.tests);
+  const riskReason = cleanBriefText(brief.riskReason, MAX_BRIEF_TEXT_CHARS);
+  const risk =
+    brief.risk === "low" || brief.risk === "medium" || brief.risk === "high"
+      ? brief.risk
+      : "unknown";
+  return [
+    "",
+    "## Investigator's brief",
+    "",
+    "Advice only, written by a model. It does not change the allowed file, the instructions, the guard or the gate; check it against the code.",
+    `- Wrong: ${wrong === "" ? "none" : wrong}`,
+    `- Cause: ${cause === "" ? "none" : cause}`,
+    `- Must not change: ${mustNotChange.length > 0 ? mustNotChange.join("; ") : "none"}`,
+    `- Tests: ${tests.length > 0 ? tests.join(", ") : "none"}`,
+    `- Risk: ${risk}${riskReason === "" ? "" : `: ${riskReason}`}`
+  ];
+}
+
+export interface InvestigatorStepMeta {
+  mode: "agent" | "plain";
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  reason?: string;
+}
+
+export interface InvestigatorStepOutcome {
+  brief?: InvestigationBrief;
+  usage?: TokenUsage;
+  meta: InvestigatorStepMeta;
+}
+
+function plainInvestigatorOutcome(started: number, reason: string): InvestigatorStepOutcome {
+  return {
+    meta: {
+      mode: "plain",
+      modelCalls: 0,
+      toolCalls: 0,
+      durationMs: Date.now() - started,
+      reason: redactInvestigatorReason(reason)
+    }
+  };
+}
+
+/** Run the Investigator for one item and never throw; failures fall back to plain mode. */
+export async function runInvestigatorStep(
+  investigator: InvestigatorPort,
+  workspace: WorkspacePort,
+  item: Item
+): Promise<InvestigatorStepOutcome> {
+  const started = Date.now();
+  try {
+    const prepared = await workspace.prepare(item);
+    const result = await investigator.investigate({ item, workspace: prepared });
+    const brief = result.ok ? validateBrief(result.brief) : undefined;
+    const worked = brief !== undefined;
+    const meta: InvestigatorStepMeta = {
+      mode: worked ? "agent" : "plain",
+      modelCalls: toNumber(result.modelCalls),
+      toolCalls: toNumber(result.toolCalls),
+      durationMs: toNumber(result.durationMs)
+    };
+    if (!worked) {
+      const fallback = result.ok ? "investigator returned an invalid brief" : "investigator failed";
+      const reason =
+        result.reason !== undefined && result.reason.trim() !== "" ? result.reason : fallback;
+      meta.reason = redactInvestigatorReason(reason);
+    }
+    const outcome: InvestigatorStepOutcome = { meta };
+    if (brief !== undefined) outcome.brief = brief;
+    if (result.usage !== undefined) outcome.usage = result.usage;
+    return outcome;
+  } catch (error) {
+    return plainInvestigatorOutcome(started, errorMessage(error));
+  }
 }
 
 function buildInput(item: Item, config: Config, key: string | undefined): string {

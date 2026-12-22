@@ -69,6 +69,9 @@
     "command": "node -e \"const f=process.argv[1];const p=f.slice(9,-3);require('child_process').execFileSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'})\" {file}",
     "hint": "QUnit tests: import { module, test } from '../qunit'; import moment from '../../moment'; use module('...'); test('...', function (assert) { assert.equal(...); });"
   },
+  "investigator": {
+    "baseUrl": "https://api.sarvam.ai/v2"
+  },
   "paths": {
     "stateDir": "state",
     "runsDir": "runs",

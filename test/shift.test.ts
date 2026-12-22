@@ -24,6 +24,10 @@ import type {
   Config,
   CreatePullRequestInput,
   ForgePort,
+  InvestigationBrief,
+  InvestigatorPort,
+  InvestigatorRequest,
+  InvestigatorResult,
   Item,
   LedgerEvent,
   MergeResult,
@@ -41,7 +45,12 @@ import type {
 } from "../src/types.ts";
 
 const dirs: string[] = [];
-const envNames = ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE", "NIGHT_SHIFT_SHIFT_CONFIG"] as const;
+const envNames = [
+  "GITHUB_TOKEN_FILE",
+  "SONAR_TOKEN_FILE",
+  "SARVAM_KEY_FILE",
+  "NIGHT_SHIFT_SHIFT_CONFIG"
+] as const;
 const savedEnv = new Map<string, string | undefined>();
 
 function tempDir(): string {
@@ -288,6 +297,31 @@ class FakeCoder implements CoderPort {
   }
 }
 
+const SHIFT_BRIEF: InvestigationBrief = {
+  wrong: "The variable is unused.",
+  cause: "It was left behind after a refactor.",
+  mustNotChange: ["public API"],
+  tests: ["test/foo.test.js"],
+  risk: "low",
+  riskReason: "Only removes an unused local."
+};
+
+class FakeInvestigator implements InvestigatorPort {
+  calls: InvestigatorRequest[] = [];
+  result: InvestigatorResult = {
+    ok: true,
+    brief: { ...SHIFT_BRIEF },
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5
+  };
+
+  async investigate(request: InvestigatorRequest): Promise<InvestigatorResult> {
+    this.calls.push(request);
+    return { ...this.result };
+  }
+}
+
 class FakeScan implements ScanPort {
   async resolveBaseSha(base: string): Promise<string> {
     return `base-${base}`;
@@ -314,12 +348,14 @@ interface TargetHarness {
   forge: FakeForge;
   workspace: FakeWorkspace;
   coder: FakeCoder;
+  investigator: FakeInvestigator;
   scan: FakeScan;
   ports: {
     sonar: SonarPort;
     forge: ForgePort;
     workspace: WorkspacePort;
     coder: CoderPort;
+    investigator?: InvestigatorPort;
     scan: ScanPort;
   };
 }
@@ -329,6 +365,7 @@ interface TargetOptions {
   packageJson?: unknown;
   nodeModules?: boolean;
   remote?: string;
+  investigator?: boolean;
 }
 
 function createTarget(root: string, name: string, options: TargetOptions = {}): TargetHarness {
@@ -382,6 +419,9 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
         }
       }
     },
+    ...(options.investigator === true
+      ? { investigator: { baseUrl: "https://api.sarvam.ai/v2", maxModelCalls: 6, timeoutMs: 60000 } }
+      : {}),
     paths: {
       stateDir,
       runsDir,
@@ -396,6 +436,7 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
   const forge = new FakeForge(name);
   const workspace = new FakeWorkspace(repoDir, forge);
   const coder = new FakeCoder();
+  const investigator = new FakeInvestigator();
   const scan = new FakeScan();
   return {
     name,
@@ -409,8 +450,16 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
     forge,
     workspace,
     coder,
+    investigator,
     scan,
-    ports: { sonar, forge, workspace, coder, scan }
+    ports: {
+      sonar,
+      forge,
+      workspace,
+      coder,
+      ...(options.investigator === true ? { investigator } : {}),
+      scan
+    }
   };
 }
 
@@ -1010,6 +1059,24 @@ describe("runShift", () => {
     expect(momentStopped?.data).toMatchObject({ reason: "queue empty" });
     expect(knexStopped?.data?.reason).toBeUndefined();
   });
+
+  it("passes the investigator brief to the coder in a shift", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { investigator: true });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-investigator",
+      now: clock.now,
+      ports: portsFor([moment]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.merged).toHaveLength(2);
+    expect(moment.investigator.calls).toHaveLength(2);
+    expect(moment.coder.calls[0]?.brief).toEqual(SHIFT_BRIEF);
+  });
 });
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1392,5 +1459,33 @@ describe("checkShift", () => {
     expect(notObject.results.find((result) => result.check === "node")?.detail).toContain(
       "not an object"
     );
+  });
+
+  it("redacts SARVAM_KEY_FILE from check output", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const secret = "sarvam-secret-value-123";
+    const secretPath = join(root, "sarvam-key");
+    writeFileSync(secretPath, `${secret}\n`);
+    setEnv("SARVAM_KEY_FILE", secretPath);
+    const tirionPath = join(root, "tirion-fail.sh");
+    writeFileSync(tirionPath, `#!/bin/sh\necho "failed with ${secret}" >&2\nexit 1\n`);
+    chmodSync(tirionPath, 0o755);
+    const { fetch } = passingFetch();
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin: tirionPath
+    });
+
+    const tirion = summary.results.find((result) => result.check === "tirion");
+    expect(tirion?.ok).toBe(false);
+    expect(tirion?.detail).toContain("[redacted]");
+    expect(tirion?.detail).not.toContain(secret);
   });
 });

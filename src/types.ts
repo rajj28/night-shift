@@ -334,6 +334,7 @@ export interface CoderRequest {
   findings: string[];
   attempt: number;
   lessons?: string[];
+  brief?: InvestigationBrief;
 }
 
 export interface CoderResult {

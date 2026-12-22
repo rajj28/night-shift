@@ -73,6 +73,9 @@
     "command": "npx mocha --exit {file}",
     "hint": "Mocha tests: const { expect } = require('chai'); describe('...', () => { it('...', () => { expect(...).to.equal(...); }); }); require the module under test from ../../../lib/..."
   },
+  "investigator": {
+    "baseUrl": "https://api.sarvam.ai/v2"
+  },
   "paths": {
     "stateDir": "state/knex",
     "runsDir": "runs",
