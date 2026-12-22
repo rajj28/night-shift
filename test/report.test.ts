@@ -1,0 +1,229 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { writeMorningReport } from "../src/report.ts";
+import type { LedgerEvent } from "../src/types.ts";
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-report-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function event(overrides: Partial<LedgerEvent> = {}): LedgerEvent {
+  return {
+    ts: "2026-01-01T22:00:00.000Z",
+    runId: "run-1",
+    agent: "gatekeeper",
+    kind: "step.started",
+    ...overrides
+  };
+}
+
+function writeLedger(dir: string, events: LedgerEvent[]): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ledger.jsonl"), `${events.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+}
+
+function summaryLines(markdown: string): string[] {
+  return markdown.split("\n").slice(2, 5);
+}
+
+describe("writeMorningReport", () => {
+  it("writes a three-line summary and every section from a sample ledger", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 12 } }),
+      event({ ts: "2026-01-01T22:01:00.000Z", itemId: "item-1", attempt: 1, step: "investigate" }),
+      event({ ts: "2026-01-01T22:02:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.finished", data: { ok: true } }),
+      event({ ts: "2026-01-01T22:03:00.000Z", itemId: "item-1", attempt: 1, step: "guard", kind: "step.finished", data: { ok: false, findings: ["changed lines 250 > 200"] } }),
+      event({ ts: "2026-01-01T22:04:00.000Z", itemId: "item-1", attempt: 1, step: "guard", kind: "step.finished", data: { ok: true } }),
+      event({
+        ts: "2026-01-01T22:05:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: true, usage: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 300, costInr: 1.5 } }
+      }),
+      event({
+        ts: "2026-01-01T22:06:00.000Z",
+        itemId: "item-1",
+        kind: "item.merged",
+        data: {
+          prNumber: 42,
+          prUrl: "https://github.com/rajj28/express/pull/42",
+          gateUrl: "https://sonarcloud.io/project/issues?id=rajj28_express"
+        }
+      }),
+      event({
+        ts: "2026-01-01T22:07:00.000Z",
+        itemId: "item-2",
+        kind: "item.needs-you",
+        data: { reason: "guard failed after 2 retries", repro: "node src/cli.ts resume run-1" }
+      }),
+      event({
+        ts: "2026-01-01T22:08:00.000Z",
+        itemId: "item-2",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: true, usage: { inputTokens: 500, cachedInputTokens: 100, outputTokens: 200, costInr: 0.5 } }
+      }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({ ts: "2026-01-02T02:30:00.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 9 } })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(summaryLines(markdown)).toEqual([
+      "Run run-1: merged 1, needs you 1, crashes survived 1.",
+      "Sonar issues: before 12, after 9.",
+      "Unattended 4.50 h; tokens 1500 in / 300 cached / 500 out; cost 2.00 INR."
+    ]);
+    expect(markdown).toContain(
+      "- `item-1` — PR [#42](https://github.com/rajj28/express/pull/42); gate: [link](https://sonarcloud.io/project/issues?id=rajj28_express)"
+    );
+    expect(markdown).toContain("- `item-2` — reason: guard failed after 2 retries\n  Repro: `node src/cli.ts resume run-1`");
+    expect(markdown).toContain("- `item-1` attempt 1 step `guard`: changed lines 250 > 200");
+    expect(markdown).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
+    expect(markdown).toContain("- Input tokens: 1500");
+    expect(markdown).toContain("- Cached input tokens: 300");
+    expect(markdown).toContain("- Output tokens: 500");
+    expect(markdown).toContain("- Cost: 2.00 INR");
+    expect(markdown).toContain("## Hours unattended\n- 4.50 h");
+    expect(markdown).toContain("## Crashes survived\n- 1");
+    expect(readFileSync(join(dir, "MORNING.md"), "utf8")).toBe(markdown);
+  });
+
+  it("shows not recorded for every missing number instead of zero", () => {
+    const dir = join(tempDir(), "run-empty");
+
+    const markdown = writeMorningReport(dir);
+
+    expect(summaryLines(markdown)).toEqual([
+      "Run run-empty: merged not recorded, needs you not recorded, crashes survived not recorded.",
+      "Sonar issues: before not recorded, after not recorded.",
+      "Unattended not recorded; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
+    ]);
+    expect(markdown).toContain("## Sonar issues\n- Before: not recorded\n- After: not recorded");
+    expect(markdown).toContain(
+      "## Tokens and cost\n- Input tokens: not recorded\n- Cached input tokens: not recorded\n- Output tokens: not recorded\n- Cost: not recorded"
+    );
+    expect(markdown).toContain("## Hours unattended\n- not recorded");
+    expect(markdown).toContain("## Crashes survived\n- not recorded");
+    expect(markdown).toContain("## Work repeated\nnot recorded");
+    expect(markdown).not.toMatch(/merged 0|needs you 0|crashes survived 0|before 0|after 0|Input tokens: 0|Cost: 0\.00|- 0\.00 h/);
+  });
+
+  it("records real zeros when the ledger has events but no merges, crashes or repeats", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started" }),
+      event({ ts: "2026-01-01T22:30:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.finished", data: { ok: true } }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(summaryLines(markdown)).toEqual([
+      "Run run-1: merged 0, needs you 0, crashes survived 0.",
+      "Sonar issues: before not recorded, after not recorded.",
+      "Unattended 1.00 h; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
+    ]);
+    expect(markdown).toContain("## Merged\nNone recorded.");
+    expect(markdown).toContain("## Needs you\nNone recorded.");
+    expect(markdown).toContain("## Work repeated\nNone recorded.");
+  });
+
+  it("marks missing PR and gate links, reasons and repro commands", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ itemId: "item-1", kind: "item.merged" }),
+      event({ itemId: "item-2", kind: "item.merged", data: { prNumber: 7 } }),
+      event({ itemId: "item-3", kind: "item.needs-you" }),
+      event({ itemId: "item-4", kind: "item.needs-you", data: { reason: "test failed", repro: "npm test\n-- --run" } })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- `item-1` — PR not recorded; gate: not recorded");
+    expect(markdown).toContain("- `item-2` — PR #7 (link not recorded); gate: not recorded");
+    expect(markdown).toContain("- `item-3` — reason: not recorded\n  Repro: `node src/cli.ts resume run-1`");
+    expect(markdown).toContain("- `item-4` — reason: test failed\n  Repro: `npm test -- --run`");
+  });
+
+  it("counts repeated work only for the same item, attempt and step", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ itemId: "item-1", attempt: 1, step: "guard", kind: "step.finished" }),
+      event({ itemId: "item-1", attempt: 1, step: "guard", kind: "step.finished" }),
+      event({ itemId: "item-1", attempt: 2, step: "guard", kind: "step.finished" }),
+      event({ itemId: "item-2", attempt: 1, step: "guard", kind: "step.finished" }),
+      event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+    const repeated = markdown.split("## Work repeated\n")[1] ?? "";
+
+    expect(repeated).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
+    expect(repeated).not.toContain("attempt 2");
+    expect(repeated).not.toContain("item-2");
+    expect(repeated).not.toContain("step `test`");
+  });
+
+  it("lists failed steps and crew errors under what went wrong", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: false, error: "npm test exited 1" } }),
+      event({
+        itemId: "item-2",
+        attempt: 2,
+        step: "gate",
+        kind: "step.finished",
+        data: { ok: false, findings: ["check timed out", "missing check run"] }
+      }),
+      event({ agent: "dispatcher", kind: "crew.stopped", data: { error: "STOP file found" } })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- `item-1` attempt 1 step `test`: npm test exited 1");
+    expect(markdown).toContain("- `item-2` attempt 2 step `gate`: check timed out; missing check run");
+    expect(markdown).toContain("- `run` attempt not recorded step `crew.stopped`: STOP file found");
+  });
+
+  it("sums tokens but reports cost as not recorded when any usage lacks a cost", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: true, usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 1 } }
+      }),
+      event({
+        itemId: "item-2",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: true, usage: { inputTokens: 200, cachedInputTokens: 20, outputTokens: 30 } }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- Input tokens: 300");
+    expect(markdown).toContain("- Cached input tokens: 30");
+    expect(markdown).toContain("- Output tokens: 50");
+    expect(markdown).toContain("- Cost: not recorded");
+  });
+});
