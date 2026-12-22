@@ -494,6 +494,7 @@ interface WorktreeProviderOptions {
   workspacePath: string;
   itemId: string;
   timeoutMs: number;
+  env?: Record<string, string>;
   onResult: (result: CommandResult) => void;
 }
 
@@ -514,7 +515,7 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
       const result = await runTracked(input.command, [...(input.args ?? [])], {
         cwd: workspacePath,
         timeoutMs,
-        env: childEnv()
+        env: { ...childEnv(), ...(options.env ?? {}) }
       });
       onResult(result);
       const durationMs = Date.now() - started;
@@ -549,7 +550,8 @@ async function runInWorkspace(
   item: Item,
   workspacePath: string,
   command: string,
-  timeoutMs: number
+  timeoutMs: number,
+  extraEnv?: Record<string, string>
 ): Promise<CommandResult> {
   const tokens = tokenize(command);
   const program = tokens[0];
@@ -560,6 +562,7 @@ async function runInWorkspace(
     workspacePath,
     itemId: item.id,
     timeoutMs,
+    ...(extraEnv !== undefined ? { env: extraEnv } : {}),
     onResult: (result) => {
       captured = result;
     }
@@ -598,10 +601,11 @@ async function run(
   repoRoot: string,
   item: Item,
   command: string,
-  timeoutMs: number
+  timeoutMs: number,
+  env?: Record<string, string>
 ): Promise<CommandResult> {
   const workspace = workspaceFor(config, repoRoot, item);
-  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs);
+  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs, env);
 }
 
 async function runProof(
@@ -816,6 +820,7 @@ export async function runBaselineCheck(
   ];
   const commands = allCommands.filter((entry) => entry.command.trim() !== "");
   const results: BaselineCommandResult[] = [];
+  const coverageDir = mkdtempSync(join(tmpdir(), "night-shift-coverage-"));
   try {
     await prepareBaseline(config, repoRoot);
     for (const entry of commands) {
@@ -826,7 +831,8 @@ export async function runBaselineCheck(
         item,
         path,
         entry.command,
-        config.limits.itemTimeoutMs
+        config.limits.itemTimeoutMs,
+        entry.name === "test" ? { NIGHT_SHIFT_COVERAGE_DIR: coverageDir } : undefined
       );
       const durationMs = Date.now() - started;
       const ok = !result.timedOut && result.exitCode === 0;
@@ -840,6 +846,7 @@ export async function runBaselineCheck(
     }
   } finally {
     await removeWorktree(repoRoot, path);
+    rmSync(coverageDir, { recursive: true, force: true });
   }
   return { ok: results.every((result) => result.ok), results };
 }
@@ -862,7 +869,7 @@ export function createWorkspace(config: Config, options: WorkspaceOptions = {}):
   return {
     prepare: (item) => prepare(config, repoRoot(), item, pins),
     diff: (item) => diff(config, repoRoot(), item, pins),
-    run: (item, command, timeoutMs) => run(config, repoRoot(), item, command, timeoutMs),
+    run: (item, command, timeoutMs, env) => run(config, repoRoot(), item, command, timeoutMs, env),
     commit: (item, message) => commit(config, repoRoot(), item, message, pins),
     push: (item) => push(config, repoRoot(), item, pins),
     cleanup: (item) => cleanup(config, repoRoot(), item),

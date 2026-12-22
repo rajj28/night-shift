@@ -193,7 +193,7 @@ describe("loadConfig", () => {
     expect(knex.sonar.sources).toBe("lib");
     expect(knex.sonar.exclusions).toBe("test/**");
     expect(knex.commands).toEqual({
-      test: "bash -c 'npm run test:unit-only && npm run test:sqlite'",
+      test: "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false bash -c \"npm run test:unit-only && npm run test:sqlite\"'",
       lint: "npm run lint"
     });
     expect(knex.rules.allow).toEqual([
@@ -283,7 +283,7 @@ describe("loadConfig", () => {
     expect(mathjs.sonar.sources).toBe("src");
     expect(mathjs.sonar.exclusions).toBe("test/**");
     expect(mathjs.commands).toEqual({
-      test: "npm run test:src",
+      test: "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm run test:src'",
       lint: "npx eslint --no-eslintrc -c .eslintrc.cjs --resolve-plugins-relative-to . --max-warnings 0 src/ test/ types/"
     });
     expect(mathjs.commands.lint).toContain("--no-eslintrc");

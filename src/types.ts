@@ -210,6 +210,7 @@ export interface ScanPullRequestInput {
   prNumber: number;
   branch: string;
   base: string;
+  coverageReport?: string;
 }
 
 export interface ScanBranchInput {
@@ -323,8 +324,8 @@ export interface WorkspacePort {
   prepare(item: Item): Promise<Workspace>;
   /** Return the worktree diff against the base branch. */
   diff(item: Item): Promise<string>;
-  /** Run a command in the item's worktree with a timeout. */
-  run(item: Item, command: string, timeoutMs: number): Promise<CommandResult>;
+  /** Run a command in the item's worktree with a timeout and optional extra environment. */
+  run(item: Item, command: string, timeoutMs: number, env?: Record<string, string>): Promise<CommandResult>;
   /** Commit all worktree changes with the item trailer. */
   commit(item: Item, message: string): Promise<CommitResult>;
   /** Push the item's branch to the configured remote. */

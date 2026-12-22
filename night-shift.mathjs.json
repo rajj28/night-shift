@@ -17,7 +17,7 @@
     "exclusions": "test/**"
   },
   "commands": {
-    "test": "npm run test:src",
+    "test": "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm run test:src'",
     "lint": "npx eslint --no-eslintrc -c .eslintrc.cjs --resolve-plugins-relative-to . --max-warnings 0 src/ test/ types/"
   },
   "rules": {

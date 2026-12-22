@@ -242,6 +242,8 @@ class FakeWorkspace implements WorkspacePort {
   prepareCalls: string[] = [];
   diffCalls: string[] = [];
   runCalls: { itemId: string; command: string }[] = [];
+  runEnvs: { itemId: string; command: string; env?: Record<string, string> }[] = [];
+  onRun?: (item: Item, command: string, env?: Record<string, string>) => void;
   commitCalls: string[] = [];
   pushCalls: string[] = [];
   cleanupCalls: string[] = [];
@@ -279,8 +281,15 @@ class FakeWorkspace implements WorkspacePort {
     return this.diffText(item);
   }
 
-  async run(item: Item, command: string): Promise<CommandResult> {
+  async run(
+    item: Item,
+    command: string,
+    _timeoutMs?: number,
+    env?: Record<string, string>
+  ): Promise<CommandResult> {
     this.runCalls.push({ itemId: item.id, command });
+    this.runEnvs.push({ itemId: item.id, command, ...(env !== undefined ? { env } : {}) });
+    this.onRun?.(item, command, env);
     this.callOrder.push(`run:${command}`);
     return { ...this.runResult };
   }
@@ -1090,6 +1099,104 @@ describe("createCrew", () => {
     ).toHaveLength(1);
     const savedEvents = h.ledger.read().filter((event) => event.kind === "lesson.saved");
     expect(savedEvents.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("sets NIGHT_SHIFT_COVERAGE_DIR only for commands.test and records a non-empty lcov report", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const coverageDir = join(h.root, "state", "coverage", itemId);
+    h.workspace.onRun = (_item, command, env) => {
+      if (command === "npm test" && env?.NIGHT_SHIFT_COVERAGE_DIR !== undefined) {
+        writeFileSync(join(env.NIGHT_SHIFT_COVERAGE_DIR, "lcov.info"), "SF:src/lib/a.js\nend_of_record\n");
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const testRun = h.workspace.runEnvs.find((call) => call.command === "npm test");
+    const lintRun = h.workspace.runEnvs.find((call) => call.command === "npm run lint");
+    expect(testRun?.env).toEqual({ NIGHT_SHIFT_COVERAGE_DIR: coverageDir });
+    expect(lintRun?.env).toBeUndefined();
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.data?.ok === true);
+    expect(testFinished?.data?.coverageReport).toBe(join(coverageDir, "lcov.info"));
+    expect(existsSync(coverageDir)).toBe(false);
+  });
+
+  it("passes the coverage report to the pull request scan and marks scan.started coverage", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length > 0
+        ? [{ id: 1, name: "SonarQube Cloud", status: "completed", conclusion: "success", headSha: sha, appSlug: "sonarqubecloud" }]
+        : [];
+    h.workspace.onRun = (_item, command, env) => {
+      if (command === "npm test" && env?.NIGHT_SHIFT_COVERAGE_DIR !== undefined) {
+        writeFileSync(join(env.NIGHT_SHIFT_COVERAGE_DIR, "lcov.info"), "SF:src/lib/a.js\nend_of_record\n");
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.scan.prCalls[0]?.coverageReport).toBe(
+      join(h.root, "state", "coverage", itemId, "lcov.info")
+    );
+    const started = h.ledger
+      .read()
+      .find((event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request");
+    expect(started?.data?.coverage).toBe(true);
+  });
+
+  it("never uses a stale coverage report from an earlier attempt", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.config.sonar.scan = "crew";
+    let testRuns = 0;
+    h.workspace.onRun = (_item, command, env) => {
+      if (command !== "npm test" || env?.NIGHT_SHIFT_COVERAGE_DIR === undefined) return;
+      testRuns += 1;
+      if (testRuns === 1) {
+        writeFileSync(join(env.NIGHT_SHIFT_COVERAGE_DIR, "lcov.info"), "SF:src/lib/a.js\nend_of_record\n");
+      }
+    };
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length >= 2
+        ? [{ id: 1, name: "SonarQube Cloud", status: "completed", conclusion: "success", headSha: sha, appSlug: "sonarqubecloud" }]
+        : [];
+    h.scan.prResultFor = (input) =>
+      h.scan.prCalls.length === 1
+        ? { ok: false, sha: input.sha, seconds: 1, result: "failed", reason: "bad" }
+        : { ok: true, sha: input.sha, seconds: 1, result: "success" };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.scan.prCalls).toHaveLength(2);
+    expect(h.scan.prCalls[0]?.coverageReport).toBeDefined();
+    expect(h.scan.prCalls[1]?.coverageReport).toBeUndefined();
+    const started = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request");
+    expect(started.map((event) => event.data?.coverage)).toEqual([true, false]);
+  });
+
+  it("fails the test step when commands.test fails and records no coverage report", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.workspace.runResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+    h.workspace.onRun = (_item, command, env) => {
+      if (command === "npm test" && env?.NIGHT_SHIFT_COVERAGE_DIR !== undefined) {
+        writeFileSync(join(env.NIGHT_SHIFT_COVERAGE_DIR, "lcov.info"), "SF:src/lib/a.js\nend_of_record\n");
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test");
+    expect(testFinished?.data?.ok).toBe(false);
+    expect(testFinished?.data?.coverageReport).toBeUndefined();
   });
 
   it("puts the receipt status from workspace.run in the ledger", async () => {
