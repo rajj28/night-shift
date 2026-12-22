@@ -819,6 +819,7 @@ export function shiftStatus(options: ShiftStatusOptions = {}): ShiftStatus {
         (event) =>
           event.kind === "crew.started" ||
           event.kind === "crew.resumed" ||
+          event.kind === "crew.start-failed" ||
           event.kind === "crew.stopped"
       );
     const stopped = lastCrew !== undefined && lastCrew.kind === "crew.stopped";

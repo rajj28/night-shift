@@ -97,8 +97,14 @@ class FakeForge implements ForgePort {
   prs: PullRequest[] = [];
   mergeCalls: { number: number; sha: string }[] = [];
   headSha = "";
+  failGetRepoOnce?: Error;
 
   async getRepo(): Promise<RepoInfo> {
+    if (this.failGetRepoOnce !== undefined) {
+      const error = this.failGetRepoOnce;
+      this.failGetRepoOnce = undefined;
+      throw error;
+    }
     return {
       owner: "rajj28",
       name: "express",
@@ -521,5 +527,34 @@ describe("cli", () => {
     await expect(resume({ configPath: h.configPath, ports: h.ports })).rejects.toThrow(
       /No run to resume/
     );
+  });
+
+  it("keeps the same run id after a failed start check", async () => {
+    const h = setupCliHarness();
+    h.forge.failGetRepoOnce = new Error("network down");
+    await expect(
+      run({ configPath: h.configPath, ports: h.ports, maxItems: 1, crewOptions: FAST_CREW })
+    ).rejects.toThrow(/network down/);
+    const current = JSON.parse(
+      readFileSync(join(h.root, "state", "current-run.json"), "utf8")
+    ) as { runId: string };
+    const events = openLedger(join(h.root, "runs", current.runId)).read();
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(false);
+    const currentStatus = await status({ configPath: h.configPath });
+    expect(currentStatus.runId).toBe(current.runId);
+    expect(currentStatus.stopped).toBe(false);
+
+    const second = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(second.runId).toBe(current.runId);
+    expect(second.merged).toHaveLength(1);
+    const after = openLedger(join(h.root, "runs", current.runId)).read();
+    expect(after.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(after.some((event) => event.kind === "crew.stopped")).toBe(true);
   });
 });

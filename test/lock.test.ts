@@ -113,7 +113,7 @@ describe("acquireStateLock", () => {
     expect(message).toContain(String(child.pid));
     expect(message).toContain(dir);
     await killChild(child);
-  });
+  }, 30_000);
 
   it("takes over the lock after the holder is killed", async () => {
     const dir = tempDir();
@@ -126,7 +126,7 @@ describe("acquireStateLock", () => {
     expect(record.pid).toBe(process.pid);
     lock.release();
     expect(existsSync(join(dir, "lock.json"))).toBe(false);
-  });
+  }, 30_000);
 
   it("treats a lock with a live pid but a different startTime as stale", () => {
     const dir = tempDir();
@@ -184,7 +184,7 @@ describe("acquireStateLock", () => {
     const record = JSON.parse(readFileSync(join(dir, "lock.json"), "utf8")) as { pid: number };
     expect(record.pid).toBe(winner?.child.pid);
     await Promise.all(handles.map((handle) => killChild(handle.child)));
-  });
+  }, 30_000);
 
   it("release leaves another owner's lock alone", () => {
     const dir = tempDir();

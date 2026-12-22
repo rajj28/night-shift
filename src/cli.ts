@@ -201,6 +201,7 @@ function ledgerHasStopped(config: Config, runId: string): boolean {
       (event) =>
         event.kind === "crew.started" ||
         event.kind === "crew.resumed" ||
+        event.kind === "crew.start-failed" ||
         event.kind === "crew.stopped"
     );
   return last !== undefined && last.kind === "crew.stopped";
@@ -330,6 +331,7 @@ export async function status(options: CliStatusOptions = {}): Promise<StatusResu
         (event) =>
           event.kind === "crew.started" ||
           event.kind === "crew.resumed" ||
+          event.kind === "crew.start-failed" ||
           event.kind === "crew.stopped"
       );
     result.stopped = lastCrew !== undefined && lastCrew.kind === "crew.stopped";

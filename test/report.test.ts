@@ -219,6 +219,23 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("- `run` attempt not recorded step `crew.stopped`: STOP file found");
   });
 
+  it("lists a failed start check under what went wrong", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({
+        ts: "2026-01-01T22:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.start-failed",
+        data: { error: "network down" }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- `run` attempt not recorded step `crew.start-failed`: network down");
+    expect(markdown).toContain("## Crashes survived\n- 0");
+  });
+
   it("lists service waits by service with count and total minutes", () => {
     const dir = join(tempDir(), "run-1");
     writeLedger(dir, [

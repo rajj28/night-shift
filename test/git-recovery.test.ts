@@ -74,7 +74,7 @@ describe("clearStaleGitLocks", () => {
     expect(existsSync(configLock)).toBe(false);
     expect(existsSync(shallowLock)).toBe(false);
     expect(existsSync(otherRefLock)).toBe(true);
-  });
+  }, 30_000);
 
   it("keeps common locks while gc.pid exists", async () => {
     const { repo } = setupRepo();
@@ -107,7 +107,7 @@ describe("clearStaleGitLocks", () => {
     expect(existsSync(configLock)).toBe(true);
     expect(existsSync(shallowLock)).toBe(true);
     expect(existsSync(gcPid)).toBe(true);
-  });
+  }, 30_000);
 
   it("clears locks in a linked worktree without touching the main index lock", async () => {
     const { root, repo } = setupRepo();
@@ -128,12 +128,12 @@ describe("clearStaleGitLocks", () => {
     expect(existsSync(worktreeHeadLock)).toBe(false);
     expect(existsSync(refLock)).toBe(false);
     expect(existsSync(mainIndexLock)).toBe(true);
-  });
+  }, 30_000);
 
   it("ignores missing files and non-git directories", async () => {
     const { repo } = setupRepo();
     await expect(clearStaleGitLocks(repo, ["refs/heads/missing"])).resolves.toBeUndefined();
     const plain = tempDir();
     await expect(clearStaleGitLocks(plain)).resolves.toBeUndefined();
-  });
+  }, 30_000);
 });

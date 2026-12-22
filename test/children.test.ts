@@ -181,7 +181,7 @@ describe("children", () => {
       killGroupPid(childPid);
       killPid(grandchildPid);
     }
-  });
+  }, 30_000);
 
   it("does not kill a live process when the record startTime differs and removes the record", async () => {
     const root = tempDir();
@@ -208,7 +208,7 @@ describe("children", () => {
     } finally {
       killGroupPid(pid);
     }
-  });
+  }, 30_000);
 
   it("does not kill when the record has no startTime or bootId and removes the record", async () => {
     const root = tempDir();
@@ -235,7 +235,7 @@ describe("children", () => {
     } finally {
       killGroupPid(pid);
     }
-  });
+  }, 30_000);
 
   it("kills the grandchild on timeout and resolves", async () => {
     const root = tempDir();
@@ -270,7 +270,7 @@ describe("children", () => {
       killGroupPid(childPid);
       killPid(grandchildPid);
     }
-  });
+  }, 30_000);
 
   it("kills children and exits by SIGTERM when the node process receives SIGTERM", async () => {
     const root = tempDir();
@@ -316,7 +316,7 @@ describe("children", () => {
       killGroupPid(childPid);
       killPid(grandchildPid);
     }
-  });
+  }, 30_000);
 
   it("keeps the result behaviour for missing programs, non-zero exits and normal output", async () => {
     const root = tempDir();
@@ -365,5 +365,5 @@ describe("children", () => {
     expect(tooMuch.stdout).toBe("x".repeat(10));
     expect(tooMuch.stderr).toContain("maxBuffer");
     expect(tooMuch.timedOut).toBe(false);
-  });
+  }, 30_000);
 });

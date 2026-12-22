@@ -2087,6 +2087,19 @@ async function handleStepOutcome(
     (step === "code" || step === "guard" || step === "test" || step === "gate");
   if (retryable && item.attempts <= deps.config.limits.retries) {
     const nextAttempt = item.attempts + 1;
+    const findings = failureFindings.length > 0 ? failureFindings : [reason];
+    const handoffLogged = deps.ledger
+      .read()
+      .some(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === item.id &&
+          event.to === "coder" &&
+          event.attempt === nextAttempt
+      );
+    if (!handoffLogged) {
+      logHandoff(deps, runId, "gatekeeper", "coder", item.id, nextAttempt, { findings });
+    }
     const updated = updateItem(deps.queue, item.id, {
       status: "active",
       attempts: nextAttempt,
@@ -2098,9 +2111,6 @@ async function handleStepOutcome(
       attempts: nextAttempt,
       reason: undefined
     };
-    logHandoff(deps, runId, "gatekeeper", "coder", nextItem.id, nextAttempt, {
-      findings: failureFindings.length > 0 ? failureFindings : [reason]
-    });
     return { kind: "retry", item: nextItem };
   }
   const failureAgent: AgentName = step === "code" ? "coder" : "gatekeeper";
@@ -2263,6 +2273,7 @@ function isInterrupted(events: LedgerEvent[]): boolean {
       (event) =>
         event.kind === "crew.started" ||
         event.kind === "crew.resumed" ||
+        event.kind === "crew.start-failed" ||
         event.kind === "crew.stopped"
     );
   return hasStarted && lastCrew !== undefined && lastCrew.kind !== "crew.stopped";
@@ -2275,6 +2286,7 @@ async function logCrewStart(
   shouldResume: boolean,
   now: () => Date
 ): Promise<void> {
+  const hasStarted = deps.ledger.read().some((event) => event.kind === "crew.started");
   if (shouldResume) {
     deps.ledger.append({
       ts: now().toISOString(),
@@ -2282,7 +2294,7 @@ async function logCrewStart(
       agent: "dispatcher",
       kind: "crew.resumed"
     });
-    return;
+    if (hasStarted) return;
   }
   const counts = await readSonarCounts(deps);
   const data: Record<string, unknown> = {
@@ -2381,7 +2393,7 @@ async function runNight(
       ts: now().toISOString(),
       runId,
       agent: "dispatcher",
-      kind: "crew.stopped",
+      kind: "crew.start-failed",
       data: { error: shortReason(message) }
     });
     throw error;
@@ -2398,6 +2410,11 @@ async function runNight(
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
+  for (const item of deps.queue.list()) {
+    if (item.status === "queued" || item.status === "active") {
+      await reconcileTerminalItem(deps, item);
+    }
+  }
   await refreshQueueFromSonar(deps, runId);
   const lessons = lessonsFor(deps, runId);
   await reconcileLessons(deps, runId, lessons);

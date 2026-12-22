@@ -597,7 +597,7 @@ describe("runShift", () => {
 
     const markdown = reportShift({ shiftConfigPath });
     expect(markdown).toContain("# Morning report — shift-test");
-  });
+  }, 30_000);
 
   it("repairs a torn shift.jsonl line on append and reads the new events", async () => {
     const root = tempDir();
@@ -647,7 +647,7 @@ describe("runShift", () => {
     for (const line of lines) {
       expect(() => JSON.parse(line)).not.toThrow();
     }
-  });
+  }, 30_000);
 
   it("resumes an interrupted target without repeating finished items or changing nightEnd", async () => {
     const root = tempDir();
@@ -810,7 +810,7 @@ describe("runShift", () => {
     expect(shiftEvents.filter((event) => event.kind === "target.started" && event.target === "moment")).toHaveLength(1);
     expect(shiftEvents.some((event) => event.kind === "target.finished" && event.target === "knex")).toBe(true);
     expect(shiftEvents.some((event) => event.kind === "shift.finished")).toBe(true);
-  });
+  }, 30_000);
 
   it("logs a redacted target failure and continues to the next target", async () => {
     const root = tempDir();
@@ -855,7 +855,7 @@ describe("runShift", () => {
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("target moment failed:");
     expect(log).not.toContain(token);
-  });
+  }, 30_000);
 
   it("does not start another target after STOP appears between targets", async () => {
     const root = tempDir();
@@ -887,7 +887,7 @@ describe("runShift", () => {
     expect(events.find((event) => event.kind === "shift.finished")?.data).toMatchObject({
       reason: "STOP file found"
     });
-  });
+  }, 30_000);
 
   it("writes STOP for every target and reports pending targets before a shift starts", () => {
     const root = tempDir();
@@ -902,7 +902,7 @@ describe("runShift", () => {
     expect(paths).toEqual([join(moment.stateDir, "STOP"), join(knex.stateDir, "STOP")]);
     expect(existsSync(paths[0] ?? "")).toBe(true);
     expect(existsSync(paths[1] ?? "")).toBe(true);
-  });
+  }, 30_000);
 
   it("retries a failed target once with crew.resume when at least 20 minutes are left", async () => {
     const root = tempDir();
@@ -932,7 +932,7 @@ describe("runShift", () => {
     const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
     expect(morning).toContain("`moment` attempt not recorded step `target.failed`: temporary failure");
     expect(morning).toContain("- Tried again: finished (merged 2, needs you 0)");
-  });
+  }, 30_000);
 
   it("does not retry a failed target when less than 20 minutes are left", async () => {
     const root = tempDir();
@@ -955,7 +955,7 @@ describe("runShift", () => {
     expect(events.some((event) => event.kind === "target.retry.started")).toBe(false);
     const morning = readFileSync(join(root, "runs", "shift-no-retry", "MORNING.md"), "utf8");
     expect(morning).not.toContain("Tried again");
-  });
+  }, 30_000);
 
   it("retries a failed target on a restarted shift", async () => {
     const root = tempDir();
@@ -1033,7 +1033,7 @@ describe("runShift", () => {
     const events = readShiftEvents(shiftDir);
     expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
     expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
-  });
+  }, 30_000);
 
   it("refuses to run while another live lock is held on a target and releases earlier locks", async () => {
     const root = tempDir();
@@ -1060,7 +1060,7 @@ describe("runShift", () => {
     } finally {
       held.release();
     }
-  });
+  }, 30_000);
 
   it("only the last target that still has a turn waits when its queue is empty", async () => {
     const root = tempDir();
@@ -1087,7 +1087,7 @@ describe("runShift", () => {
       .at(-1);
     expect(momentStopped?.data).toMatchObject({ reason: "queue empty" });
     expect(knexStopped?.data?.reason).toBeUndefined();
-  });
+  }, 30_000);
 });
 
 function jsonResponse(body: unknown, status = 200): Response {

@@ -2066,4 +2066,155 @@ describe("createCrew", () => {
       .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
     expect(testFinished?.data?.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
   });
+
+  it("logs crew.start-failed instead of crew.stopped when the start check fails and resumes the same run", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    const originalAppend = h.ledger.append.bind(h.ledger);
+    let killed = false;
+    h.ledger.append = (event) => {
+      if (!killed && event.kind === "crew.stopped") {
+        killed = true;
+        throw new Error("killed before stop");
+      }
+      originalAppend(event);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before stop/);
+    expect(h.ledger.read().some((event) => event.kind === "crew.stopped")).toBe(false);
+    expect(existsSync(join(h.runDir, "checkpoints.jsonl"))).toBe(true);
+    h.ledger.append = originalAppend;
+
+    h.forge.getRepo = async () => {
+      throw new Error("network down");
+    };
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew2.run(h.runId)).rejects.toThrow(/network down/);
+    const afterFail = h.ledger.read();
+    expect(afterFail.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(afterFail.some((event) => event.kind === "crew.stopped")).toBe(false);
+
+    h.forge.getRepo = async () => ({
+      owner: "rajj28",
+      name: "express",
+      fork: true,
+      parent: { owner: "expressjs", name: "express" },
+      defaultBranch: "master"
+    });
+    const crew3 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew3.run(h.runId);
+    expect(result.runId).toBe(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "crew.resumed")).toBe(true);
+  });
+
+  it("logs crew.started with the before count when resuming after a kill during the opening scan", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    const originalAppend = h.ledger.append.bind(h.ledger);
+    let killed = false;
+    h.ledger.append = (event) => {
+      if (!killed && event.kind === "scan.finished") {
+        killed = true;
+        throw new Error("killed during scan");
+      }
+      originalAppend(event);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed during scan/);
+    const before = h.ledger.read();
+    expect(before.some((event) => event.kind === "crew.started")).toBe(false);
+    expect(before.some((event) => event.kind === "scan.started")).toBe(true);
+    h.ledger.append = originalAppend;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const started = h.ledger.read().find((event) => event.kind === "crew.started");
+    expect(started?.data).toMatchObject({ sonarBefore: 1, sonarBeforeAll: 1 });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).not.toContain("before not recorded");
+  });
+
+  it("reconciles a merged item in the queue before the item limit stops the loop", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.status === "merged") {
+        killed = true;
+        throw new Error("killed before queue update");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before queue update/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.queue.get(itemId)?.status).toBe("active");
+    expect(
+      h.ledger.read().some((event) => event.kind === "item.merged" && event.itemId === itemId)
+    ).toBe(true);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const resumed = await crew2.resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.status).toBe("merged");
+    expect(h.forge.mergeCalls).toHaveLength(1);
+
+    const crew3 = createCrew(h.deps, crewOptions(h, 2));
+    const next = await crew3.resume(h.runId);
+    expect(next.merged).toEqual([itemId, "javascript-s6861-src-lib-b-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(2);
+    expect(
+      h.ledger
+        .read()
+        .filter((event) => event.kind === "item.merged" && event.itemId === itemId)
+    ).toHaveLength(1);
+  });
+
+  it("keeps the retry findings and logs one handoff when killed between the handoff and the attempt bump", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.diffText = () => badDiff();
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    const handoffsBefore = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === itemId &&
+          event.to === "coder" &&
+          event.attempt === 2
+      );
+    expect(handoffsBefore).toHaveLength(1);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("file outside item");
+    const handoffsAfter = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === itemId &&
+          event.to === "coder" &&
+          event.attempt === 2
+      );
+    expect(handoffsAfter).toHaveLength(1);
+  });
 });

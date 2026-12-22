@@ -130,13 +130,13 @@ function extractFailures(events: LedgerEvent[]): Failure[] {
         step: event.step ?? "unknown",
         detail: detail.replace(/\s+/g, " ").trim()
       });
-    } else if (event.kind === "crew.stopped") {
+    } else if (event.kind === "crew.stopped" || event.kind === "crew.start-failed") {
       const error = firstString(data, ["error"]);
       if (error !== null) {
         failures.push({
           itemId: event.itemId ?? "run",
           attempt: null,
-          step: "crew.stopped",
+          step: event.kind,
           detail: error.replace(/\s+/g, " ").trim()
         });
       }
@@ -181,7 +181,11 @@ function extractRepeated(events: LedgerEvent[]): RepeatedWork[] | null {
 
 function countCrashes(events: LedgerEvent[]): number | null {
   const hasCrew = events.some(
-    (event) => event.kind === "crew.started" || event.kind === "crew.resumed" || event.kind === "crew.stopped"
+    (event) =>
+      event.kind === "crew.started" ||
+      event.kind === "crew.resumed" ||
+      event.kind === "crew.start-failed" ||
+      event.kind === "crew.stopped"
   );
   if (!hasCrew) return null;
   return events.filter((event) => event.kind === "crew.resumed").length;
@@ -838,6 +842,10 @@ function describeLedgerEvent(event: LedgerEvent): string {
       return "crew started";
     case "crew.resumed":
       return "crew resumed after a restart";
+    case "crew.start-failed": {
+      const reason = firstString(data, ["reason", "error"]);
+      return reason === null ? "crew failed to start" : `crew failed to start: ${reason}`;
+    }
     case "crew.stopped": {
       const reason = firstString(data, ["reason", "error"]);
       return reason === null ? "crew stopped" : `crew stopped: ${reason}`;
