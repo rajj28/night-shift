@@ -7,6 +7,7 @@ import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
 import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
 import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
+import { writeMorningReport } from "../src/report.ts";
 import type {
   CheckRun,
   CoderPort,
@@ -18,6 +19,10 @@ import type {
   CreatePullRequestInput,
   CrewDeps,
   ForgePort,
+  InvestigationBrief,
+  InvestigatorPort,
+  InvestigatorRequest,
+  InvestigatorResult,
   Item,
   Ledger,
   LessonsPort,
@@ -386,6 +391,39 @@ class FakeCoder implements CoderPort {
   }
 }
 
+const DEFAULT_BRIEF: InvestigationBrief = {
+  wrong: "The variable is unused.",
+  cause: "It was left behind after a refactor.",
+  mustNotChange: ["public API"],
+  tests: ["test/foo.test.js"],
+  risk: "low",
+  riskReason: "Only removes an unused local."
+};
+
+class FakeInvestigator implements InvestigatorPort {
+  calls: InvestigatorRequest[] = [];
+  result: InvestigatorResult = {
+    ok: true,
+    brief: { ...DEFAULT_BRIEF },
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5,
+    usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+  };
+  onInvestigate?: (request: InvestigatorRequest) => void;
+  resultFor?: (request: InvestigatorRequest) => InvestigatorResult | undefined;
+  error?: unknown;
+
+  async investigate(request: InvestigatorRequest): Promise<InvestigatorResult> {
+    this.calls.push(request);
+    this.onInvestigate?.(request);
+    if (this.error !== undefined) throw this.error;
+    const custom = this.resultFor?.(request);
+    if (custom !== undefined) return custom;
+    return { ...this.result };
+  }
+}
+
 interface Harness {
   root: string;
   repo: string;
@@ -396,6 +434,7 @@ interface Harness {
   forge: FakeForge;
   workspace: FakeWorkspace;
   coder: FakeCoder;
+  investigator: FakeInvestigator;
   scan: FakeScan;
   deps: CrewDeps;
   now: () => Date;
@@ -453,6 +492,7 @@ function setupHarness(
     retries?: number;
     nightHours?: number;
     maxItems?: number;
+    investigator?: boolean;
   } = {}
 ): Harness {
   const root = tempDir();
@@ -483,6 +523,7 @@ function setupHarness(
   const forge = new FakeForge(shared);
   const workspace = new FakeWorkspace(repo, shared);
   const coder = new FakeCoder();
+  const investigator = new FakeInvestigator();
   const scan = new FakeScan();
   let current = new Date("2026-01-01T00:00:00.000Z");
   const now = (): Date => new Date(current);
@@ -490,6 +531,7 @@ function setupHarness(
     current = new Date(current.getTime() + ms);
   };
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan, now };
+  if (options.investigator === true) deps.investigator = investigator;
   return {
     root,
     repo,
@@ -500,6 +542,7 @@ function setupHarness(
     forge,
     workspace,
     coder,
+    investigator,
     scan,
     deps,
     now,
@@ -2233,5 +2276,194 @@ describe("createCrew", () => {
       .read()
       .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
     expect(testFinished?.data?.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
+  });
+
+  it("passes the investigator brief to the coder on attempt 1 and on a retry", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1, investigator: true });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.investigator.calls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[0]?.brief).toEqual(DEFAULT_BRIEF);
+    expect(h.coder.calls[1]?.brief).toEqual(DEFAULT_BRIEF);
+    const investigateFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(investigateFinished?.data?.investigator).toMatchObject({
+      mode: "agent",
+      modelCalls: 2,
+      toolCalls: 1,
+      durationMs: 5
+    });
+  });
+
+  it("falls back to plain investigation when the agent returns ok false", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    h.investigator.result = {
+      ok: false,
+      reason: "model unavailable\nsecond line",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 7,
+      usage: { inputTokens: 50, cachedInputTokens: 5, outputTokens: 10, costInr: 0.005 }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(finished?.data?.ok).toBe(true);
+    expect(finished?.data?.brief).toBeUndefined();
+    expect(finished?.data?.investigator).toMatchObject({
+      mode: "plain",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 7,
+      reason: "model unavailable second line"
+    });
+    expect(finished?.data?.usage).toEqual({
+      inputTokens: 50,
+      cachedInputTokens: 5,
+      outputTokens: 10,
+      costInr: 0.005
+    });
+  });
+
+  it("falls back to plain investigation when the agent throws and redacts the reason", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const token = `ghp_${"a".repeat(36)}`;
+    h.investigator.error = new Error(`boom ${token}\nnext line`);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    const investigator = finished?.data?.investigator as Record<string, unknown>;
+    expect(investigator.mode).toBe("plain");
+    expect(String(investigator.reason)).toContain("boom");
+    expect(String(investigator.reason)).toContain("[redacted]");
+    expect(String(investigator.reason)).not.toContain(token);
+    expect(String(investigator.reason)).not.toContain("\n");
+  });
+
+  it("falls back to plain investigation when workspace.prepare throws during investigate", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const originalPrepare = h.workspace.prepare.bind(h.workspace);
+    let prepareCalls = 0;
+    h.workspace.prepare = async (item) => {
+      prepareCalls += 1;
+      if (prepareCalls === 1) throw new Error("worktree prepare failed");
+      return originalPrepare(item);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.investigator.calls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(finished?.data?.investigator).toMatchObject({
+      mode: "plain",
+      modelCalls: 0,
+      toolCalls: 0,
+      reason: "worktree prepare failed"
+    });
+  });
+
+  it("reuses a finished investigate brief on resume without calling the investigator again", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:01.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "investigator",
+      kind: "step.finished",
+      step: "investigate",
+      data: {
+        ok: true,
+        issueKeys: item.issueKeys,
+        lessons: [],
+        brief: DEFAULT_BRIEF,
+        investigator: { mode: "agent", modelCalls: 2, toolCalls: 1, durationMs: 5 }
+      }
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([item.id]);
+    expect(h.investigator.calls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toEqual(DEFAULT_BRIEF);
+    const investigateFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(investigateFinished).toHaveLength(1);
+  });
+
+  it("does not let a brief naming other files change what the guard allows", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0, investigator: true });
+    h.investigator.result = {
+      ...h.investigator.result,
+      brief: {
+        wrong: "Change src/lib/b.js too",
+        cause: "shared helper",
+        mustNotChange: ["package.json"],
+        tests: ["test/other.test.js"],
+        risk: "high",
+        riskReason: "touches other files"
+      }
+    };
+    h.workspace.diffText = () => badDiff();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief?.mustNotChange).toEqual(["package.json"]);
+    const guardFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "guard");
+    expect(guardFinished?.data?.ok).toBe(false);
+    expect((guardFinished?.data?.findings as string[]).join(" ")).toContain("file outside item");
+  });
+
+  it("counts the investigate usage in the morning report totals", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("- Input tokens: 110");
+    expect(markdown).toContain("- Cached input tokens: 11");
+    expect(markdown).toContain("- Output tokens: 22");
+    expect(markdown).toContain("- Cost: 0.02 INR");
   });
 });

@@ -11,7 +11,7 @@ The target configured in `night-shift.config.json` is a fork of moment/moment: g
 | Agent | What it does | Hands to |
 |---|---|---|
 | Dispatcher | Splits open SonarQube issues into one item per file and rule, keeps the queue moving, refreshes the queue from SonarQube, and logs crew start and stop. | Investigator |
-| Investigator | Confirms the SonarQube issue is still open and that the item is fixable (allowed rule, non-empty file), and recalls lessons for the rule. | Coder |
+| Investigator | Confirms the SonarQube issue is still open and that the item is fixable (allowed rule, non-empty file), and recalls lessons for the rule. Then an Omega agent with a model reads the code through three read-only tools and writes a short brief for Tirion: what is wrong, the likely cause, what must not change, which tests cover it, and the risk. | Coder |
 | Coder | Runs Tirion headless in the item's worktree to make the fix. | Gatekeeper |
 | Gatekeeper | Checks the diff, runs tests and lint, commits and pushes, opens or finds the pull request, waits for the SonarQube gate on the pushed commit, and merges only when it is green. | Dispatcher (merged or needs-you), Coder (retry with findings), Night Editor (report) |
 | Night Editor | Writes the morning report from the run ledger only. | Nobody |
@@ -22,7 +22,7 @@ Tirion makes every code change to the target repository. No other agent writes c
 
 Steps run in this order for each item:
 
-1. `investigate`: the Investigator checks that the SonarQube issue is still open and that the item is fixable.
+1. `investigate`: the Investigator checks that the SonarQube issue is still open and that the item is fixable, then writes a brief for Tirion. The brief is advice only: it cannot change which file Tirion may edit, and the guard, the tests and the SonarQube gate still decide.
 2. `code`: the Coder runs Tirion in the item's worktree on branch `night-shift/<item id>`, with the SonarQube messages, findings from the last attempt, and recalled lessons.
 3. `guard`: the Gatekeeper checks the diff against the guard rules.
 4. `test`: the Gatekeeper runs `commands.test` and then `commands.lint` in the worktree.
@@ -52,7 +52,7 @@ flowchart TD
 ## What happens when something breaks
 
 - **Crash and restart.** State is saved after every step. The ledger is `runs/<runId>/ledger.jsonl` with a readable `runs/<runId>/night.log`, the queue is `state/queue.json`, and workflow checkpoints are in `runs/<runId>/checkpoints/`. `node src/cli.ts run` resumes the current interrupted run, and `node src/cli.ts resume` resumes it explicitly. A step whose `step.finished` event is already in the ledger for that item and attempt never runs again; its saved result is reused. An item left `active` is claimed first on resume.
-- **SonarQube or the model is down.** Service errors (HTTP 401, 402, 403, 429, 5xx, network errors and timeouts) are treated as service problems. The step is not recorded as finished, its checkpoint is removed, and a `service.waiting` event is logged. The crew waits with exponential backoff from 30 seconds up to 10 minutes, checking the STOP file and the night end time while it waits, then retries the same step. If the SonarQube check run never appears, the item becomes needs-you after two waits.
+- **SonarQube or the model is down.** Service errors (HTTP 401, 402, 403, 429, 5xx, network errors and timeouts) are treated as service problems. The step is not recorded as finished, its checkpoint is removed, and a `service.waiting` event is logged. The crew waits with exponential backoff from 30 seconds up to 10 minutes, checking the STOP file and the night end time while it waits, then retries the same step. If the SonarQube check run never appears, the item becomes needs-you after two waits. The Investigator's own model call is the exception. If it fails, the crew does not wait: the item carries on without a brief.
 - **A failed check goes back to Tirion.** A failed guard, test or gate records a failure lesson and hands the item back to the Coder with the findings for the next attempt. Retries skip `investigate`. A failed `code` step also retries. A guard failure with no diff, a closed pull request, a missing pushed sha and a failed merge are not retried.
 - **Retries run out.** `limits.retries` is 2, so an item gets an initial attempt plus two retries. When attempts run out, the item becomes `needs-you` with a reason, the ledger records `item.needs-you`, the worktree is removed and the branch is kept. The item is left for a human: the morning report gives the reason and the PR or SonarQube finding, and `resume` does not pick it up again.
 
@@ -80,7 +80,7 @@ Run the plug test:
 npm run plug-test
 ```
 
-It kills the crew during a SonarQube outage, a failed test, a scan, and three step points, resumes it each time, and checks that no work was repeated, no items were lost, no duplicate pull requests were created, worktrees were excluded, and lessons were saved. You can pass a seed:
+It kills the crew during a SonarQube outage, a failed test, a scan, and three step points, resumes it each time, and checks that no work was repeated, no items were lost, no duplicate pull requests were created, worktrees were excluded, and lessons were saved. It uses fake versions of Tirion, SonarQube and GitHub, but the process kill is real. You can pass a seed:
 
 ```bash
 node scripts/plug-test.ts --seed 1
@@ -108,10 +108,10 @@ node src/cli.ts report
   ```
 
 - Install and configure Tirion. The Coder runs the `tirion` CLI headless in the item's worktree, so `tirion` must be on `PATH` and its provider credentials must be configured. Set the model profile in `night-shift.config.json` under `tirion.modelProfile` and `tirion.profiles.<name>` with `provider`, `model` and `pricing`. The repo config uses profile `sarvam`: provider `sarvam`, model `deepseekv4.1-flash-1214`, priced in INR.
-- Set `GITHUB_TOKEN_FILE` and `SONAR_TOKEN_FILE`. Each variable names a file that holds the secret; never put the secret itself in the environment. `.env.example` shows the shape. The GitHub token needs access to the fork (push, pull requests, checks, merge) and the SonarQube token needs access to the project's issues and scan API.
+- Set `GITHUB_TOKEN_FILE` and `SONAR_TOKEN_FILE`. Each variable names a file that holds the secret; never put the secret itself in the environment. `.env.example` shows the shape. The GitHub token needs access to the fork (push, pull requests, checks, merge) and the SonarQube token needs access to the project's issues and scan API. `SARVAM_KEY_FILE` is optional and is used only by the Investigator; without it, items use the plain investigation.
 - Prepare the target clone at `paths.targetDir` (default `../moment-fork`). Its `origin` must point at the configured fork (`rajj28/moment`). The crew creates worktrees under `paths.worktreesDir` and adds that directory to the clone's `.git/info/exclude`. It also keeps a scan clone at `<targetDir>/.worktrees/.scan`.
 - Turn off Automatic Analysis on the target SonarQube Cloud project when `sonar.scan` is `crew`, because the crew scans pull requests itself. With `sonar.scan` set to `automatic`, the crew does not run the scanner and waits for an existing check run.
-- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization`, `sonar.projectKey`, `sonar.sources` and `sonar.exclusions`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. `sonar.sources` defaults to `src` and `sonar.exclusions` to `src/test/**`. The crew scans only the source folder and leaves generated files and tests out. Target configs for knex and nodemailer are included as `night-shift.knex.json` and `night-shift.nodemailer.json`.
+- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization`, `sonar.projectKey`, `sonar.sources` and `sonar.exclusions`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. `sonar.sources` defaults to `src` and `sonar.exclusions` to `src/test/**`. The crew scans only the source folder and leaves generated files and tests out. Target configs for knex and nodemailer are included as `night-shift.knex.json` and `night-shift.nodemailer.json`. Removing the `investigator` section turns the agent off.
 - Start a night:
 
   ```bash
@@ -134,7 +134,7 @@ Results of the overnight run go here.
 
 ## Tools used
 
-Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. Claude Code was used for planning, writing the task prompts, running commands and reviewing the diffs. Agents run on Omega (@future-agi/omega-core, omega-memory, omega-sdk). SonarQube Cloud checks both this repo and the target.
+Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. Claude Code was used for planning, writing the task prompts, running commands and reviewing the diffs. Each item runs as an Omega workflow with checkpoints (@future-agi/omega-core), lessons are kept in Omega's file memory store (omega-memory), and test and lint commands run through Omega's governed harness (omega-sdk). In the investigate step, the Investigator is an Omega agent with a model and three read-only tools. It writes a short brief that Tirion gets as advice; if it fails or takes more than 60 seconds, the crew carries on without the brief and records why. The other roles are fixed code: the Coder step calls Tirion, and the Gatekeeper decides with checks, not with a model. SonarQube Cloud checks both this repo and the target.
 
 ## Known limits
 

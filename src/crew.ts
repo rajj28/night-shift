@@ -27,6 +27,7 @@ import type {
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
+import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
@@ -1456,7 +1457,14 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
     return { ok: false, findings: ["issue no longer exists"], reason: "issue no longer exists" };
   }
   const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
-  return { ok: true, issueKeys: openKeys, lessons };
+  const result: StepResult = { ok: true, issueKeys: openKeys, lessons };
+  if (deps.investigator !== undefined) {
+    const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+    if (outcome.brief !== undefined) result.brief = outcome.brief;
+    if (outcome.usage !== undefined) result.usage = outcome.usage;
+    result.investigator = outcome.meta;
+  }
+  return result;
 }
 
 async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
@@ -1472,12 +1480,15 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   ctx.workspace = workspace;
   const previous = contentOf(input);
   const lessons = stringArrayField(previous, "lessons");
+  const investigate = finishedResult(deps.ledger, item.id, 1, "investigate");
+  const brief = investigate === null ? undefined : validateBrief(investigate.brief);
   const result = await deps.coder.fix({
     item,
     workspace,
     findings,
     attempt,
-    ...(lessons.length > 0 ? { lessons } : {})
+    ...(lessons.length > 0 ? { lessons } : {}),
+    ...(brief !== undefined ? { brief } : {})
   });
   if (result.serviceProblem === true) {
     return serviceResult(result.service ?? "tirion", result.reason ?? result.summary);
