@@ -83,7 +83,7 @@ function makeConfig(root: string): Config {
   return {
     target: { owner: "rajj28", repo: "express", branch: "master" },
     github: { apiUrl: "https://api.github.com" },
-    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key", scan: "automatic" },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: { allow: [], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },

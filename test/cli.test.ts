@@ -230,7 +230,8 @@ function setupCliHarness(): CliHarness {
     sonar: {
       hostUrl: "https://sonarcloud.io",
       organization: "rajj28",
-      projectKey: "rajj28_express"
+      projectKey: "rajj28_express",
+      scan: "automatic"
     },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: {

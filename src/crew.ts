@@ -44,6 +44,7 @@ import type {
   LessonsPort,
   PullRequest,
   Queue,
+  ScanResult,
   StepName,
   Workspace
 } from "./types.ts";
@@ -69,8 +70,6 @@ const STEP_AGENTS: Record<StepName, AgentName> = {
   gate: "gatekeeper",
   merge: "gatekeeper"
 };
-
-const SONAR_APP_SLUGS = new Set(["sonarqubecloud", "sonarcloud"]);
 
 export const CREW_AGENT_IDS: readonly AgentName[] = [
   "dispatcher",
@@ -119,6 +118,7 @@ interface ItemOutcome {
 interface GateWaitResult {
   ok: boolean;
   findings: string[];
+  missingCheck?: boolean;
 }
 
 interface ServiceProblem {
@@ -584,6 +584,127 @@ function logHandoff(
   deps.ledger.append(event);
 }
 
+function logScanStarted(
+  deps: CrewDeps,
+  runId: string,
+  data: Record<string, unknown>,
+  itemId?: string,
+  attempt?: number,
+  step?: StepName
+): void {
+  const event: LedgerEvent = {
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: itemId === undefined ? "dispatcher" : "gatekeeper",
+    kind: "scan.started",
+    data
+  };
+  if (itemId !== undefined) event.itemId = itemId;
+  if (attempt !== undefined) event.attempt = attempt;
+  if (step !== undefined) event.step = step;
+  deps.ledger.append(event);
+}
+
+function logScanFinished(
+  deps: CrewDeps,
+  runId: string,
+  data: Record<string, unknown>,
+  itemId?: string,
+  attempt?: number,
+  step?: StepName
+): void {
+  const event: LedgerEvent = {
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: itemId === undefined ? "dispatcher" : "gatekeeper",
+    kind: "scan.finished",
+    data
+  };
+  if (itemId !== undefined) event.itemId = itemId;
+  if (attempt !== undefined) event.attempt = attempt;
+  if (step !== undefined) event.step = step;
+  deps.ledger.append(event);
+}
+
+function lastEventIndex(events: LedgerEvent[], predicate: (event: LedgerEvent) => boolean): number {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event !== undefined && predicate(event)) return index;
+  }
+  return -1;
+}
+
+function scanFinishedData(result: ScanResult, extra: Record<string, unknown>): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    sha: result.sha,
+    seconds: result.seconds,
+    result: result.result,
+    ...extra
+  };
+  if (result.reason !== undefined) data.reason = shortReason(result.reason);
+  if (result.output !== undefined) data.output = result.output;
+  return data;
+}
+
+async function scanBaseIfNeeded(deps: CrewDeps, runId: string): Promise<void> {
+  if (deps.config.sonar.scan !== "crew") return;
+  if (deps.scan === undefined) return;
+  const events = deps.ledger.read();
+  const lastMerge = lastEventIndex(events, (event) => event.kind === "item.merged");
+  if (lastMerge === -1) return;
+  const lastBaseScan = lastEventIndex(
+    events,
+    (event) =>
+      event.kind === "scan.finished" &&
+      isRecord(event.data) &&
+      event.data.scanKind === "branch"
+  );
+  if (lastBaseScan > lastMerge) return;
+  const base = deps.config.target.branch;
+  let sha = "";
+  try {
+    sha = await deps.scan.resolveBaseSha(base);
+  } catch (error) {
+    const problem = classifyServiceError(error, "sonarqube");
+    const reason = problem?.reason ?? errorMessage(error);
+    logScanStarted(deps, runId, { sha: "", scanKind: "branch", base });
+    logScanFinished(deps, runId, {
+      sha: "",
+      seconds: 0,
+      result: problem !== null ? "service-problem" : "failed",
+      scanKind: "branch",
+      base,
+      reason: shortReason(reason)
+    });
+    return;
+  }
+  logScanStarted(deps, runId, { sha, scanKind: "branch", base });
+  const started = Date.now();
+  let result: ScanResult;
+  try {
+    result = await deps.scan.scanBranch({ base, sha });
+  } catch (error) {
+    const problem = classifyServiceError(error, "sonarqube");
+    const reason = problem?.reason ?? errorMessage(error);
+    result = {
+      ok: false,
+      sha,
+      seconds: Math.round((Date.now() - started) / 10) / 100,
+      result: problem !== null ? "service-problem" : "failed",
+      reason
+    };
+    if (problem !== null) {
+      result.serviceProblem = true;
+      result.service = "sonarqube";
+    }
+  }
+  logScanFinished(
+    deps,
+    runId,
+    scanFinishedData(result, { scanKind: "branch", base })
+  );
+}
+
 function finishedResult(
   ledger: Ledger,
   itemId: string,
@@ -876,11 +997,7 @@ async function sleepWithStop(
 }
 
 function isSonarCheck(run: CheckRun): boolean {
-  const lower = run.name.toLowerCase();
-  const nameMatches = lower.includes("sonar");
-  const appSlug = run.appSlug?.toLowerCase();
-  const appMatches = appSlug !== undefined && SONAR_APP_SLUGS.has(appSlug);
-  return nameMatches || appMatches;
+  return run.appSlug?.toLowerCase() === "sonarqubecloud";
 }
 
 async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResult> {
@@ -896,10 +1013,12 @@ async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResul
   const gateNow = (): number =>
     Math.max(ctx.now().getTime(), startInjected + (Date.now() - startReal));
   let lastMessage = `no SonarQube check run found for ${sha}`;
+  let sawCheck = false;
   while (true) {
     const runs = await deps.forge.listCheckRuns(sha);
     const sonarRuns = runs.filter((run) => run.headSha === sha && isSonarCheck(run));
     if (sonarRuns.length > 0) {
+      sawCheck = true;
       const failed = sonarRuns.find(
         (run) => run.status === "completed" && run.conclusion !== "success"
       );
@@ -916,6 +1035,13 @@ async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResul
     }
     const elapsed = gateNow() - startInjected;
     if (elapsed >= timeoutMs) {
+      if (!sawCheck) {
+        return {
+          ok: false,
+          findings: [`no SonarQube check run found for ${sha}`],
+          missingCheck: true
+        };
+      }
       return {
         ok: false,
         findings: [`Timed out waiting for SonarQube check on ${sha}: ${lastMessage}`]
@@ -1212,6 +1338,7 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     summary: result.summary,
     changedFiles: result.changedFiles
   };
+  if (result.note !== undefined) data.note = result.note;
   if (result.usage !== undefined) data.usage = result.usage;
   if (!result.ok) {
     data.findings = [result.summary];
@@ -1396,8 +1523,88 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     }
   }
   const headSha = expectedSha;
+  if (deps.config.sonar.scan === "crew") {
+    const runs = await deps.forge.listCheckRuns(headSha);
+    const existing = runs.some((run) => run.headSha === headSha && isSonarCheck(run));
+    if (!existing) {
+      if (deps.scan === undefined) {
+        return serviceResult("sonarqube", "SonarQube scan port is not configured");
+      }
+      const base = deps.config.target.branch;
+      logScanStarted(
+        deps,
+        ctx.runId,
+        { sha: headSha, scanKind: "pull-request", prNumber: pr.number, branch, base },
+        item.id,
+        ctx.attempt,
+        "gate"
+      );
+      let scanResult: ScanResult;
+      try {
+        scanResult = await deps.scan.scanPullRequest({
+          sha: headSha,
+          prNumber: pr.number,
+          branch,
+          base
+        });
+      } catch (error) {
+        const problem = classifyServiceError(error, "sonarqube");
+        const reason = problem?.reason ?? errorMessage(error);
+        scanResult = {
+          ok: false,
+          sha: headSha,
+          seconds: 0,
+          result: problem !== null ? "service-problem" : "failed",
+          reason
+        };
+        if (problem !== null) {
+          scanResult.serviceProblem = true;
+          scanResult.service = "sonarqube";
+        }
+      }
+      logScanFinished(
+        deps,
+        ctx.runId,
+        scanFinishedData(scanResult, {
+          scanKind: "pull-request",
+          prNumber: pr.number,
+          branch,
+          base
+        }),
+        item.id,
+        ctx.attempt,
+        "gate"
+      );
+      if (scanResult.serviceProblem === true) {
+        return serviceResult("sonarqube", scanResult.reason ?? "SonarQube scan failed");
+      }
+      if (!scanResult.ok) {
+        const reason = scanResult.reason ?? "SonarQube scan failed";
+        return {
+          ok: false,
+          prNumber: pr.number,
+          prUrl: pr.url,
+          headSha,
+          gateUrl,
+          findings: [reason],
+          error: reason
+        };
+      }
+    }
+  }
   const gate = await waitForGate(ctx, headSha);
   if (!gate.ok) {
+    if (gate.missingCheck === true) {
+      const reason = gate.findings[0] ?? `no SonarQube check run found for ${headSha}`;
+      return {
+        ok: false,
+        serviceProblem: true,
+        service: "sonarqube",
+        reason,
+        missingCheck: true,
+        findings: gate.findings
+      };
+    }
     return {
       ok: false,
       prNumber: pr.number,
@@ -1649,7 +1856,7 @@ function activateItem(deps: CrewDeps, item: Item): Item {
 type StepOutcome =
   | { kind: "done"; outcome: ItemOutcome }
   | { kind: "retry"; item: Item }
-  | { kind: "service"; service: string; reason: string; step: StepName };
+  | { kind: "service"; service: string; reason: string; step: StepName; missingCheck?: boolean };
 
 async function handleStepOutcome(
   deps: CrewDeps,
@@ -1662,6 +1869,24 @@ async function handleStepOutcome(
   if (content.serviceProblem === true) {
     const service = stringField(content, "service") ?? "unknown";
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
+    if (content.missingCheck === true) {
+      const prior = deps.ledger
+        .read()
+        .filter(
+          (event) =>
+            event.kind === "service.waiting" &&
+            event.itemId === item.id &&
+            isRecord(event.data) &&
+            event.data.missingCheck === true
+        ).length;
+      if (prior >= 2) {
+        return {
+          kind: "done",
+          outcome: await markNeedsYou(deps, runId, item, "SonarQube never reported")
+        };
+      }
+      return { kind: "service", service, reason, step, missingCheck: true };
+    }
     return { kind: "service", service, reason, step };
   }
   if (content.ok === true) {
@@ -1773,6 +1998,12 @@ async function processItem(
     if (outcome.kind === "service") {
       rmSync(checkpointFileFor(deps.config, runId, current.id, attempt), { force: true });
       const waitMs = serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
+      const waitData: Record<string, unknown> = {
+        service: outcome.service,
+        reason: shortReason(outcome.reason),
+        waitMs
+      };
+      if (outcome.missingCheck === true) waitData.missingCheck = true;
       deps.ledger.append({
         ts: nowOf(deps)().toISOString(),
         runId,
@@ -1781,11 +2012,7 @@ async function processItem(
         agent: STEP_AGENTS[outcome.step],
         kind: "service.waiting",
         step: outcome.step,
-        data: {
-          service: outcome.service,
-          reason: shortReason(outcome.reason),
-          waitMs
-        }
+        data: waitData
       });
       await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
       if (stopFileExists(deps.config)) {
@@ -1832,6 +2059,7 @@ async function runLoop(
     }
     const item = claimNext(deps.queue);
     if (item === null) {
+      await scanBaseIfNeeded(deps, runId);
       const added = await refreshQueueFromSonar(deps, runId);
       if (added > 0) continue;
       const remaining = nightEnd - nightNow();
@@ -1925,6 +2153,7 @@ async function finishRun(
   loop: LoopResult,
   now: () => Date
 ): Promise<CrewResult> {
+  await scanBaseIfNeeded(deps, runId);
   const sonarAfter = await safeSonarCount(deps);
   const data: Record<string, unknown> = {};
   if (sonarAfter !== undefined) {

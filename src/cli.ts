@@ -7,6 +7,7 @@ import { createForge } from "./forge.ts";
 import { openLedger } from "./ledger.ts";
 import { openQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
+import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import { createTirionCoder } from "./coder.ts";
@@ -18,6 +19,7 @@ import type {
   CrewResult,
   ForgePort,
   LedgerEvent,
+  ScanPort,
   SonarPort,
   WorkspacePort
 } from "./types.ts";
@@ -27,6 +29,7 @@ export interface CliPorts {
   forge?: ForgePort;
   workspace?: WorkspacePort;
   coder?: CoderPort;
+  scan?: ScanPort;
 }
 
 export interface CliRunOptions {
@@ -174,7 +177,8 @@ function buildDeps(
     options.ports?.workspace ??
     createWorkspace(config, { repoDir: resolve(process.cwd(), config.paths.targetDir) });
   const coder = options.ports?.coder ?? createTirionCoder(config);
-  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder };
+  const scan = options.ports?.scan ?? createScan(config);
+  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

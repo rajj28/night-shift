@@ -90,7 +90,7 @@ function makeConfig(root: string): Config {
   return {
     target: { owner: "rajj28", repo: "express", branch: "master" },
     github: { apiUrl: "https://api.github.com" },
-    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key", scan: "automatic" },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: { allow: [], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },
@@ -188,6 +188,9 @@ describe("createTirionCoder", () => {
     expect(task).toContain("Edit only this file");
     expect(task).toContain("Keep behaviour the same");
     expect(task).toContain("Do not touch tests or config");
+    expect(task).toContain("Only edit the file");
+    expect(task).toContain("Do not run tests, package managers or any network command");
+    expect(task).toContain("because the crew runs the tests afterwards");
     expect(task).not.toContain("Lessons from earlier items");
 
     const entries = readFileSync(logFile, "utf8")
@@ -281,6 +284,29 @@ describe("createTirionCoder", () => {
       outputTokens: 10,
       costInr: 0.001675
     });
+  });
+
+  it("treats a failed Tirion result with a worktree change as ok with a note", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.summary).toBe("boom");
+    expect(result.changedFiles).toEqual(["file.js"]);
+    expect(result.note).toContain("not completed");
+    expect(result.note).toContain("worktree has a change");
+    expect(result.serviceProblem).toBeUndefined();
   });
 
   it("returns ok false when tirion exits without a result file", async () => {

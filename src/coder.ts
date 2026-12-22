@@ -7,6 +7,8 @@ import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from ".
 const PERMISSION_MODE = "auto-approve-ask";
 const PROCESS_GRACE_MS = 500;
 const GIT_STATUS_TIMEOUT_MS = 30_000;
+const NOT_COMPLETED_NOTE =
+  "Tirion ended as not completed, but the worktree has a change; continuing to guard and tests";
 
 const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i,
@@ -146,6 +148,8 @@ function buildTask(request: CoderRequest, config: Config): string {
     "## Instructions",
     "",
     `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
+    "",
+    "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
     ""
   );
   return lines.join("\n");
@@ -177,10 +181,13 @@ function parseUsage(file: TirionResultFile, config: Config): TokenUsage | undefi
 }
 
 function toCoderResult(file: TirionResultFile, changedFiles: string[], config: Config): CoderResult {
-  const ok = file.outcome?.status === "completed";
-  const summary = ok ? (file.final_text ?? "") : (file.error ?? file.final_text ?? "Tirion failed");
+  const completed = file.outcome?.status === "completed";
+  const hasChanges = changedFiles.length > 0;
+  const ok = completed || hasChanges;
+  const summary = completed ? (file.final_text ?? "") : (file.error ?? file.final_text ?? "Tirion failed");
   const usage = parseUsage(file, config);
   const result: CoderResult = { ok, summary, changedFiles };
+  if (!completed && hasChanges) result.note = NOT_COMPLETED_NOTE;
   if (usage !== undefined) result.usage = usage;
   return result;
 }

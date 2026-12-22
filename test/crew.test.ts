@@ -25,6 +25,10 @@ import type {
   PullRequest,
   PushResult,
   RepoInfo,
+  ScanBranchInput,
+  ScanPort,
+  ScanPullRequestInput,
+  ScanResult,
   SonarIssue,
   SonarPort,
   Workspace,
@@ -138,6 +142,7 @@ class FakeForge implements ForgePort {
   headShaForGet?: (pr: PullRequest, call: number) => string | undefined;
   checkStatus: CheckRun["status"] = "completed";
   checkConclusion: string | null = "success";
+  checkRunsFor?: (sha: string) => CheckRun[];
   shared: Shared;
 
   constructor(shared: Shared) {
@@ -182,6 +187,7 @@ class FakeForge implements ForgePort {
 
   async listCheckRuns(sha: string): Promise<CheckRun[]> {
     this.listCheckRunsCalls.push(sha);
+    if (this.checkRunsFor !== undefined) return this.checkRunsFor(sha);
     return [
       {
         id: 1,
@@ -260,6 +266,40 @@ class FakeWorkspace implements WorkspacePort {
   }
 }
 
+class FakeScan implements ScanPort {
+  resolveCalls: string[] = [];
+  prCalls: ScanPullRequestInput[] = [];
+  branchCalls: ScanBranchInput[] = [];
+  baseSha = "base-sha";
+  prResult: ScanResult = { ok: true, sha: "", seconds: 1, result: "success" };
+  branchResult: ScanResult = { ok: true, sha: "", seconds: 1, result: "success" };
+  prResultFor?: (input: ScanPullRequestInput) => ScanResult | undefined;
+  branchResultFor?: (input: ScanBranchInput) => ScanResult | undefined;
+  resolveError?: unknown;
+  onPrScan?: (input: ScanPullRequestInput) => void;
+  onBranchScan?: (input: ScanBranchInput) => void;
+
+  async resolveBaseSha(base: string): Promise<string> {
+    this.resolveCalls.push(base);
+    if (this.resolveError !== undefined) throw this.resolveError;
+    return this.baseSha;
+  }
+
+  async scanPullRequest(input: ScanPullRequestInput): Promise<ScanResult> {
+    this.prCalls.push(input);
+    this.onPrScan?.(input);
+    const custom = this.prResultFor?.(input);
+    return { ...(custom ?? this.prResult), sha: input.sha };
+  }
+
+  async scanBranch(input: ScanBranchInput): Promise<ScanResult> {
+    this.branchCalls.push(input);
+    this.onBranchScan?.(input);
+    const custom = this.branchResultFor?.(input);
+    return { ...(custom ?? this.branchResult), sha: input.sha };
+  }
+}
+
 class FakeCoder implements CoderPort {
   calls: CoderRequest[] = [];
   result: CoderResult = {
@@ -294,6 +334,7 @@ interface Harness {
   forge: FakeForge;
   workspace: FakeWorkspace;
   coder: FakeCoder;
+  scan: FakeScan;
   deps: CrewDeps;
   now: () => Date;
   sleep: (ms: number) => Promise<void>;
@@ -309,7 +350,8 @@ function testConfig(root: string, overrides: Partial<Config> = {}): Config {
     sonar: {
       hostUrl: "https://sonarcloud.io",
       organization: "rajj28",
-      projectKey: "rajj28_express"
+      projectKey: "rajj28_express",
+      scan: "automatic"
     },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: {
@@ -379,12 +421,13 @@ function setupHarness(
   const forge = new FakeForge(shared);
   const workspace = new FakeWorkspace(repo, shared);
   const coder = new FakeCoder();
+  const scan = new FakeScan();
   let current = new Date("2026-01-01T00:00:00.000Z");
   const now = (): Date => new Date(current);
   const sleep = async (ms: number): Promise<void> => {
     current = new Date(current.getTime() + ms);
   };
-  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, now };
+  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan, now };
   return {
     root,
     repo,
@@ -395,6 +438,7 @@ function setupHarness(
     forge,
     workspace,
     coder,
+    scan,
     deps,
     now,
     sleep,
@@ -1013,5 +1057,420 @@ describe("createCrew", () => {
       .read()
       .filter((event) => event.kind === "handoff" && typeof event.data?.lessonsError === "string");
     expect(errors.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("scans the pull request in crew mode and merges only after the check is green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length > 0
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toEqual([
+      {
+        sha: "sha-javascript-s7773-src-lib-a-js",
+        prNumber: 1,
+        branch: "night-shift/javascript-s7773-src-lib-a-js",
+        base: "master"
+      }
+    ]);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
+    const events = h.ledger.read();
+    const prStarted = events.filter(
+      (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+    );
+    expect(prStarted).toHaveLength(1);
+    expect(prStarted[0]?.data).toMatchObject({
+      sha: "sha-javascript-s7773-src-lib-a-js",
+      scanKind: "pull-request",
+      prNumber: 1,
+      branch: "night-shift/javascript-s7773-src-lib-a-js",
+      base: "master"
+    });
+    const prFinished = events.filter(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+    );
+    expect(prFinished).toHaveLength(1);
+    expect(prFinished[0]?.data).toMatchObject({
+      sha: "sha-javascript-s7773-src-lib-a-js",
+      seconds: 1,
+      result: "success",
+      scanKind: "pull-request"
+    });
+    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
+    const branchFinished = events.filter(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "branch"
+    );
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data).toMatchObject({
+      sha: "base-sha",
+      seconds: 1,
+      result: "success",
+      scanKind: "branch",
+      base: "master"
+    });
+  });
+
+  it("does not scan again when a SonarQube check already exists for the sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.forge.listCheckRunsCalls).toContain("sha-javascript-s7773-src-lib-a-js");
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+        )
+    ).toBe(false);
+  });
+
+  it("does not scan again when an in-progress check already exists for the sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    let calls = 0;
+    h.forge.checkRunsFor = (sha) => {
+      calls += 1;
+      return [
+        {
+          id: 1,
+          name: "SonarQube Cloud",
+          status: calls === 1 ? "in_progress" : "completed",
+          conclusion: calls === 1 ? null : "success",
+          headSha: sha,
+          appSlug: "sonarqubecloud"
+        }
+      ];
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.forge.listCheckRunsCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("treats a scan that exits 0 without a check as a service problem and never merges", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = () => [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.status).toBe("needs-you");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.reason).toBe("SonarQube never reported");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.scan.prCalls).toHaveLength(3);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    const events = h.ledger.read();
+    expect(
+      events.filter(
+        (event) => event.kind === "service.waiting" && event.data?.missingCheck === true
+      )
+    ).toHaveLength(2);
+    expect(
+      events.filter(
+        (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+      )
+    ).toHaveLength(3);
+    expect(
+      events.filter(
+        (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+      )
+    ).toHaveLength(3);
+    expect(events.find((event) => event.kind === "item.needs-you")?.data?.reason).toBe(
+      "SonarQube never reported"
+    );
+  });
+
+  it("marks one item needs-you after three missing checks and carries on with the next item", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      sha === "sha-javascript-s7773-src-lib-a-js"
+        ? []
+        : [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 2),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.merged).toEqual(["javascript-s6861-src-lib-b-js"]);
+    expect(h.scan.prCalls).toHaveLength(3);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.reason).toBe("SonarQube never reported");
+    expect(h.queue.get("javascript-s6861-src-lib-b-js")?.status).toBe("merged");
+    expect(h.scan.branchCalls).toHaveLength(1);
+  });
+
+  it("keeps a completed non-success check as a bad fix in crew mode", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length > 0
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "failure",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+    expect(h.ledger.read().find((event) => event.kind === "item.needs-you")?.data?.reason).toContain(
+      "SonarQube check concluded failure"
+    );
+  });
+
+  it("treats a scan service problem as a service wait without using a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length >= 2
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    h.scan.prResultFor = (input) =>
+      h.scan.prCalls.length === 1
+        ? {
+            ok: false,
+            sha: input.sha,
+            seconds: 1,
+            result: "service-problem",
+            serviceProblem: true,
+            service: "sonarqube",
+            reason: "HTTP 503 from SonarQube"
+          }
+        : { ok: true, sha: input.sha, seconds: 1, result: "success" };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(2);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("sonarqube");
+    const finished = h.ledger
+      .read()
+      .filter(
+        (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+      );
+    expect(finished.map((event) => event.data?.result)).toEqual(["service-problem", "success"]);
+  });
+
+  it("treats a scan failure that is not a service problem as a bad fix", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = () => [];
+    h.scan.prResult = {
+      ok: false,
+      sha: "",
+      seconds: 1,
+      result: "failed",
+      reason: "Invalid value for sonar.projectKey"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("scans the base branch after the last merge before refreshing SonarQube", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const order: string[] = [];
+    h.scan.onBranchScan = () => order.push("branch-scan");
+    h.sonar.onList = () => order.push("sonar-list");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
+    expect(order.slice(-2)).toEqual(["branch-scan", "sonar-list"]);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data).toMatchObject({
+      sha: "base-sha",
+      seconds: 1,
+      result: "success",
+      scanKind: "branch",
+      base: "master"
+    });
+  });
+
+  it("does not scan the base branch when no item merged", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "failure",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.scan.resolveCalls).toHaveLength(0);
+    expect(h.scan.branchCalls).toHaveLength(0);
+  });
+
+  it("does not scan in automatic mode", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.scan.branchCalls).toHaveLength(0);
+  });
+
+  it("logs a base branch scan service problem without blocking the merge", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    h.scan.resolveError = Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toHaveLength(0);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data?.result).toBe("service-problem");
+  });
+
+  it("logs a base branch scan service problem from the scan port", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    h.scan.branchResult = {
+      ok: false,
+      sha: "",
+      seconds: 1,
+      result: "service-problem",
+      serviceProblem: true,
+      service: "sonarqube",
+      reason: "HTTP 503 from SonarQube"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toHaveLength(1);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data?.result).toBe("service-problem");
   });
 });

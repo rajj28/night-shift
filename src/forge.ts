@@ -158,13 +158,8 @@ function mapCheckStatus(status: string): CheckRun["status"] {
   return "queued";
 }
 
-const SONAR_APP_SLUGS = new Set(["sonarqubecloud", "sonarcloud"]);
-
 function isSonarCheck(run: CheckRun): boolean {
-  const lower = run.name.toLowerCase();
-  const nameMatches = lower.includes("sonarqube") || lower.includes("sonarcloud");
-  const appSlug = run.appSlug?.toLowerCase();
-  return nameMatches && appSlug !== undefined && SONAR_APP_SLUGS.has(appSlug);
+  return run.appSlug?.toLowerCase() === "sonarqubecloud";
 }
 
 /** Create the GitHub REST port for the configured fork. */

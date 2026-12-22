@@ -66,6 +66,7 @@ describe("loadConfig", () => {
       upstream: "moment/moment"
     });
     expect(config.sonar.projectKey).toBe("rajj28_moment");
+    expect(config.sonar.scan).toBe("crew");
     expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
     expect(config.limits.retries).toBe(2);
     expect(config.rules.allow).toEqual(["javascript:S7773", "javascript:S6861", "javascript:S7767"]);
@@ -80,6 +81,16 @@ describe("loadConfig", () => {
       model: "deepseekv4.1-flash-1214",
       pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
     });
+  });
+
+  it("defaults sonar.scan to automatic and rejects unknown modes", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    expect(loadConfig(writeConfig(dir, config)).sonar.scan).toBe("automatic");
+
+    const bad = validConfig();
+    (bad.sonar as Record<string, unknown>).scan = "sometimes";
+    expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/sonar.scan/);
   });
 
   it("rejects a missing required section", () => {

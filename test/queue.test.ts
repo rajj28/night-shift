@@ -135,7 +135,7 @@ function config(overrides: Partial<Config> = {}): Config {
   return {
     target: { owner: "rajj28", repo: "moment", branch: "develop", upstream: "moment/moment" },
     github: { apiUrl: "https://api.github.com" },
-    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_moment" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_moment", scan: "automatic" },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: {
       allow: ["javascript:S7773", "javascript:S6861", "javascript:S7767"],

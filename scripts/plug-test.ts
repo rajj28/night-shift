@@ -24,6 +24,10 @@ import type {
   PullRequest,
   PushResult,
   RepoInfo,
+  ScanBranchInput,
+  ScanPort,
+  ScanPullRequestInput,
+  ScanResult,
   SonarIssue,
   SonarPort,
   Workspace,
@@ -31,6 +35,7 @@ import type {
 } from "../src/types.ts";
 
 const STEP_DELAY_MS = 40;
+const SCAN_DELAY_MS = 100;
 const CHILD_TIMEOUT_MS = 30_000;
 const RUN_ID = "plug-run";
 
@@ -90,7 +95,8 @@ function fixtureConfig(): Config {
     sonar: {
       hostUrl: "https://sonarcloud.io",
       organization: "rajj28",
-      projectKey: "rajj28_express"
+      projectKey: "rajj28_express",
+      scan: "crew"
     },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: {
@@ -251,16 +257,8 @@ function createFakeForge(workdir: string): ForgePort {
     },
     async listCheckRuns(sha: string): Promise<CheckRun[]> {
       await delay(STEP_DELAY_MS);
-      return [
-        {
-          id: 1,
-          name: "SonarQube Cloud",
-          status: "completed",
-          conclusion: "success",
-          headSha: sha,
-          appSlug: "sonarqubecloud"
-        }
-      ];
+      const checks = readJson<Record<string, CheckRun[]>>(join(workdir, "checks.json")) ?? {};
+      return checks[sha] ?? [];
     },
     async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
       await delay(STEP_DELAY_MS);
@@ -338,6 +336,42 @@ function createFakeWorkspace(workdir: string): WorkspacePort {
   };
 }
 
+function createFakeScan(workdir: string): ScanPort {
+  return {
+    async resolveBaseSha(base: string): Promise<string> {
+      await delay(STEP_DELAY_MS);
+      return `base-${base}`;
+    },
+    async scanPullRequest(input: ScanPullRequestInput): Promise<ScanResult> {
+      recordEffect(workdir, {
+        kind: "scan.started",
+        sha: input.sha,
+        prNumber: input.prNumber
+      });
+      await delay(SCAN_DELAY_MS);
+      const checks = readJson<Record<string, CheckRun[]>>(join(workdir, "checks.json")) ?? {};
+      checks[input.sha] = [
+        {
+          id: 1,
+          name: "SonarQube Cloud",
+          status: "completed",
+          conclusion: "success",
+          headSha: input.sha,
+          appSlug: "sonarqubecloud"
+        }
+      ];
+      writeJsonAtomic(join(workdir, "checks.json"), checks);
+      recordEffect(workdir, { kind: "scan.finished", sha: input.sha });
+      return { ok: true, sha: input.sha, seconds: 1, result: "success" };
+    },
+    async scanBranch(input: ScanBranchInput): Promise<ScanResult> {
+      recordEffect(workdir, { kind: "scan.branch", base: input.base, sha: input.sha });
+      await delay(STEP_DELAY_MS);
+      return { ok: true, sha: input.sha, seconds: 1, result: "success" };
+    }
+  };
+}
+
 function createFakeCoder(workdir: string): CoderPort {
   return {
     async fix(request): Promise<CoderResult> {
@@ -383,6 +417,7 @@ async function childMain(args: ChildArgs): Promise<number> {
     forge: createFakeForge(args.workdir),
     workspace: createFakeWorkspace(args.workdir),
     coder: createFakeCoder(args.workdir),
+    scan: createFakeScan(args.workdir),
     now
   };
   const crew = createCrew(deps, {
@@ -665,6 +700,44 @@ async function runChildUntilServiceWait(
   return killPoint;
 }
 
+async function runChildUntilScanKill(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number,
+  killNumber: number
+): Promise<string> {
+  const effectsPath = join(workdir, "effects.jsonl");
+  const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed);
+  let killed = false;
+  let killPoint = "";
+  const deadline = Date.now() + CHILD_TIMEOUT_MS;
+  while (!killed) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      await exited;
+      throw new Error(`Child timed out before scan kill ${killNumber}`);
+    }
+    const effects = readJsonLines(effectsPath);
+    const started = effects.find((effect) => effect.kind === "scan.started");
+    if (started !== undefined) {
+      killPoint = `sha=${String(started.sha ?? "?")} pr=${String(started.prNumber ?? "?")} (scan)`;
+      child.kill("SIGKILL");
+      killed = true;
+      break;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(2);
+  }
+  const result = await exited;
+  if (!killed) {
+    throw new Error(
+      `Child exited before scan kill ${killNumber} (code ${result.code}, signal ${result.signal}). stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+  return killPoint;
+}
+
 async function runChildToCompletion(
   workdir: string,
   runId: string,
@@ -778,6 +851,8 @@ async function parentMain(seed: number): Promise<number> {
   console.log(`kill outage: ${outageKill}`);
   const failureKill = await runChildUntilFailedStep(workdir, RUN_ID, "resume", seed, 1);
   console.log(`kill failure: ${failureKill}`);
+  const scanKill = await runChildUntilScanKill(workdir, RUN_ID, "resume", seed, 1);
+  console.log(`kill scan: ${scanKill}`);
   let mode: "run" | "resume" = "resume";
   for (let index = 0; index < ordinals.length; index += 1) {
     const ordinal = ordinals[index];

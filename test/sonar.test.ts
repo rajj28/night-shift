@@ -36,7 +36,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
   return {
     target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
     github: { apiUrl: "https://api.github.com" },
-    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express", scan: "automatic" },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: { allow: ["javascript:S1481", "javascript:S1854"], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },

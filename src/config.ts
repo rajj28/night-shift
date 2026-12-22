@@ -8,6 +8,7 @@ import type {
   PricingConfig,
   RulesConfig,
   SonarConfig,
+  SonarScanMode,
   TargetConfig,
   TirionConfig,
   TirionProfile
@@ -61,12 +62,19 @@ function parseGithub(value: unknown): GitHubConfig {
   return { apiUrl: requireString(raw.apiUrl, "github.apiUrl") };
 }
 
+function parseScanMode(value: unknown): SonarScanMode {
+  if (value === undefined) return "automatic";
+  if (value === "crew" || value === "automatic") return value;
+  fail('sonar.scan must be "crew" or "automatic"');
+}
+
 function parseSonar(value: unknown): SonarConfig {
   const raw = requireRecord(value, "sonar");
   return {
     hostUrl: requireString(raw.hostUrl, "sonar.hostUrl"),
     organization: requireString(raw.organization, "sonar.organization"),
-    projectKey: requireString(raw.projectKey, "sonar.projectKey")
+    projectKey: requireString(raw.projectKey, "sonar.projectKey"),
+    scan: parseScanMode(raw.scan)
   };
 }
 

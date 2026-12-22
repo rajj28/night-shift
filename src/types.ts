@@ -32,7 +32,9 @@ export type LedgerKind =
   | "item.merged"
   | "item.needs-you"
   | "lesson.saved"
-  | "service.waiting";
+  | "service.waiting"
+  | "scan.started"
+  | "scan.finished";
 
 export interface ItemMessage {
   line: number;
@@ -74,10 +76,13 @@ export interface GitHubConfig {
   apiUrl: string;
 }
 
+export type SonarScanMode = "crew" | "automatic";
+
 export interface SonarConfig {
   hostUrl: string;
   organization: string;
   projectKey: string;
+  scan: SonarScanMode;
 }
 
 export interface CommandsConfig {
@@ -151,6 +156,38 @@ export interface SonarPort {
   listIssues(): Promise<SonarIssue[]>;
   /** Fetch one issue by key. */
   getIssue(key: string): Promise<SonarIssue>;
+}
+
+export interface ScanPullRequestInput {
+  sha: string;
+  prNumber: number;
+  branch: string;
+  base: string;
+}
+
+export interface ScanBranchInput {
+  base: string;
+  sha: string;
+}
+
+export interface ScanResult {
+  ok: boolean;
+  sha: string;
+  seconds: number;
+  result: string;
+  serviceProblem?: boolean;
+  service?: string;
+  reason?: string;
+  output?: string;
+}
+
+export interface ScanPort {
+  /** Fetch and resolve the current head sha of the base branch in the scan clone. */
+  resolveBaseSha(base: string): Promise<string>;
+  /** Scan a pull request at the given head sha. */
+  scanPullRequest(input: ScanPullRequestInput): Promise<ScanResult>;
+  /** Scan the base branch at the given sha and wait for its background task. */
+  scanBranch(input: ScanBranchInput): Promise<ScanResult>;
 }
 
 export interface RepoInfo {
@@ -273,6 +310,8 @@ export interface CoderResult {
   serviceProblem?: boolean;
   service?: string;
   reason?: string;
+  /** Extra note for the ledger when the code step is accepted with a caveat. */
+  note?: string;
 }
 
 export interface CoderPort {
@@ -351,6 +390,7 @@ export interface CrewDeps {
   forge: ForgePort;
   workspace: WorkspacePort;
   coder: CoderPort;
+  scan?: ScanPort;
   lessons?: LessonsPort;
   now?: () => Date;
 }

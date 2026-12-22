@@ -11,7 +11,8 @@
   "sonar": {
     "hostUrl": "https://sonarcloud.io",
     "organization": "rajj28",
-    "projectKey": "rajj28_moment"
+    "projectKey": "rajj28_moment",
+    "scan": "crew"
   },
   "commands": {
     "test": "npm test",

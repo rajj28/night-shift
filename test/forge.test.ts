@@ -36,7 +36,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
   return {
     target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
     github: { apiUrl: "https://api.github.com" },
-    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express", scan: "automatic" },
     commands: { test: "npm test", lint: "npm run lint" },
     rules: { allow: ["javascript:S1481"], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
@@ -648,7 +648,7 @@ describe("createForge", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("accepts a SonarCloud app check run", async () => {
+  it("ignores a check from the old sonarcloud app", async () => {
     const { fetch, calls } = fakeFetch([
       () => jsonResponse(pullResponse()),
       () =>
@@ -664,12 +664,12 @@ describe("createForge", () => {
               app: { slug: "sonarcloud" }
             }
           ]
-        }),
-      () => jsonResponse({ sha: "merge-sha", merged: true })
+        })
     ]);
-    const forge = createForge(testConfig(), { fetch, token: "t" });
+    const forge = createForge(testConfig(), { fetch, token: "t", checkTimeoutMs: 0, checkPollMs: 10 });
     const result = await forge.mergePullRequest(9, "abc");
-    expect(result.merged).toBe(true);
-    expect(calls).toHaveLength(3);
+    expect(result.merged).toBe(false);
+    expect(result.message).toMatch(/Timed out/);
+    expect(calls).toHaveLength(2);
   });
 });
