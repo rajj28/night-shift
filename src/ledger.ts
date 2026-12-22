@@ -20,6 +20,15 @@ function parseEvents(path: string): LedgerEvent[] {
   return events;
 }
 
+function outageOpen(events: LedgerEvent[]): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const kind = events[index]?.kind;
+    if (kind === "service.recovered") return false;
+    if (kind === "service.waiting") return true;
+  }
+  return false;
+}
+
 function formatLogLine(event: LedgerEvent): string {
   const parts = [event.ts, event.agent, event.kind];
   if (event.itemId !== undefined) parts.push(`item=${event.itemId}`);
@@ -39,8 +48,9 @@ export function openLedger(runDir: string): Ledger {
 
   return {
     append(event: LedgerEvent): void {
+      const writeLog = event.kind !== "service.waiting" || !outageOpen(events);
       appendLine(ledgerPath, JSON.stringify(event));
-      appendLine(logPath, formatLogLine(event));
+      if (writeLog) appendLine(logPath, formatLogLine(event));
       events.push(event);
     },
     read(): LedgerEvent[] {

@@ -16,6 +16,7 @@ const envNames = [
   "STUB_TIRION_SLEEP",
   "STUB_TIRION_NO_RESULT",
   "STUB_TIRION_ERROR",
+  "STUB_TIRION_FINAL_TEXT",
   "STUB_TIRION_NO_USAGE",
   "STUB_TIRION_SESSION_REFUSE"
 ] as const;
@@ -83,11 +84,12 @@ if (process.env.STUB_TIRION_SLEEP) {
 } else {
   if (resultFile && !process.env.STUB_TIRION_NO_RESULT) {
     const error = process.env.STUB_TIRION_ERROR || "boom";
+    const finalText = process.env.STUB_TIRION_FINAL_TEXT;
     const usage = process.env.STUB_TIRION_NO_USAGE
       ? undefined
       : { turn: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 10 } };
     const result = mode === "failed"
-      ? { outcome: { status: "failed" }, final_text: "", error, ...(usage ? { usage } : {}) }
+      ? { outcome: { status: "failed" }, final_text: finalText !== undefined ? finalText : "", error, ...(usage ? { usage } : {}) }
       : { outcome: { status: "completed" }, final_text: "fixed it", error: null, usage: { turn: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 100 } } };
     fs.mkdirSync(path.dirname(resultFile), { recursive: true });
     fs.writeFileSync(resultFile, JSON.stringify(result));
@@ -537,6 +539,87 @@ describe("createTirionCoder", () => {
     expect(second.ok).toBe(true);
     const entries = readFileSync(logFile, "utf8").trim().split("\n");
     expect(entries).toHaveLength(2);
+  });
+
+  it("marks a 402 provider refusal after tokens and a changed file as a service problem", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    process.env.STUB_TIRION_ERROR =
+      "provider request failed: vLLM 402 Payment Required: Insufficient credits. Please top up your account. (code=insufficient_quota_error)";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.service).toBe("tirion");
+    expect(result.reason).toContain("402");
+    expect(result.changedFiles).toEqual(["file.js"]);
+    expect(readFileSync(join(repo, "file.js"), "utf8")).toBe("changed\n");
+    expect(existsSync(join(root, "state", "coder", item.id, "try-1", "result.json"))).toBe(false);
+  });
+
+  it("marks a second 429 refusal with a leftover diff as a service problem again", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    process.env.STUB_TIRION_ERROR = "provider request failed: HTTP 429 Too Many Requests: rate limit exceeded";
+    const config = makeConfig(root);
+    const item = makeItem();
+    const coder = createTirionCoder(config);
+
+    const first = await coder.fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(first.serviceProblem).toBe(true);
+    expect(first.changedFiles).toEqual(["file.js"]);
+
+    delete process.env.STUB_TIRION_TOUCH;
+    const second = await coder.fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(second.ok).toBe(false);
+    expect(second.serviceProblem).toBe(true);
+    expect(second.reason).toContain("429");
+    expect(second.changedFiles).toEqual(["file.js"]);
+  });
+
+  it("keeps a failed result whose final_text mentions 403 after real work as an ordinary result", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    process.env.STUB_TIRION_ERROR = "boom";
+    process.env.STUB_TIRION_FINAL_TEXT = "The provider returned 403 Forbidden, but I fixed the file anyway.";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.changedFiles).toEqual(["file.js"]);
   });
 
   it("treats a Tirion timeout after doing work as a bad fix, not a service problem", async () => {

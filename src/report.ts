@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
+import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
 import { collectBugsProven } from "./proof.ts";
 import {
   NOT_RECORDED,
@@ -286,7 +287,105 @@ interface ShiftTargetData {
   sonar: ReturnType<typeof extractSonar>;
 }
 
-function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): string {
+function nightEventTime(ts: string): string {
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? formatLocalTime(new Date(ms)) : ts;
+}
+
+function lowerFirst(text: string): string {
+  return text.length === 0 ? text : text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+function durationBetween(fromTs: string, toTs: string): string {
+  const from = Date.parse(fromTs);
+  const to = Date.parse(toTs);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return formatDuration(0);
+  return formatDuration(Math.max(0, to - from));
+}
+
+function crewEndedSentence(event: NightEvent): string {
+  const data = event.data ?? {};
+  const ranMs = firstNumber(data, ["ranMs"]) ?? 0;
+  const signal = firstString(data, ["signal"]);
+  if (signal !== null) return `the crew process was killed by ${signal} after ${formatDuration(ranMs)}.`;
+  const exitCode = firstNumber(data, ["exitCode"]);
+  if (exitCode !== null) {
+    return `the crew process ended with exit code ${exitCode} after ${formatDuration(ranMs)}.`;
+  }
+  const error = firstString(data, ["error"]);
+  if (error !== null) return `the crew process ended: ${error}`;
+  if (data.known === false) {
+    return "the crew process ended; the reason is not known because an earlier supervisor had started it.";
+  }
+  return `the crew process ended after ${formatDuration(ranMs)}.`;
+}
+
+function resumedSentence(event: NightEvent, fromTs: string): string {
+  const duration = durationBetween(fromTs, event.ts);
+  if (event.data?.by === "script") {
+    return `The night was started again automatically by scripts/night.cmd ${duration} later.`;
+  }
+  return `The night was started again by hand ${duration} later.`;
+}
+
+function nextCrewEndedOutcome(nightEvents: NightEvent[], index: number): string | null {
+  const event = nightEvents[index];
+  if (event === undefined) return null;
+  for (let nextIndex = index + 1; nextIndex < nightEvents.length; nextIndex += 1) {
+    const next = nightEvents[nextIndex];
+    if (next === undefined) continue;
+    if (next.kind === "night.finished") return null;
+    if (next.kind === "night.crew-started") {
+      return `It was restarted automatically ${durationBetween(event.ts, next.ts)} later.`;
+    }
+    if (next.kind === "night.resumed") return resumedSentence(next, event.ts);
+    if (next.kind === "night.gave-up" || next.kind === "night.stopped") {
+      return "It was not started again.";
+    }
+  }
+  return "It was not started again.";
+}
+
+function crewEndedExplains(nightEvents: NightEvent[], index: number, lastSeen: string): boolean {
+  for (let previous = index - 1; previous >= 0; previous -= 1) {
+    const event = nightEvents[previous];
+    if (event === undefined) continue;
+    if (event.ts === lastSeen) return event.kind === "night.crew-ended";
+  }
+  return false;
+}
+
+function renderNightWrongLines(nightEvents: NightEvent[]): string[] {
+  const entries: { ts: number; text: string }[] = [];
+  const add = (ts: string, text: string): void => {
+    const ms = Date.parse(ts);
+    entries.push({ ts: Number.isFinite(ms) ? ms : 0, text: `- ${nightEventTime(ts)}: ${text}` });
+  };
+  for (let index = 0; index < nightEvents.length; index += 1) {
+    const event = nightEvents[index];
+    if (event === undefined) continue;
+    if (event.kind === "night.crew-ended") {
+      const outcome = nextCrewEndedOutcome(nightEvents, index);
+      if (outcome === null) continue;
+      add(event.ts, `${crewEndedSentence(event)} ${outcome}`);
+    } else if (event.kind === "night.resumed") {
+      const lastSeen = firstString(event.data ?? {}, ["lastSeen"]);
+      if (lastSeen !== null && !crewEndedExplains(nightEvents, index, lastSeen)) {
+        add(lastSeen, `the supervisor was killed. ${resumedSentence(event, lastSeen)}`);
+      }
+    } else if (event.kind === "night.gave-up" || event.kind === "night.stopped") {
+      add(event.ts, lowerFirst(describeNightEvent(event)));
+    }
+  }
+  entries.sort((a, b) => a.ts - b.ts);
+  return entries.map((entry) => entry.text);
+}
+
+function buildShiftMorningReport(
+  shiftDir: string,
+  shiftEvents: ShiftEvent[],
+  nightEvents: NightEvent[]
+): string {
   const shiftId = resolveShiftId(shiftEvents, shiftDir);
   const targets = shiftTargets(shiftEvents);
   const data: ShiftTargetData[] = [];
@@ -332,8 +431,23 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
     .filter((value): value is number => value !== null);
   const runningHours = runningValues.length === 0 ? null : runningValues.reduce((total, value) => total + value, 0);
   const totalHours = computeHours(allEvents);
+  const automaticRestarts = nightEvents.filter((event) => {
+    if (event.kind === "night.crew-started") {
+      const restart = firstNumber(event.data ?? {}, ["restart"]);
+      return restart !== null && restart >= 1;
+    }
+    return event.kind === "night.resumed" && event.data?.by === "script";
+  }).length;
+  const manualRestarts = nightEvents.filter(
+    (event) => event.kind === "night.resumed" && event.data?.by !== "script"
+  ).length;
+  const totalRestarts = automaticRestarts + manualRestarts;
+  const failurePart =
+    failureCount > 0 ? `${failureCount} failure${failureCount === 1 ? "" : "s"}` : "";
+  const restartPart =
+    totalRestarts > 0 ? `${totalRestarts} restart${totalRestarts === 1 ? "" : "s"}` : "";
   const whatWentWrong =
-    failureCount === 0 ? "nothing recorded" : `${failureCount} failure${failureCount === 1 ? "" : "s"}`;
+    [failurePart, restartPart].filter((part) => part !== "").join(", ") || "nothing recorded";
   const parts: string[] = [`# Morning report — ${shiftId}`, "", story, ""];
   const mergedEntries = renderMergedEntriesFor(data.map((entry) => ({ events: entry.events, repo: entry.repo })));
   if (mergedEntries.length > 0) parts.push("## Merged", "", ...mergedEntries, "");
@@ -346,7 +460,8 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
       const line = renderCrashLine(entry.events, entry.repo);
       return line === null ? [] : [line];
     }),
-    ...data.flatMap((entry) => renderServiceWaitLines(entry.events, entry.repo))
+    ...data.flatMap((entry) => renderServiceWaitLines(entry.events, entry.repo)),
+    ...renderNightWrongLines(nightEvents)
   ];
   if (wrongLines.length > 0) parts.push("## What went wrong", "", ...wrongLines, "");
   const needsHumanEntries = data.flatMap((entry) => renderNeedsHumanEntries(entry.events, entry.repo));
@@ -366,6 +481,10 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`
   ];
+  if (nightEvents.length > 0) {
+    numberLines.push(`- Automatic restarts: ${formatCount(automaticRestarts)}`);
+    if (manualRestarts > 0) numberLines.push(`- Started again by hand: ${formatCount(manualRestarts)}`);
+  }
   if (repeated.length > 0) {
     numberLines.push("- Work repeated:");
     for (const entry of repeated) {
@@ -447,6 +566,13 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const reason = firstString(data, ["reason"]);
       return `waiting on ${service}${waitMs === null ? "" : ` for ${waitMs} ms`}${reason === null ? "" : `: ${reason}`}`;
     }
+    case "service.recovered": {
+      const service = firstString(data, ["service"]) ?? "service";
+      const waits = firstNumber(data, ["waits"]) ?? 0;
+      const waitedMs = firstNumber(data, ["waitedMs"]) ?? 0;
+      const minutes = Math.round(waitedMs / 60_000);
+      return `${service} is back after ${waits} pause${waits === 1 ? "" : "s"}, about ${minutes} min`;
+    }
     case "scan.started": {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
       return `started ${kind} scan`;
@@ -519,7 +645,11 @@ function describeShiftEvent(event: ShiftEvent): string {
   }
 }
 
-function buildShiftLog(shiftDir: string, shiftEvents: ShiftEvent[]): string {
+function buildShiftLog(
+  shiftDir: string,
+  shiftEvents: ShiftEvent[],
+  nightEvents: NightEvent[]
+): string {
   const targets = shiftTargets(shiftEvents);
   interface LogLine {
     ts: number;
@@ -548,7 +678,14 @@ function buildShiftLog(shiftDir: string, shiftEvents: ShiftEvent[]): string {
     );
   }
   for (const target of targets) {
+    let outageOpen = false;
     for (const event of readTargetLedger(target.runDir)) {
+      if (event.kind === "service.waiting") {
+        if (outageOpen) continue;
+        outageOpen = true;
+      } else if (event.kind === "service.recovered") {
+        outageOpen = false;
+      }
       addLine(
         event.ts,
         target.repo,
@@ -557,6 +694,9 @@ function buildShiftLog(shiftDir: string, shiftEvents: ShiftEvent[]): string {
         linkFromData(eventData(event))
       );
     }
+  }
+  for (const event of nightEvents) {
+    addLine(event.ts, "shift", "supervisor", describeNightEvent(event), "");
   }
   lines.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
   return [
@@ -572,8 +712,9 @@ function buildShiftLog(shiftDir: string, shiftEvents: ShiftEvent[]): string {
 /** Write runs/<shiftId>/MORNING.md and LOG.md from the shift log and target ledgers. */
 export function writeShiftReport(shiftDir: string): string {
   const shiftEvents = readShiftEvents(shiftDir);
-  const morning = buildShiftMorningReport(shiftDir, shiftEvents);
-  const log = buildShiftLog(shiftDir, shiftEvents);
+  const nightEvents = readNightEvents(shiftDir);
+  const morning = buildShiftMorningReport(shiftDir, shiftEvents, nightEvents);
+  const log = buildShiftLog(shiftDir, shiftEvents, nightEvents);
   mkdirSync(shiftDir, { recursive: true });
   writeFileSync(join(shiftDir, "MORNING.md"), morning, "utf8");
   writeFileSync(join(shiftDir, "LOG.md"), log, "utf8");

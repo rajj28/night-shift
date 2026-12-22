@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:cov": "vitest run --coverage",
     "plug-test": "node scripts/plug-test.ts",
+    "night": "node src/cli.ts night",
     "start": "node src/cli.ts"
   },
   "dependencies": {

@@ -200,6 +200,14 @@ function isTirionServiceText(text: string): boolean {
   return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+function isProviderRefusal(text: string): boolean {
+  if (text.trim() === "") return false;
+  const quota = /insufficient credits?|insufficient_quota|rate.?limit|quota exceeded/i.test(text);
+  if (quota) return true;
+  if (!/provider request failed/i.test(text)) return false;
+  return /\b(?:401|402|403|429|5\d\d)\b/.test(text);
+}
+
 function isSessionExistsError(parsed: TirionResultFile | null, execResult: TrackedResult): boolean {
   const texts = [
     parsed?.error ?? "",
@@ -218,20 +226,34 @@ function classifyTirionServiceProblem(
   changedFiles: string[]
 ): TirionServiceProblem | null {
   const didWork = changedFiles.length > 0 || usageHasTokens(file?.usage?.turn);
-  if (didWork) return null;
   if (file !== null) {
     if (file.outcome?.status === "completed") return null;
+    const errorText = file.error ?? "";
+    if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
+      const reason =
+        errorText.trim() !== "" ? errorText : `Tirion exited with code ${execResult.exitCode}`;
+      return { service: "tirion", reason };
+    }
+    if (didWork) return null;
     const text = file.error ?? file.final_text ?? "";
     if (isTirionServiceText(text) || execResult.timedOut) {
       return { service: "tirion", reason: text.trim() === "" ? "Tirion timed out before doing any work" : text };
     }
     return null;
   }
+  const stderr = execResult.stderr.trim();
+  if (execResult.exitCode === 75) {
+    return { service: "tirion", reason: stderr || "Tirion exited with code 75" };
+  }
+  if (isProviderRefusal(stderr)) {
+    return { service: "tirion", reason: stderr };
+  }
+  if (didWork) return null;
   if (execResult.timedOut) {
     return { service: "tirion", reason: "Tirion timed out before doing any work" };
   }
   const message =
-    execResult.stderr.trim() || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
+    stderr || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
   if (isTirionServiceText(message)) return { service: "tirion", reason: message };
   return null;
 }

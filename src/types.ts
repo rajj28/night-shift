@@ -34,6 +34,7 @@ export type LedgerKind =
   | "item.needs-you"
   | "lesson.saved"
   | "service.waiting"
+  | "service.recovered"
   | "scan.started"
   | "scan.finished";
 

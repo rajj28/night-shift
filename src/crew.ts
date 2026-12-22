@@ -270,21 +270,52 @@ function isIssueGoneError(error: unknown): boolean {
   return /not found/i.test(errorMessage(error));
 }
 
+interface OpenOutage {
+  service: string;
+  waits: number;
+  waitedMs: number;
+}
+
+function openOutage(events: LedgerEvent[]): OpenOutage | null {
+  let waits = 0;
+  let waitedMs = 0;
+  let service = "";
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.kind === "service.recovered") break;
+    if (event.kind !== "service.waiting") continue;
+    waits += 1;
+    const data = isRecord(event.data) ? event.data : {};
+    const waitMs = typeof data.waitMs === "number" && Number.isFinite(data.waitMs) ? data.waitMs : 0;
+    waitedMs += Math.max(0, waitMs);
+    if (service === "") service = stringField(data, "service") ?? "unknown";
+  }
+  if (waits === 0) return null;
+  return { service: service === "" ? "unknown" : service, waits, waitedMs };
+}
+
 function serviceWaitDelayMs(
   ledger: Ledger,
   itemId: string,
   attempt: number,
   step: StepName
 ): number {
-  const count = ledger
-    .read()
-    .filter(
-      (event) =>
-        event.kind === "service.waiting" &&
-        event.itemId === itemId &&
-        event.attempt === attempt &&
-        event.step === step
-    ).length;
+  const events = ledger.read();
+  let count = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.kind === "service.recovered") break;
+    if (
+      event.kind === "service.waiting" &&
+      event.itemId === itemId &&
+      event.attempt === attempt &&
+      event.step === step
+    ) {
+      count += 1;
+    }
+  }
   const delay = SERVICE_BACKOFF_BASE_MS * 2 ** Math.min(count, 10);
   return Math.min(delay, SERVICE_BACKOFF_MAX_MS);
 }
@@ -1378,6 +1409,19 @@ function handleWorkflowEvent(
           step
         });
       }
+      const outage = openOutage(ctx.deps.ledger.read());
+      if (outage !== null) {
+        ctx.deps.ledger.append({
+          ts: now.toISOString(),
+          runId: ctx.runId,
+          itemId: ctx.item.id,
+          attempt: ctx.attempt,
+          agent: agentName,
+          kind: "service.recovered",
+          step,
+          data: { service: outage.service, waits: outage.waits, waitedMs: outage.waitedMs }
+        });
+      }
     }
     if (stopFileExists(ctx.deps.config)) drain.abort();
     return;
@@ -2467,6 +2511,66 @@ async function finishRun(
   return result;
 }
 
+function logStartFailed(deps: CrewDeps, runId: string, error: unknown, now: () => Date): void {
+  deps.ledger.append({
+    ts: now().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "crew.start-failed",
+    data: { error: shortReason(errorMessage(error)) }
+  });
+}
+
+async function prepareTargetWithRetry(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  nightEnd: number,
+  nightNow: () => number,
+  now: () => Date
+): Promise<void> {
+  let waitMs = SERVICE_BACKOFF_BASE_MS;
+  while (true) {
+    try {
+      await prepareTarget(deps);
+      const outage = openOutage(deps.ledger.read());
+      if (outage !== null) {
+        deps.ledger.append({
+          ts: now().toISOString(),
+          runId,
+          agent: "dispatcher",
+          kind: "service.recovered",
+          data: { service: outage.service, waits: outage.waits, waitedMs: outage.waitedMs }
+        });
+      }
+      return;
+    } catch (error) {
+      const problem = classifyServiceError(error, "github");
+      if (problem === null) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      if (stopFileExists(deps.config) || nightNow() >= nightEnd) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      deps.ledger.append({
+        ts: now().toISOString(),
+        runId,
+        agent: "dispatcher",
+        kind: "service.waiting",
+        data: { service: problem.service, reason: shortReason(problem.reason), waitMs }
+      });
+      await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
+      if (stopFileExists(deps.config) || nightNow() >= nightEnd) {
+        logStartFailed(deps, runId, error, now);
+        throw error;
+      }
+      waitMs = Math.min(waitMs * 2, SERVICE_BACKOFF_MAX_MS);
+    }
+  }
+}
+
 async function runNight(
   deps: CrewDeps,
   runId: string,
@@ -2475,19 +2579,6 @@ async function runNight(
   resume: boolean
 ): Promise<CrewResult> {
   const now = nowOf(deps);
-  try {
-    await prepareTarget(deps);
-  } catch (error) {
-    const message = errorMessage(error);
-    deps.ledger.append({
-      ts: now().toISOString(),
-      runId,
-      agent: "dispatcher",
-      kind: "crew.start-failed",
-      data: { error: shortReason(message) }
-    });
-    throw error;
-  }
   const shouldResume = resume || isInterrupted(deps.ledger.read());
   const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
   const nightEnd =
@@ -2498,6 +2589,7 @@ async function runNight(
   const injectedStart = now().getTime();
   const nightNow = (): number =>
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
+  await prepareTargetWithRetry(deps, runId, options, nightEnd, nightNow, now);
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
   for (const item of deps.queue.list()) {

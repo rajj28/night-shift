@@ -137,6 +137,22 @@ export interface ShiftReportOptions {
   shiftId?: string;
 }
 
+export type ShiftState = "new" | "unfinished" | "finished";
+
+export interface OpenShiftOptions {
+  shiftConfigPath?: string;
+  shiftId?: string;
+  continueOnly?: boolean;
+  now?: () => Date;
+}
+
+export interface OpenShiftResult {
+  shiftId: string;
+  shiftDir: string;
+  stateDirs: string[];
+  state: ShiftState;
+}
+
 export interface CheckResult {
   target: string;
   check: string;
@@ -270,6 +286,67 @@ function writeCurrentShift(loaded: LoadedShiftConfig, shiftId: string, now: Date
 
 function shiftIsFinished(shiftDir: string): boolean {
   return readShiftEvents(shiftDir).some((event) => event.kind === "shift.finished");
+}
+
+function shiftState(shiftDir: string): ShiftState {
+  const events = readShiftEvents(shiftDir);
+  if (events.some((event) => event.kind === "shift.finished")) return "finished";
+  if (events.length > 0) return "unfinished";
+  return "new";
+}
+
+/** Open the current or named shift without running it, creating a new id when needed. */
+export function openShift(options: OpenShiftOptions = {}): OpenShiftResult | null {
+  const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
+  const now = options.now ?? (() => new Date());
+  const stateDirs = loaded.targets.map((target) =>
+    resolve(process.cwd(), target.config.paths.stateDir)
+  );
+  const explicit = options.shiftId !== undefined && options.shiftId.trim() !== "";
+  const continueOnly = options.continueOnly === true;
+  let shiftId: string;
+  if (explicit) {
+    shiftId = options.shiftId as string;
+    const state = shiftState(shiftDirFor(loaded, shiftId));
+    if (continueOnly && state === "new") return null;
+    if (state === "new") writeCurrentShift(loaded, shiftId, now());
+  } else {
+    const current = readCurrentShiftId(loaded);
+    if (current !== null && !shiftIsFinished(shiftDirFor(loaded, current))) {
+      shiftId = current;
+    } else if (continueOnly) {
+      if (current === null) return null;
+      shiftId = current;
+    } else {
+      shiftId = newShiftId(loaded, now());
+      writeCurrentShift(loaded, shiftId, now());
+    }
+  }
+  const shiftDir = shiftDirFor(loaded, shiftId);
+  return { shiftId, shiftDir, stateDirs, state: shiftState(shiftDir) };
+}
+
+/** Add finishedAt and reason to current-shift.json for a finished shift. */
+export function markShiftFinished(
+  shiftDir: string,
+  shiftId: string,
+  reason: string | undefined,
+  now: () => Date = () => new Date()
+): void {
+  const path = join(dirname(shiftDir), "current-shift.json");
+  const existing = readJson<Record<string, unknown>>(path);
+  const sameShift = existing !== null && existing.shiftId === shiftId;
+  const startedAt =
+    sameShift && typeof existing.startedAt === "string"
+      ? existing.startedAt
+      : now().toISOString();
+  const record: Record<string, unknown> = {
+    shiftId,
+    startedAt,
+    finishedAt: now().toISOString()
+  };
+  if (reason !== undefined) record.reason = reason;
+  writeJsonAtomic(path, record);
 }
 
 function newShiftId(loaded: LoadedShiftConfig, now: Date): string {
@@ -712,6 +789,7 @@ async function runShiftLocked(
     data: { reason: finishReason }
   });
   writeShiftReport(shiftDir);
+  markShiftFinished(shiftDir, shiftId, finishReason, now);
   return {
     shiftId,
     targets: results,

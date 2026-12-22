@@ -32,6 +32,24 @@ function writeLedger(dir: string, events: LedgerEvent[]): void {
   writeFileSync(join(dir, "ledger.jsonl"), `${events.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
 }
 
+function writeNightEvents(dir: string, events: Record<string, unknown>[]): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "night.jsonl"), `${events.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+}
+
+function writeMinimalShift(shiftDir: string): void {
+  mkdirSync(shiftDir, { recursive: true });
+  writeFileSync(
+    join(shiftDir, "shift.jsonl"),
+    `${JSON.stringify({
+      ts: "2026-12-22T03:00:00.000Z",
+      kind: "shift.started",
+      shiftId: "shift-night",
+      data: { targets: [] }
+    })}\n`
+  );
+}
+
 function summaryLines(markdown: string): string[] {
   return markdown.split("\n").slice(2, 5);
 }
@@ -978,5 +996,184 @@ describe("writeMorningReport", () => {
       event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: true } })
     ]);
     expect(writeMorningReport(dir)).not.toContain("## Bugs proven");
+  });
+
+  it("reports a SIGKILLed crew process and its automatic restart", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-kill");
+    writeMinimalShift(shiftDir);
+    writeNightEvents(shiftDir, [
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-kill", kind: "night.started", data: { pid: 1, by: "hand" } },
+      { ts: "2026-12-22T03:00:01.000Z", shiftId: "shift-kill", kind: "night.crew-started", data: { pid: 2, restart: 0 } },
+      {
+        ts: "2026-12-22T03:12:45.000Z",
+        shiftId: "shift-kill",
+        kind: "night.crew-ended",
+        data: { pid: 2, exitCode: null, signal: "SIGKILL", ranMs: 725000, known: true }
+      },
+      {
+        ts: "2026-12-22T03:12:45.100Z",
+        shiftId: "shift-kill",
+        kind: "night.waiting",
+        data: { waitMs: 5000, quickFailures: 1, limit: 3 }
+      },
+      { ts: "2026-12-22T03:12:50.000Z", shiftId: "shift-kill", kind: "night.crew-started", data: { pid: 3, restart: 1 } },
+      {
+        ts: "2026-12-22T03:20:00.000Z",
+        shiftId: "shift-kill",
+        kind: "night.crew-ended",
+        data: { pid: 3, exitCode: 0, signal: null, ranMs: 430000, known: true }
+      },
+      { ts: "2026-12-22T03:20:00.100Z", shiftId: "shift-kill", kind: "night.finished", data: { reason: "finished" } }
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain(
+      ": the crew process was killed by SIGKILL after 12 min 5 s. It was restarted automatically 5 s later."
+    );
+    expect(markdown).not.toContain("exit code 0");
+    expect(markdown).toContain("- What went wrong: 1 restart");
+    expect(markdown).toContain("- Automatic restarts: 1");
+    expect(markdown).not.toContain("Started again by hand");
+    const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
+    expect(log).toContain("| shift | supervisor | The crew process was killed by SIGKILL after 12 min 5 s. | - |");
+    expect(log).toContain("| shift | supervisor | The night was started by hand. | - |");
+  });
+
+  it("reports a killed supervisor that was started again by hand", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-supervisor");
+    writeMinimalShift(shiftDir);
+    writeNightEvents(shiftDir, [
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-supervisor", kind: "night.started", data: { pid: 1, by: "hand" } },
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-supervisor", kind: "night.crew-started", data: { pid: 2, restart: 0 } },
+      {
+        ts: "2026-12-22T03:02:10.000Z",
+        shiftId: "shift-supervisor",
+        kind: "night.resumed",
+        data: { pid: 3, by: "hand", lastSeen: "2026-12-22T03:00:00.000Z" }
+      },
+      { ts: "2026-12-22T03:02:11.000Z", shiftId: "shift-supervisor", kind: "night.crew-started", data: { pid: 4, restart: 1 } },
+      {
+        ts: "2026-12-22T03:10:00.000Z",
+        shiftId: "shift-supervisor",
+        kind: "night.crew-ended",
+        data: { pid: 4, exitCode: 0, signal: null, ranMs: 469000, known: true }
+      },
+      { ts: "2026-12-22T03:10:00.100Z", shiftId: "shift-supervisor", kind: "night.finished", data: { reason: "finished" } }
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain(
+      ": the supervisor was killed. The night was started again by hand 2 min 10 s later."
+    );
+    expect(markdown).toContain("- Automatic restarts: 1");
+    expect(markdown).toContain("- Started again by hand: 1");
+    expect(markdown).toContain("- What went wrong: 2 restarts");
+  });
+
+  it("reports a night started again automatically by the script", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-script");
+    writeMinimalShift(shiftDir);
+    writeNightEvents(shiftDir, [
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-script", kind: "night.started", data: { pid: 1, by: "hand" } },
+      { ts: "2026-12-22T03:00:01.000Z", shiftId: "shift-script", kind: "night.crew-started", data: { pid: 2, restart: 0 } },
+      {
+        ts: "2026-12-22T03:12:45.000Z",
+        shiftId: "shift-script",
+        kind: "night.crew-ended",
+        data: { pid: 2, exitCode: null, signal: "SIGKILL", ranMs: 725000, known: true }
+      },
+      {
+        ts: "2026-12-22T03:13:00.000Z",
+        shiftId: "shift-script",
+        kind: "night.resumed",
+        data: { pid: 3, by: "script", afterExit: 1, lastSeen: "2026-12-22T03:12:45.000Z" }
+      },
+      { ts: "2026-12-22T03:13:01.000Z", shiftId: "shift-script", kind: "night.crew-started", data: { pid: 4, restart: 1 } },
+      {
+        ts: "2026-12-22T03:20:00.000Z",
+        shiftId: "shift-script",
+        kind: "night.crew-ended",
+        data: { pid: 4, exitCode: 0, signal: null, ranMs: 419000, known: true }
+      },
+      { ts: "2026-12-22T03:20:00.100Z", shiftId: "shift-script", kind: "night.finished", data: { reason: "finished" } }
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain(
+      ": the crew process was killed by SIGKILL after 12 min 5 s. The night was started again automatically by scripts/night.cmd 15 s later."
+    );
+    expect(markdown).not.toContain("the supervisor was killed");
+    expect(markdown).toContain("- Automatic restarts: 2");
+    expect(markdown).not.toContain("Started again by hand");
+  });
+
+  it("reports a night that gave up after quick failures", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-gave-up");
+    writeMinimalShift(shiftDir);
+    writeNightEvents(shiftDir, [
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-gave-up", kind: "night.started", data: { pid: 1, by: "hand" } },
+      { ts: "2026-12-22T03:00:01.000Z", shiftId: "shift-gave-up", kind: "night.crew-started", data: { pid: 2, restart: 0 } },
+      {
+        ts: "2026-12-22T03:00:02.000Z",
+        shiftId: "shift-gave-up",
+        kind: "night.crew-ended",
+        data: { pid: 2, exitCode: 1, signal: null, ranMs: 1000, known: true }
+      },
+      { ts: "2026-12-22T03:00:02.100Z", shiftId: "shift-gave-up", kind: "night.waiting", data: { waitMs: 50, quickFailures: 1, limit: 3 } },
+      { ts: "2026-12-22T03:00:03.000Z", shiftId: "shift-gave-up", kind: "night.crew-started", data: { pid: 3, restart: 1 } },
+      {
+        ts: "2026-12-22T03:00:04.000Z",
+        shiftId: "shift-gave-up",
+        kind: "night.crew-ended",
+        data: { pid: 3, exitCode: 1, signal: null, ranMs: 1000, known: true }
+      },
+      { ts: "2026-12-22T03:00:04.100Z", shiftId: "shift-gave-up", kind: "night.waiting", data: { waitMs: 100, quickFailures: 2, limit: 3 } },
+      { ts: "2026-12-22T03:00:05.000Z", shiftId: "shift-gave-up", kind: "night.crew-started", data: { pid: 4, restart: 2 } },
+      {
+        ts: "2026-12-22T03:00:06.000Z",
+        shiftId: "shift-gave-up",
+        kind: "night.crew-ended",
+        data: { pid: 4, exitCode: 1, signal: null, ranMs: 1000, known: true }
+      },
+      {
+        ts: "2026-12-22T03:00:06.100Z",
+        shiftId: "shift-gave-up",
+        kind: "night.gave-up",
+        data: { quickFailures: 3, last: "exit code 1" }
+      }
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain(
+      ": the crew process ended with exit code 1 after 1 s. It was restarted automatically 1 s later."
+    );
+    expect(markdown).toContain(": the crew process ended with exit code 1 after 1 s. It was not started again.");
+    expect(markdown).toContain(": gave up after 3 quick failures in a row. Last one: exit code 1.");
+    expect(markdown).toContain("- Automatic restarts: 2");
+  });
+
+  it("leaves both reports unchanged when there is no night.jsonl", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-plain");
+    writeMinimalShift(shiftDir);
+    const markdown = writeShiftReport(shiftDir);
+    const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
+    expect(markdown).toContain("- What went wrong: nothing recorded");
+    expect(markdown).not.toContain("Automatic restarts");
+    expect(markdown).not.toContain("Started again by hand");
+    expect(markdown).not.toContain("supervisor");
+    expect(log).not.toContain("| shift | supervisor |");
+
+    const emptyDir = join(root, "shift-empty-night");
+    writeMinimalShift(emptyDir);
+    writeNightEvents(emptyDir, []);
+    const emptyMarkdown = writeShiftReport(emptyDir);
+    const emptyLog = readFileSync(join(emptyDir, "LOG.md"), "utf8");
+    expect(emptyMarkdown).toBe(markdown);
+    expect(emptyLog).toBe(log);
   });
 });
