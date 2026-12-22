@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { status } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
+import { acquireStateLock } from "../src/lock.ts";
 import { issuesToItems, openQueue } from "../src/queue.ts";
 import {
   checkShift,
@@ -982,6 +983,33 @@ describe("runShift", () => {
     const events = readShiftEvents(shiftDir);
     expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
     expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
+  });
+
+  it("refuses to run while another live lock is held on a target and releases earlier locks", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 1, [moment, knex]);
+    const clock = createClock();
+    const held = acquireStateLock(knex.stateDir);
+    try {
+      await expect(
+        runShift({
+          shiftConfigPath,
+          shiftId: "shift-locked",
+          now: clock.now,
+          ports: portsFor([moment, knex]),
+          crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+        })
+      ).rejects.toThrow(/already running/);
+      expect(moment.coder.calls).toHaveLength(0);
+      expect(existsSync(join(root, "runs", "shift-locked"))).toBe(false);
+      expect(existsSync(join(root, "runs", "current-shift.json"))).toBe(false);
+      const firstLock = acquireStateLock(moment.stateDir);
+      firstLock.release();
+    } finally {
+      held.release();
+    }
   });
 
   it("only the last target that still has a turn waits when its queue is empty", async () => {

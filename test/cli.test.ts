@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
+import { main, report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
 import { openQueue } from "../src/queue.ts";
 import type {
@@ -345,7 +345,8 @@ describe("cli", () => {
     const second = await resume({
       configPath: h.configPath,
       ports: h.ports,
-      crewOptions: { ...FAST_CREW, maxItems: 2 }
+      maxItems: 2,
+      crewOptions: FAST_CREW
     });
     expect(second.runId).toBe(first.runId);
     expect(second.merged).toHaveLength(2);
@@ -353,6 +354,75 @@ describe("cli", () => {
     expect(events.some((event) => event.kind === "crew.resumed")).toBe(true);
     const queue = openQueue(join(h.root, "state"));
     expect(queue.list().every((item) => item.status === "merged")).toBe(true);
+  });
+
+  it("keeps the run limit across resume and lets an explicit limit win", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(first.merged).toHaveLength(1);
+    const optionsPath = join(h.root, "runs", first.runId, "run-options.json");
+    expect(JSON.parse(readFileSync(optionsPath, "utf8"))).toEqual({ maxItems: 1 });
+
+    const second = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      crewOptions: FAST_CREW
+    });
+    expect(second.runId).toBe(first.runId);
+    expect(second.merged).toHaveLength(1);
+    expect(h.coder.calls).toBe(1);
+
+    const third = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 2,
+      crewOptions: FAST_CREW
+    });
+    expect(third.runId).toBe(first.runId);
+    expect(third.merged).toHaveLength(2);
+    expect(h.coder.calls).toBe(2);
+    expect(JSON.parse(readFileSync(optionsPath, "utf8"))).toEqual({ maxItems: 2 });
+  });
+
+  it("treats an invalid run-options file as no stored limit", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    writeFileSync(join(h.root, "runs", first.runId, "run-options.json"), "{ not json");
+    const second = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      crewOptions: { ...FAST_CREW, maxItems: 2 }
+    });
+    expect(second.merged).toHaveLength(2);
+  });
+
+  it("main passes --max-items to resume", async () => {
+    const h = setupCliHarness();
+    const config = JSON.parse(readFileSync(h.configPath, "utf8")) as Config;
+    config.paths.targetDir = join(h.root, "missing-repo");
+    const configPath = join(h.root, "config-missing.json");
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(
+      join(h.root, "state", "current-run.json"),
+      JSON.stringify({ runId: "night-main", startedAt: new Date().toISOString() })
+    );
+    const code = await main(["resume", "--config", configPath, "--max-items", "2"]);
+    expect(code).toBe(1);
+    const stored = JSON.parse(
+      readFileSync(join(h.root, "runs", "night-main", "run-options.json"), "utf8")
+    );
+    expect(stored).toEqual({ maxItems: 2 });
   });
 
   it("starts a new run when the current run already stopped", async () => {

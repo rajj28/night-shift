@@ -5,6 +5,7 @@ import { loadConfig } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
 import { openLedger } from "./ledger.ts";
+import { acquireStateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { createScan } from "./scan.ts";
@@ -58,6 +59,7 @@ export interface CliRunOptions {
 export interface CliResumeOptions {
   configPath?: string;
   runId?: string;
+  maxItems?: number;
   now?: () => Date;
   ports?: CliPorts;
   crewOptions?: CrewOptions;
@@ -145,6 +147,32 @@ function writeCurrentRun(config: Config, runId: string, now: Date): void {
   writeJsonAtomic(currentRunPath(config), { runId, startedAt: now.toISOString() });
 }
 
+interface RunOptionsFile {
+  maxItems?: number;
+}
+
+function runOptionsPath(config: Config, runId: string): string {
+  return join(runsDirOf(config), runId, "run-options.json");
+}
+
+function readRunOptions(config: Config, runId: string): RunOptionsFile {
+  try {
+    const raw = readJson<unknown>(runOptionsPath(config, runId));
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const maxItems = (raw as { maxItems?: unknown }).maxItems;
+    if (typeof maxItems === "number" && Number.isInteger(maxItems) && maxItems >= 0) {
+      return { maxItems };
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRunOptions(config: Config, runId: string, maxItems: number): void {
+  writeJsonAtomic(runOptionsPath(config, runId), { maxItems });
+}
+
 function formatTimestamp(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, "0");
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
@@ -215,25 +243,43 @@ function buildDeps(
 /** Start a night, or resume the current run when it was interrupted. */
 export async function run(options: CliRunOptions = {}): Promise<CrewResult> {
   const config = loadConfig(configPathOf(options));
-  const now = options.now ?? (() => new Date());
-  const runId = resolveRunIdForRun(config, options, now());
-  writeCurrentRun(config, runId, now());
-  const deps = buildDeps(config, runId, options);
-  const crewOptions: CrewOptions = { ...options.crewOptions };
-  if (options.maxItems !== undefined) crewOptions.maxItems = options.maxItems;
-  const crew = createCrew(deps, crewOptions);
-  return crew.run(runId);
+  const lock = acquireStateLock(stateDirOf(config));
+  try {
+    const now = options.now ?? (() => new Date());
+    const runId = resolveRunIdForRun(config, options, now());
+    const stored = readRunOptions(config, runId);
+    const maxItems = options.maxItems ?? stored.maxItems;
+    if (options.maxItems !== undefined) writeRunOptions(config, runId, options.maxItems);
+    writeCurrentRun(config, runId, now());
+    const deps = buildDeps(config, runId, options);
+    const crewOptions: CrewOptions = { ...options.crewOptions };
+    if (maxItems !== undefined) crewOptions.maxItems = maxItems;
+    const crew = createCrew(deps, crewOptions);
+    return await crew.run(runId);
+  } finally {
+    lock.release();
+  }
 }
 
 /** Resume an interrupted run from its saved ledger and checkpoints. */
 export async function resume(options: CliResumeOptions = {}): Promise<CrewResult> {
   const config = loadConfig(configPathOf(options));
-  const runId = resolveRunIdForResume(config, options);
-  const now = options.now ?? (() => new Date());
-  writeCurrentRun(config, runId, now());
-  const deps = buildDeps(config, runId, options);
-  const crew = createCrew(deps, options.crewOptions);
-  return crew.resume(runId);
+  const lock = acquireStateLock(stateDirOf(config));
+  try {
+    const runId = resolveRunIdForResume(config, options);
+    const stored = readRunOptions(config, runId);
+    const maxItems = options.maxItems ?? stored.maxItems;
+    if (options.maxItems !== undefined) writeRunOptions(config, runId, options.maxItems);
+    const now = options.now ?? (() => new Date());
+    writeCurrentRun(config, runId, now());
+    const deps = buildDeps(config, runId, options);
+    const crewOptions: CrewOptions = { ...options.crewOptions };
+    if (maxItems !== undefined) crewOptions.maxItems = maxItems;
+    const crew = createCrew(deps, crewOptions);
+    return await crew.resume(runId);
+  } finally {
+    lock.release();
+  }
 }
 
 /** Read the current run and queue status without changing anything. */
@@ -418,7 +464,7 @@ function usage(): string {
     "",
     "Commands:",
     "  run [--max-items N] [--run-id ID]   Start a night or resume an interrupted one",
-    "  resume [RUN_ID]                     Resume an interrupted run",
+    "  resume [RUN_ID] [--max-items N]     Resume an interrupted run",
     "  shift [--shift-id ID]               Run every target in shift.json in order",
     "  check                               Preflight every target of the shift",
     "  status [RUN_ID]                     Show the current run and queue status",
@@ -429,6 +475,7 @@ function usage(): string {
     "  --config PATH                       Config file (default night-shift.config.json)",
     "  --shift-config PATH                 Shift file (default shift.json)",
     "  --shift-id ID                       Shift id to run, resume or report",
+    "  --max-items N                       Limit items for this run (kept for resume)",
     "  --json                              Print JSON where supported"
   ].join("\n");
 }
@@ -498,7 +545,8 @@ export async function main(argv: string[]): Promise<number> {
       case "resume": {
         const result = await resume({
           configPath: parsed.configPath,
-          runId: parsed.runId
+          runId: parsed.runId,
+          maxItems: parsed.maxItems
         });
         if (parsed.json) console.log(JSON.stringify(result));
         else printResult(result);

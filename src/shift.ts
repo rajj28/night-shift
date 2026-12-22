@@ -5,6 +5,7 @@ import { loadConfig, readSecret } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
 import { openLedger } from "./ledger.ts";
+import { acquireStateLock, type StateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
 import { writeShiftReport } from "./report.ts";
 import { createScan } from "./scan.ts";
@@ -492,6 +493,21 @@ function targetEntries(loaded: LoadedShiftConfig, shiftId: string): Record<strin
 /** Run every target of the shift in order, resuming an interrupted shift. */
 export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult> {
   const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
+  const locks: StateLock[] = [];
+  try {
+    for (const target of loaded.targets) {
+      locks.push(acquireStateLock(resolve(process.cwd(), target.config.paths.stateDir)));
+    }
+    return await runShiftLocked(loaded, options);
+  } finally {
+    for (const lock of locks) lock.release();
+  }
+}
+
+async function runShiftLocked(
+  loaded: LoadedShiftConfig,
+  options: ShiftOptions
+): Promise<ShiftResult> {
   const now = options.now ?? (() => new Date());
   const shiftId = resolveShiftIdForRun(loaded, options, now());
   const shiftDir = shiftDirFor(loaded, shiftId);
