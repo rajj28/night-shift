@@ -7,7 +7,7 @@ import { proofFileFor } from "./proof.ts";
 import { REPORTED_BUG_RULE } from "./queue.ts";
 import { matchesStatusPattern } from "./http.ts";
 import { childEnv } from "./worktree.ts";
-import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
+import type { BriefFile, CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
 const PROCESS_GRACE_MS = 500;
@@ -115,9 +115,53 @@ function parseResultFile(path: string): TirionResultFile | null {
   return record as TirionResultFile;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeFileEntries(value: unknown): BriefFile[] {
+  if (!Array.isArray(value)) return [];
+  const entries: BriefFile[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string") {
+      if (entry.trim() !== "") entries.push({ path: entry.trim(), reason: "" });
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    const path = typeof entry.path === "string" ? entry.path.trim() : "";
+    if (path === "") continue;
+    const reason = typeof entry.reason === "string" ? entry.reason.trim() : "";
+    entries.push({ path, reason });
+  }
+  return entries;
+}
+
+function isMultiFileItem(item: CoderRequest["item"], config: Config): boolean {
+  return item.rule === REPORTED_BUG_RULE || (config.proof?.rules.includes(item.rule) ?? false);
+}
+
+function allowedFilesForTask(request: CoderRequest, config: Config): BriefFile[] {
+  if (!isMultiFileItem(request.item, config)) {
+    return [{ path: request.item.file, reason: "the item's file" }];
+  }
+  const provided = normalizeFileEntries(request.allowedFiles);
+  const source = provided.length > 0 ? provided : normalizeFileEntries(request.brief?.files);
+  const entries: BriefFile[] = [];
+  const add = (path: string, reason: string): void => {
+    if (path === "" || entries.some((entry) => entry.path === path)) return;
+    const fallback = path === request.item.file ? "the item's file" : "needed for the fix";
+    entries.push({ path, reason: reason !== "" ? reason : fallback });
+  };
+  add(request.item.file, source.find((entry) => entry.path === request.item.file)?.reason ?? "");
+  for (const entry of source) add(entry.path, entry.reason);
+  return entries.slice(0, 4);
+}
+
 function buildTask(request: CoderRequest, config: Config): string {
   const { item, findings, attempt } = request;
   const isReportedBug = item.rule === REPORTED_BUG_RULE;
+  const multiFile = isMultiFileItem(item, config);
+  const allowedFiles = allowedFilesForTask(request, config);
   const lines: string[] = [
     "# Night-shift task",
     "",
@@ -177,6 +221,16 @@ function buildTask(request: CoderRequest, config: Config): string {
       "SonarQube counts only the lines you change, and lines no test runs count against you; make the fix with the fewest changed lines, and, when this task asks for a proof test, make that test run every changed line; do not look for coverage reports."
     );
   }
+  if (multiFile) {
+    lines.push("", "## Allowed files", "");
+    for (const entry of allowedFiles) {
+      lines.push(`- \`${entry.path}\`: ${entry.reason}`);
+    }
+    lines.push(
+      "",
+      "Fix the root cause in every listed file that needs it; leave a listed file alone if it needs no change."
+    );
+  }
   const proof = config.proof;
   const isProof = proof !== undefined && proof.rules.includes(item.rule);
   if (isProof) {
@@ -186,7 +240,9 @@ function buildTask(request: CoderRequest, config: Config): string {
       "## Proof test",
       "",
       "Do two things in one go:",
-      `1. Make the smallest fix in \`${item.file}\`.`,
+      multiFile
+        ? "1. Make the smallest fix in the listed files that need it."
+        : `1. Make the smallest fix in \`${item.file}\`.`,
       "2. Create one new test file at `" + proofFile + "`.",
       "",
       "The test must fail on the old code because of this bug and pass on the fixed code.",
@@ -216,7 +272,9 @@ function buildTask(request: CoderRequest, config: Config): string {
       "",
       "## Instructions",
       "",
-      `Edit only \`${item.file}\` and create only the new test file at \`${proofFile}\`; change only the faulty behaviour the test shows, keep everything else the same. Do not touch other tests or config.`,
+      multiFile
+        ? `Change only the listed files that need it and create only the new test file at \`${proofFile}\`; change only the faulty behaviour the test shows, keep everything else the same. Do not touch other tests or config.`
+        : `Edit only \`${item.file}\` and create only the new test file at \`${proofFile}\`; change only the faulty behaviour the test shows, keep everything else the same. Do not touch other tests or config.`,
       "",
       "Only edit those files. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
       "",
@@ -228,9 +286,13 @@ function buildTask(request: CoderRequest, config: Config): string {
       "",
       "## Instructions",
       "",
-      `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
+      multiFile
+        ? "Keep behaviour the same. Do not touch tests or config."
+        : `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
       "",
-      "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
+      multiFile
+        ? "Only edit those files. Do not run tests, package managers or any network command, because the crew runs the tests afterwards."
+        : "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
       "",
       "Work only inside this folder. Everything known about the problem is written above; do not look for the crew's code, logs, reports or state.",
       ""

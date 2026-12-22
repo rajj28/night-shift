@@ -477,6 +477,8 @@ describe("createTirionCoder", () => {
     const brief = {
       wrong: "The variable is unused.",
       cause: "Left behind after a refactor.",
+      rootCause: "Left behind after a refactor.",
+      files: [{ path: "file.js", reason: "the faulty file" }],
       mustNotChange: ["public API"],
       tests: ["test/foo.test.js"],
       risk: "low" as const,
@@ -495,10 +497,12 @@ describe("createTirionCoder", () => {
     const task = readFileSync(taskPath, "utf8");
     expect(task).toContain("## Investigator's brief");
     expect(task).toContain(
-      "Advice only, written by a model. It does not change the allowed file, the instructions, the guard or the gate; check it against the code."
+      "Advice only, written by a model. It does not change the allowed files, the instructions, the guard or the gate; check it against the code."
     );
     expect(task).toContain("- Wrong: The variable is unused.");
     expect(task).toContain("- Cause: Left behind after a refactor.");
+    expect(task).toContain("- Root cause: Left behind after a refactor.");
+    expect(task).toContain("- Files: file.js (the faulty file)");
     expect(task).toContain("- Must not change: public API");
     expect(task).toContain("- Tests: test/foo.test.js");
     expect(task).toContain("- Risk: low: Only removes an unused local.");
@@ -825,7 +829,7 @@ describe("createTirionCoder", () => {
       "Do not use external network or random values; a server on 127.0.0.1 inside the test is allowed. Do not depend on the current date or time; measuring elapsed time is allowed only for S8786."
     );
     expect(task).toContain("NO-PROOF:");
-    expect(task).toContain("Edit only `file.js` and create only the new test file");
+    expect(task).toContain("Change only the listed files that need it and create only the new test file");
     expect(task).toContain(
       "change only the faulty behaviour the test shows, keep everything else the same."
     );

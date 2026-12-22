@@ -60,6 +60,21 @@ function lineSuffix(job: JobView): string {
   return job.line !== null ? `:${job.line}` : "";
 }
 
+function jobFiles(job: JobView): string[] {
+  return job.files !== undefined && job.files.length > 0 ? job.files : [job.file];
+}
+
+function filesSlack(job: JobView): string {
+  const files = jobFiles(job);
+  if (files.length <= 1) return slackCode(job.file, 120);
+  return files.map((file) => slackCode(file, 120)).join(", ");
+}
+
+function filesPlain(job: JobView): string {
+  const files = jobFiles(job);
+  return files.length <= 1 ? job.file : files.join(", ");
+}
+
 function prLink(job: JobView): string {
   const label = job.pr !== null ? `${job.repo}#${job.pr.number}` : job.repo;
   const url = job.pr !== null ? safeUrl(job.pr.url, ["github.com"]) : null;
@@ -90,7 +105,7 @@ function ruleText(job: JobView): string {
 function mergedNote(view: NightView, job: JobView, options: NoteOptions): Note {
   const id = `${view.id}/merged/${job.key}`;
   const lines = [
-    `:white_check_mark: *Merged* ${prLink(job)}: ${ruleText(job)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
+    `:white_check_mark: *Merged* ${prLink(job)}: ${ruleText(job)} in ${filesSlack(job)}${lineSuffix(job)}`
   ];
   if (job.says !== null && job.says !== "") lines.push(`Says: ${slackText(job.says, 200)}`);
   if (job.proof === "proven") lines.push("Proof: a test failed on the old code and passes now");
@@ -104,7 +119,7 @@ function mergedNote(view: NightView, job: JobView, options: NoteOptions): Note {
 function needsYouNote(view: NightView, job: JobView, options: NoteOptions): Note {
   const id = `${view.id}/needs/${job.key}`;
   const lines = [
-    `:raising_hand: *Needs you*: ${slackText(job.repo, 80)}, ${ruleText(job)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
+    `:raising_hand: *Needs you*: ${slackText(job.repo, 80)}, ${ruleText(job)} in ${filesSlack(job)}${lineSuffix(job)}`
   ];
   if (job.falseAlarm) {
     lines.push("SonarQube looks wrong here. If you agree, mark it as a false positive.");
@@ -207,7 +222,7 @@ export function buildTickets(view: NightView): Ticket[] {
     const repo = view.repos.find((entry) => entry.runId === job.runId);
     const label = findingLabel(job.repo, job.rule, job.file);
     const summary = cleanText(
-      `[night-shift] ${job.repo}: ${ruleText(job)} in ${job.file} needs you`,
+      `[night-shift] ${job.repo}: ${ruleText(job)} in ${filesPlain(job)} needs you`,
       240
     );
     const lines: string[] = [];
@@ -217,7 +232,8 @@ export function buildTickets(view: NightView): Ticket[] {
     } else {
       lines.push(`Why: ${cleanText(job.reason ?? "needs a person", 300)}`);
     }
-    lines.push(`File: ${job.file}${lineSuffix(job)}`);
+    const files = jobFiles(job);
+    lines.push(files.length > 1 ? `Files: ${files.join(", ")}` : `File: ${job.file}${lineSuffix(job)}`);
     if (job.says !== null && job.says !== "") {
       lines.push(`${job.reportLabel !== null ? "Report" : "Sonar message"}: ${cleanText(job.says, 300)}`);
     }

@@ -19,6 +19,7 @@ export interface JobView {
   rule: string;
   reportLabel: string | null;
   file: string;
+  files?: string[];
   line: number | null;
   /** SonarQube's first message, untrusted text. */
   says: string | null;

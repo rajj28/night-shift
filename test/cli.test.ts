@@ -250,6 +250,8 @@ class FakeCoder implements CoderPort {
 const CLI_BRIEF: InvestigationBrief = {
   wrong: "The variable is unused.",
   cause: "It was left behind after a refactor.",
+  rootCause: "The unused variable was left behind after a refactor.",
+  files: [{ path: "src/lib/a.js", reason: "the faulty file" }],
   mustNotChange: ["public API"],
   tests: ["test/foo.test.js"],
   risk: "low",

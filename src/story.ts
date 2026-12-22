@@ -718,6 +718,7 @@ interface MergedReportEntry {
   item: MergedItem;
   repo: string;
   file: string;
+  files: string[];
   rule: string;
   reportLabel: string | null;
   reportProject: string | null;
@@ -744,8 +745,55 @@ function itemNumberField(events: LedgerEvent[], itemId: string, keys: string[]):
   return null;
 }
 
+function filesFromData(data: Record<string, unknown>): string[] {
+  const files: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value === "string" && value.trim() !== "" && !files.includes(value.trim())) {
+      files.push(value.trim());
+    }
+  };
+  if (Array.isArray(data.files)) for (const entry of data.files) add(entry);
+  if (Array.isArray(data.changedFiles)) for (const entry of data.changedFiles) add(entry);
+  add(data.file);
+  return files;
+}
+
+function filesForItem(events: LedgerEvent[], itemId: string, data: Record<string, unknown>): string[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "item.merged" || event.kind === "item.needs-you") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "step.finished" && event.step === "guard") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "step.finished" && event.step === "code") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  return filesFromData(data);
+}
+
+function formatFiles(files: string[], fallback: string): string {
+  const list = files.length > 0 ? files : [fallback];
+  return list.map((file) => `\`${file}\``).join(", ");
+}
+
 function mergedReportEntry(source: MergedSource, item: MergedItem): MergedReportEntry {
   const data = handoffDataFor(source.events, item.itemId);
+  const files = filesForItem(source.events, item.itemId, data);
   const proof = latestProofForItem(source.events, item.itemId);
   const proven = proof !== null && "file" in proof && proof.failedOnOld && proof.passedOnNew;
   const mergedItem: MergedItem = {
@@ -757,7 +805,8 @@ function mergedReportEntry(source: MergedSource, item: MergedItem): MergedReport
   return {
     item: mergedItem,
     repo: source.repo ?? repoFromEvents(source.events),
-    file: firstString(data, ["file"]) ?? item.itemId,
+    file: files[0] ?? firstString(data, ["file"]) ?? item.itemId,
+    files,
     rule: firstString(data, ["rule"]) ?? "",
     reportLabel:
       firstString(data, ["reportLabel"]) ?? itemField(source.events, item.itemId, ["reportLabel"]),
@@ -796,7 +845,7 @@ function realBugLine(entry: MergedReportEntry): string {
     const project = entry.reportProject ?? NOT_RECORDED;
     return `- ${entry.reportLabel} — ${entry.repo} — ${prGateText(entry.item)}. Reported by a user of ${project}.`;
   }
-  return `- ${entry.repo}: \`${entry.file}\` — ${issueText(entry)} — ${prGateText(entry.item)}.`;
+  return `- ${entry.repo}: ${formatFiles(entry.files, entry.file)} — ${issueText(entry)} — ${prGateText(entry.item)}.`;
 }
 
 export function renderRealBugsFixed(sources: MergedSource[]): string[] {
@@ -814,7 +863,7 @@ export function renderRealBugsFixed(sources: MergedSource[]): string[] {
 
 function tidyUpLine(entry: MergedReportEntry): string {
   const gate = entry.item.gateUrl === null ? `gate: ${NOT_RECORDED}` : `[gate](${entry.item.gateUrl})`;
-  let line = `PR ${formatPr(entry.item)} — ${entry.repo}: \`${entry.file}\` (${gate}).`;
+  let line = `PR ${formatPr(entry.item)} — ${entry.repo}: ${formatFiles(entry.files, entry.file)} (${gate}).`;
   const said = formatMessageCounts(entry.messages);
   if (said !== "") {
     line += entry.reportLabel !== null
@@ -1019,8 +1068,9 @@ export function renderFailureEntries(events: LedgerEvent[], repo?: string): stri
       continue;
     }
     const data = handoffDataFor(events, block.itemId);
-    const file = firstString(data, ["file"]) ?? block.itemId;
-    const header = repo === undefined ? `- \`${file}\`` : `- ${repo}: \`${file}\``;
+    const files = filesForItem(events, block.itemId, data);
+    const file = formatFiles(files, firstString(data, ["file"]) ?? block.itemId);
+    const header = repo === undefined ? `- ${file}` : `- ${repo}: ${file}`;
     entries.push(`${header} — ${itemEnding(events, block.itemId)}`);
     for (const group of block.groups) {
       const detail = endWithPeriod(shortenDetail(cleanTranscript(group.detail)));
@@ -1088,7 +1138,8 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
   const entries: string[] = [];
   for (const item of extractNeedsYou(events)) {
     const data = handoffDataFor(events, item.itemId);
-    const file = firstString(data, ["file"]) ?? item.itemId;
+    const files = filesForItem(events, item.itemId, data);
+    const file = formatFiles(files, firstString(data, ["file"]) ?? item.itemId);
     const rule = firstString(data, ["rule"]) ?? NOT_RECORDED;
     const reportLabel = firstString(data, ["reportLabel"]);
     const reason = endWithPeriod(shortenDetail(cleanTranscript(item.reason)));
@@ -1098,7 +1149,7 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
     if (prLink !== null) linkParts.push(`PR ${prLink}`);
     if (gateLink !== null) linkParts.push(gateLink);
     const prefix = repo === undefined ? "- " : `- ${repo}: `;
-    let line = `${prefix}\`${file}\` — ${reason}`;
+    let line = `${prefix}${file} — ${reason}`;
     if (linkParts.length > 0) {
       line += ` ${linkParts.join(", ")}.`;
     } else {

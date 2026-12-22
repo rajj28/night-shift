@@ -36,7 +36,9 @@ export type LedgerKind =
   | "service.waiting"
   | "service.recovered"
   | "scan.started"
-  | "scan.finished";
+  | "scan.finished"
+  | "agent.started"
+  | "agent.finished";
 
 export interface ItemMessage {
   line: number;
@@ -370,6 +372,8 @@ export interface CoderRequest {
   attempt: number;
   lessons?: string[];
   brief?: InvestigationBrief;
+  /** Every file the item may change, with the reason it is listed. */
+  allowedFiles?: BriefFile[];
 }
 
 export interface CoderResult {
@@ -390,13 +394,30 @@ export interface CoderPort {
   fix(request: CoderRequest): Promise<CoderResult>;
 }
 
+export interface BriefFile {
+  path: string;
+  reason: string;
+}
+
 export interface InvestigationBrief {
   wrong: string;
   cause: string;
+  rootCause: string;
+  files: BriefFile[];
+  droppedFiles?: BriefFile[];
   mustNotChange: string[];
   tests: string[];
   risk: "low" | "medium" | "high";
   riskReason: string;
+}
+
+export interface InvestigatorAgentLog {
+  agent: string;
+  startedAt: string;
+  finishedAt: string;
+  ok: boolean;
+  answer?: string;
+  reason?: string;
 }
 
 export interface InvestigatorRequest {
@@ -412,6 +433,7 @@ export interface InvestigatorResult {
   toolCalls: number;
   durationMs: number;
   usage?: TokenUsage;
+  agents?: InvestigatorAgentLog[];
 }
 
 export interface InvestigatorPort {

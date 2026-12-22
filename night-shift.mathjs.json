@@ -110,7 +110,7 @@
       "project": "mathjs",
       "title": "mod returns a negative remainder for positive numbers",
       "file": "src/plain/number/arithmetic.js",
-      "symptom": "math.mod(1999999999999, 1000000000000) returns -1 (correct: 999999999999) and math.mod(1e17, 7) returns 0 (correct: 5). Both inputs are exact integers. The sign rule for negative numbers and the results for fractions such as mod(8.2, 3) must not change."
+      "symptom": "math.mod(1999999999999, 1000000000000) returns -1 (correct: 999999999999) and math.mod(1e17, 7) returns 0 (correct: 5). Both inputs are exact integers. The sign rule for negative numbers and the results for fractions such as mod(8.2, 3) must not change. The BigNumber version is wrong in the same way: math.mod(math.bignumber('1999999999999'), math.bignumber('1000000000000')) returns -1."
     },
     {
       "number": 3883,

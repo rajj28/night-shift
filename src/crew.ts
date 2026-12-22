@@ -26,9 +26,9 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
-import { checkDiff } from "./guard.ts";
+import { checkDiff, isProtectedConfig } from "./guard.ts";
 import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
-import { runInvestigatorStep, validateBrief } from "./investigator.ts";
+import { isTestFile, runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
 import {
@@ -52,12 +52,15 @@ import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
 import type {
   AgentName,
+  BriefFile,
   CheckRun,
   CommandResult,
   Config,
   Crew,
   CrewDeps,
   CrewResult,
+  InvestigationBrief,
+  InvestigatorAgentLog,
   Item,
   Ledger,
   LedgerEvent,
@@ -1022,6 +1025,175 @@ function finishedResult(
   return null;
 }
 
+function normalizeRepoPath(path: string): string {
+  let value = path.trim().replace(/\\/g, "/");
+  while (value.startsWith("./")) value = value.slice(2);
+  return value;
+}
+
+function briefForItem(ledger: Ledger, itemId: string): InvestigationBrief | undefined {
+  const investigate = finishedResult(ledger, itemId, 1, "investigate");
+  return investigate === null ? undefined : validateBrief(investigate.brief);
+}
+
+function isMultiFileRule(config: Config, item: Item): boolean {
+  return item.rule === REPORTED_BUG_RULE || (config.proof?.rules.includes(item.rule) ?? false);
+}
+
+function matchesRulePrefix(file: string, prefixes: string[]): boolean {
+  return prefixes.some((prefix) => file.startsWith(normalizeRepoPath(prefix)));
+}
+
+function isAllowedBriefFile(path: string, item: Item, config: Config): boolean {
+  if (path === "") return false;
+  if (isTestFile(path)) return false;
+  if (isProtectedConfig(path)) return false;
+  const rules = config.rules;
+  if (rules.include.length > 0 && !matchesRulePrefix(path, rules.include)) return false;
+  if (rules.exclude.length > 0 && matchesRulePrefix(path, rules.exclude)) return false;
+  if (
+    (rules.held ?? []).some(
+      (entry) => entry.rule === item.rule && normalizeRepoPath(entry.file) === path
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function allowedFilesFor(deps: CrewDeps, item: Item): string[] {
+  const base = normalizeRepoPath(item.file);
+  const files = [base];
+  if (!isMultiFileRule(deps.config, item)) return files;
+  const brief = briefForItem(deps.ledger, item.id);
+  if (brief === undefined) return files;
+  for (const entry of brief.files) {
+    if (files.length >= 4) break;
+    const path = normalizeRepoPath(entry.path);
+    if (path === "" || files.includes(path)) continue;
+    if (!isAllowedBriefFile(path, item, deps.config)) continue;
+    files.push(path);
+  }
+  return files;
+}
+
+function allowedFileEntries(deps: CrewDeps, item: Item): BriefFile[] {
+  const brief = briefForItem(deps.ledger, item.id);
+  const base = normalizeRepoPath(item.file);
+  return allowedFilesFor(deps, item).map((path) => {
+    const entry = brief?.files.find((file) => normalizeRepoPath(file.path) === path);
+    const reason =
+      entry !== undefined && entry.reason.trim() !== ""
+        ? entry.reason
+        : path === base
+          ? "the item's file"
+          : "needed for the fix";
+    return { path, reason };
+  });
+}
+
+function changedFilesFor(ledger: Ledger, itemId: string, attempt: number): string[] {
+  const events = ledger.read();
+  const collect = (data: unknown, key: string): string[] => {
+    const values = stringArrayField(data, key);
+    const files: string[] = [];
+    for (const value of values) {
+      const path = normalizeRepoPath(value);
+      if (path !== "" && !files.includes(path)) files.push(path);
+    }
+    return files;
+  };
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "guard" &&
+      event.attempt === attempt
+    ) {
+      const files = collect(event.data, "files");
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "guard"
+    ) {
+      const files = collect(event.data, "files");
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "code" &&
+      event.attempt === attempt
+    ) {
+      const files = collect(event.data, "changedFiles");
+      if (files.length > 0) return files;
+    }
+  }
+  return [];
+}
+
+function logInvestigatorAgents(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  attempt: number,
+  agents: InvestigatorAgentLog[]
+): void {
+  for (const log of agents) {
+    deps.ledger.append({
+      ts: log.startedAt,
+      runId,
+      itemId: item.id,
+      attempt,
+      agent: "investigator",
+      kind: "agent.started",
+      step: "investigate",
+      data: { agent: log.agent, role: log.agent }
+    });
+    const data: Record<string, unknown> = { agent: log.agent, role: log.agent, ok: log.ok };
+    if (log.answer !== undefined && log.answer !== "") data.answer = log.answer;
+    if (log.reason !== undefined && log.reason !== "") data.reason = log.reason;
+    deps.ledger.append({
+      ts: log.finishedAt,
+      runId,
+      itemId: item.id,
+      attempt,
+      agent: "investigator",
+      kind: "agent.finished",
+      step: "investigate",
+      data
+    });
+  }
+}
+
+function sanitizeRootCause(text: string): string {
+  const cleaned = text
+    .replace(/https?:\/\/[^\s)]*\/issues\/\d+[^\s)]*/gi, "")
+    .replace(/\bgithub\.com\/[^\s)]*\/issues\/\d+[^\s)]*/gi, "")
+    .replace(/#\d+\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 300 ? `${cleaned.slice(0, 297).trimEnd()}...` : cleaned;
+}
+
+function filesSection(files: string[], fallback: string): string[] {
+  const list = files.length > 0 ? files : [fallback];
+  if (list.length === 1) return [`File: \`${list[0]}\``];
+  return ["Files:", ...list.map((file) => `- \`${file}\``)];
+}
+
 function terminalEventFor(ledger: Ledger, itemId: string): LedgerEvent | null {
   const events = ledger.read();
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -1588,19 +1760,29 @@ function handleWorkflowEvent(
   }
 }
 
-function buildPrBody(item: Item, proof: ProofRecord | null, report?: ReportConfig): string {
+function buildPrBody(
+  item: Item,
+  proof: ProofRecord | null,
+  report?: ReportConfig,
+  changedFiles: string[] = [],
+  rootCause?: string
+): string {
   const lines = [`Night-shift item: \`${item.id}\``, ""];
   if (report !== undefined) {
     lines.push(
-      `File: \`${item.file}\``,
+      ...filesSection(changedFiles, item.file),
       "",
       `Reported by a user of ${report.project}, report number ${report.number}`
     );
   } else {
-    lines.push(`Rule: \`${item.rule}\``, `File: \`${item.file}\``, "", "SonarQube findings:");
+    lines.push(`Rule: \`${item.rule}\``, ...filesSection(changedFiles, item.file), "", "SonarQube findings:");
     for (const message of item.messages) {
       lines.push(`- Line ${message.line}: ${message.message}`);
     }
+  }
+  const cleanRootCause = rootCause === undefined ? "" : sanitizeRootCause(rootCause);
+  if (cleanRootCause !== "") {
+    lines.push("", "## Root cause", "", cleanRootCause);
   }
   if (proof !== null) {
     lines.push("", "## Proof", "");
@@ -1651,6 +1833,9 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
       const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
       if (outcome.brief !== undefined) result.brief = outcome.brief;
       if (outcome.usage !== undefined) result.usage = outcome.usage;
+      if (outcome.agents !== undefined) {
+        logInvestigatorAgents(deps, ctx.runId, item, ctx.attempt, outcome.agents);
+      }
       result.investigator = outcome.meta;
     }
     return result;
@@ -1683,6 +1868,9 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
     const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
     if (outcome.brief !== undefined) result.brief = outcome.brief;
     if (outcome.usage !== undefined) result.usage = outcome.usage;
+    if (outcome.agents !== undefined) {
+      logInvestigatorAgents(deps, ctx.runId, item, ctx.attempt, outcome.agents);
+    }
     result.investigator = outcome.meta;
   }
   return result;
@@ -1703,13 +1891,15 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   const lessons = stringArrayField(previous, "lessons");
   const investigate = finishedResult(deps.ledger, item.id, 1, "investigate");
   const brief = investigate === null ? undefined : validateBrief(investigate.brief);
+  const allowedFiles = allowedFileEntries(deps, item);
   const result = await deps.coder.fix({
     item,
     workspace,
     findings,
     attempt,
     ...(lessons.length > 0 ? { lessons } : {}),
-    ...(brief !== undefined ? { brief } : {})
+    ...(brief !== undefined ? { brief } : {}),
+    allowedFiles
   });
   if (result.serviceProblem === true) {
     const details = result as unknown as { clearOutage?: unknown; workedSeconds?: unknown };
@@ -1749,7 +1939,8 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
     }
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
-  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof);
+  const allowedFiles = allowedFilesFor(deps, item);
+  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof, allowedFiles);
   return {
     ok: result.ok,
     findings: result.findings,
@@ -1891,11 +2082,13 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
       report !== undefined
         ? `Fix reported bug ${report.number}: ${report.title}`
         : `Fix ${item.rule} in ${item.file}`;
+    const brief = briefForItem(deps.ledger, item.id);
+    const changedFiles = changedFilesFor(deps.ledger, item.id, ctx.attempt);
     pr = await deps.forge.createPullRequest({
       branch,
       base,
       title,
-      body: buildPrBody(item, proof, report)
+      body: buildPrBody(item, proof, report, changedFiles, brief?.rootCause)
     });
   }
   const result: StepResult = {
@@ -2340,6 +2533,8 @@ async function markMerged(
   if (typeof content.headSha === "string") data.sha = content.headSha;
   data.issueKeys = [...item.issueKeys];
   data.messages = item.messages;
+  const files = changedFilesFor(deps.ledger, item.id, item.attempts);
+  if (files.length > 0) data.files = files;
   const report = reportForItem(deps.config, item);
   if (report !== undefined) {
     data.reportLabel = reportLabelFor(report);
@@ -2380,6 +2575,8 @@ async function markNeedsYou(
     messages: item.messages,
     ...(extraData ?? {})
   };
+  const files = changedFilesFor(deps.ledger, item.id, item.attempts);
+  if (files.length > 0) data.files = files;
   if (report !== undefined) {
     data.reportLabel = reportLabelFor(report);
     data.reportProject = report.project;

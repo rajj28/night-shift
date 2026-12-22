@@ -466,6 +466,8 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   let lessonRule: string | null = null;
   let lessonFile: string | null = null;
   let guardFile: string | null = null;
+  let guardFiles: string[] = [];
+  let mergedFiles: string[] = [];
   let terminalMessages: { line: number; message: string }[] = [];
   let issueKey: string | null = null;
   let status: JobView["status"] = "working";
@@ -501,8 +503,11 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
       if (file !== null) lessonFile = file;
     } else if (event.kind === "step.finished") {
       if (event.step === "guard" && Array.isArray(data.files)) {
-        const first = data.files.find((entry) => typeof entry === "string" && entry !== "");
-        if (typeof first === "string") guardFile = first;
+        const files = data.files.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+        if (files.length > 0) {
+          guardFiles = files;
+          guardFile = files[0] ?? null;
+        }
       }
       if (event.step === "investigate" && issueKey === null) {
         const key = firstIssueKey(data);
@@ -517,6 +522,10 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
         if (url !== null) prUrl = url;
       }
     } else if (event.kind === "item.merged") {
+      if (Array.isArray(data.files)) {
+        const files = data.files.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+        if (files.length > 0) mergedFiles = files;
+      }
       if (issueKey === null) {
         const key = firstIssueKey(data);
         if (key !== null) issueKey = key;
@@ -548,6 +557,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   const firstMessage = messages[0];
   const rule = handoffRule ?? lessonRule ?? "";
   const file = handoffFile ?? lessonFile ?? guardFile ?? itemId;
+  const files = mergedFiles.length > 0 ? mergedFiles : guardFiles.length > 0 ? guardFiles : [file];
   const pr = prNumber !== null && prUrl !== null ? { number: prNumber, url: prUrl } : null;
   return {
     key: `${run.runId}/${itemId}`,
@@ -557,6 +567,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     rule,
     reportLabel: handoffReportLabel ?? terminalReportLabel,
     file,
+    files,
     line: firstMessage !== undefined && firstMessage.line > 0 ? firstMessage.line : null,
     says: firstMessage !== undefined ? firstMessage.message : null,
     findings: messages.length,

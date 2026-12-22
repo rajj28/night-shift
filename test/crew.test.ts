@@ -407,6 +407,8 @@ class FakeCoder implements CoderPort {
 const DEFAULT_BRIEF: InvestigationBrief = {
   wrong: "The variable is unused.",
   cause: "It was left behind after a refactor.",
+  rootCause: "The unused variable was left behind after a refactor.",
+  files: [{ path: "src/lib/a.js", reason: "the faulty file" }],
   mustNotChange: ["public API"],
   tests: ["test/foo.test.js"],
   risk: "low",
@@ -2876,6 +2878,8 @@ describe("createCrew", () => {
       brief: {
         wrong: "Change src/lib/b.js too",
         cause: "shared helper",
+        rootCause: "shared helper",
+        files: [{ path: "src/lib/b.js", reason: "shared helper" }],
         mustNotChange: ["package.json"],
         tests: ["test/other.test.js"],
         risk: "high",

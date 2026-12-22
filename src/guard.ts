@@ -165,7 +165,7 @@ function parseDiff(diff: string): DiffFile[] {
   return files.filter((file) => file.path !== "");
 }
 
-function isProtectedConfig(path: string): boolean {
+export function isProtectedConfig(path: string): boolean {
   const base = basename(path);
   if (base === "package.json" || LOCKFILES.has(base)) return true;
   if (/^(?:ts|js)config[^/]*\.json$/.test(base)) return true;
@@ -399,27 +399,36 @@ function codeText(lines: string[]): string {
   return collapseOutsideQuotes(kept.join("\n"));
 }
 
-/** Check a unified diff against the item's file, size limit and safety rules. */
+/** Check a unified diff against the allowed files, size limit and safety rules. */
 export function checkDiff(
   diff: string,
   item: Item,
   limits: LimitsConfig,
-  proof?: ProofConfig
+  proofOrAllowed?: ProofConfig | string[],
+  allowedFiles?: string[]
 ): GuardResult {
   const files = parseDiff(diff);
   const findings: string[] = [];
   const itemFile = normalizePath(item.file);
+  const proof = Array.isArray(proofOrAllowed) ? undefined : proofOrAllowed;
+  const allowedRaw = Array.isArray(proofOrAllowed) ? proofOrAllowed : allowedFiles;
+  const allowed: string[] = [];
+  for (const path of [itemFile, ...(allowedRaw ?? []).map(normalizePath)]) {
+    if (path !== "" && !allowed.includes(path)) allowed.push(path);
+  }
   const proofFile =
     proof !== undefined && proof.rules.includes(item.rule) ? proofFileFor(proof, item.id) : undefined;
+  const allowedForMessage = proofFile === undefined ? allowed : [...allowed, proofFile];
   let changedLines = 0;
   let limitLines = 0;
 
   for (const file of files) {
     const isProofFile = proofFile !== undefined && file.path === proofFile;
-    const isItemFile = file.path === itemFile;
-    if (!isItemFile && !isProofFile) {
-      const expected = proofFile === undefined ? itemFile : `${itemFile} or ${proofFile}`;
-      findings.push(`file outside item: ${file.path} (expected ${expected})`);
+    const isAllowedFile = allowed.includes(file.path);
+    if (!isAllowedFile && !isProofFile) {
+      findings.push(
+        `file outside item: ${file.path} (allowed: ${allowedForMessage.join(", ")})`
+      );
     }
     if (isProtectedConfig(file.path)) {
       findings.push(`protected config file changed: ${file.path}`);
@@ -476,33 +485,31 @@ export function checkDiff(
         findings.push(`removes assertion in ${file.path}: ${line.trim()}`);
       }
     }
-    if (isItemFile) {
-      if (file.isDeleted) {
-        findings.push(`deletes the item file: ${file.path}`);
-      } else if (codeText(file.removed) === codeText(file.added)) {
-        findings.push(`no code change in ${file.path}`);
-      }
-      if (newlyAdded(addedText, removedText, EVAL_CALL)) {
-        findings.push(`adds eval( in ${file.path}`);
-      }
-      if (newlyAdded(addedText, removedText, NEW_FUNCTION)) {
-        findings.push(`adds new Function( in ${file.path}`);
-      }
-      if (countNetworkImports(addedText) > countNetworkImports(removedText)) {
-        findings.push(`adds network or process access in ${file.path}`);
-      }
-      if (newlyAdded(addedText, removedText, BARE_FETCH)) {
-        findings.push(`adds fetch( in ${file.path}`);
-      }
-      if (newlyAdded(addedText, removedText, NEW_NETWORK)) {
-        findings.push(`adds network access in ${file.path}`);
-      }
-      if (countEmptyCatches(codeText(file.added)) > countEmptyCatches(codeText(file.removed))) {
-        findings.push(`adds an empty catch block in ${file.path}`);
-      }
-      if (newlyAdded(addedText, removedText, CREDENTIAL)) {
-        findings.push(`adds a hard-coded credential in ${file.path}`);
-      }
+    if (file.isDeleted) {
+      findings.push(`deletes the item file: ${file.path}`);
+    } else if (codeText(file.removed) === codeText(file.added)) {
+      findings.push(`no code change in ${file.path}`);
+    }
+    if (newlyAdded(addedText, removedText, EVAL_CALL)) {
+      findings.push(`adds eval( in ${file.path}`);
+    }
+    if (newlyAdded(addedText, removedText, NEW_FUNCTION)) {
+      findings.push(`adds new Function( in ${file.path}`);
+    }
+    if (countNetworkImports(addedText) > countNetworkImports(removedText)) {
+      findings.push(`adds network or process access in ${file.path}`);
+    }
+    if (newlyAdded(addedText, removedText, BARE_FETCH)) {
+      findings.push(`adds fetch( in ${file.path}`);
+    }
+    if (newlyAdded(addedText, removedText, NEW_NETWORK)) {
+      findings.push(`adds network access in ${file.path}`);
+    }
+    if (countEmptyCatches(codeText(file.added)) > countEmptyCatches(codeText(file.removed))) {
+      findings.push(`adds an empty catch block in ${file.path}`);
+    }
+    if (newlyAdded(addedText, removedText, CREDENTIAL)) {
+      findings.push(`adds a hard-coded credential in ${file.path}`);
     }
   }
 

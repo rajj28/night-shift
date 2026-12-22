@@ -629,6 +629,17 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
       return `started ${kind} scan`;
     }
+    case "agent.started": {
+      const role = firstString(data, ["agent", "role"]) ?? "agent";
+      return `started ${role} for ${item}${attempt}`;
+    }
+    case "agent.finished": {
+      const role = firstString(data, ["agent", "role"]) ?? "agent";
+      const answer = firstString(data, ["answer"]);
+      const reason = firstString(data, ["reason"]);
+      const status = data.ok === false ? `failed${reason === null ? "" : `: ${reason}`}` : "finished";
+      return `${status} ${role} for ${item}${attempt}${answer === null ? "" : `: ${answer}`}`;
+    }
     case "scan.finished": {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
       const result = firstString(data, ["result"]) ?? (data.ok === true ? "success" : "finished");
