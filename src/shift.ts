@@ -1009,11 +1009,30 @@ export function satisfiesComparator(version: ParsedVersion, comparator: string):
   }
 }
 
+const RANGE_OPERATORS = [">=", "<=", ">", "<", "=", "^", "~"];
+
+function splitComparators(alternative: string): string[] {
+  const tokens = alternative.trim().split(/\s+/).filter((part) => part !== "");
+  const comparators: string[] = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    const next = tokens[index + 1];
+    if (RANGE_OPERATORS.includes(token) && next !== undefined) {
+      comparators.push(token + next);
+      index++;
+    } else {
+      comparators.push(token);
+    }
+  }
+  return comparators;
+}
+
 function satisfiesRange(versionText: string, range: string): boolean {
   const version = parseVersion(versionText);
   if (version === null) return false;
   for (const alternative of range.split("||")) {
-    const comparators = alternative.trim().split(/\s+/).filter((part) => part !== "");
+    const comparators = splitComparators(alternative);
     if (comparators.length === 0) continue;
     if (comparators.every((comparator) => satisfiesComparator(version, comparator))) return true;
   }

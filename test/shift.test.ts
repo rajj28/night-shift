@@ -1489,6 +1489,10 @@ describe("checkShift", () => {
       [{ engines: { node: "22.18" } }, "22.19.0", false],
       [{ engines: { node: "22.18.x" } }, "22.18.9", true],
       [{ engines: { node: "22.18.x" } }, "22.19.0", false],
+      [{ engines: { node: ">= 18" } }, "24.24.0", true],
+      [{ engines: { node: ">= 18" } }, "16.0.0", false],
+      [{ engines: { node: ">= 18 < 24" } }, "24.24.0", false],
+      [{ engines: { node: "^ 24.1.0" } }, "24.24.0", true],
       [
         { engines: { node: ">=22.18.0" }, devEngines: { runtime: { name: "node", version: ">=22.18.0" } } },
         "22.18.0",
