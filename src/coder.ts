@@ -4,6 +4,7 @@ import { runTracked, type TrackedResult } from "./children.ts";
 import { briefSection } from "./investigator.ts";
 import { sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
+import { childEnv } from "./worktree.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
@@ -267,7 +268,8 @@ interface ChangedFilesResult {
 async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> {
   const result = await runTracked("git", ["-C", workspacePath, "status", "--porcelain"], {
     cwd: workspacePath,
-    timeoutMs: GIT_STATUS_TIMEOUT_MS
+    timeoutMs: GIT_STATUS_TIMEOUT_MS,
+    env: childEnv()
   });
   if (result.exitCode !== 0) {
     const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
@@ -332,7 +334,8 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
   const runTirion = (resumeExisting: boolean): Promise<TrackedResult> =>
     runTracked("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
       cwd: dir,
-      timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS
+      timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS,
+      env: childEnv({ keepTirion: true })
     });
   let execResult = await runTirion(false);
   let parsed = parseResultFile(resultPath);

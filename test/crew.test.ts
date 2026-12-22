@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { RefusedError } from "../src/worktree.ts";
 import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
 import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
@@ -2023,7 +2024,10 @@ describe("createCrew", () => {
       passedOnNew: true,
       oldOutput: "AssertionError: expected 1 to equal 2\n1 failing"
     });
-    expect(h.workspace.runProofCalls).toEqual([{ itemId, command: `node --test ${proofFile}` }]);
+    expect(h.workspace.runProofCalls).toEqual([
+      { itemId, command: `node --test ${proofFile}` },
+      { itemId, command: `node --test ${proofFile}` }
+    ]);
     expect(h.workspace.runCalls).toEqual([
       { itemId, command: `node --test ${proofFile}` },
       { itemId, command: "npm test" },
@@ -2034,6 +2038,7 @@ describe("createCrew", () => {
       "copyProofFile",
       `runProof:node --test ${proofFile}`,
       `run:node --test ${proofFile}`,
+      `runProof:node --test ${proofFile}`,
       "cleanupProof",
       "run:npm test",
       "run:npm run lint"
@@ -2071,7 +2076,7 @@ describe("createCrew", () => {
     h.workspace.proofExists = () => true;
     const crew = createCrew(h.deps, crewOptions(h, 1));
     await crew.run(h.runId);
-    expect(h.workspace.proofTimeouts).toEqual([120000]);
+    expect(h.workspace.proofTimeouts).toEqual([120000, 120000]);
 
     const h2 = setupHarness({ issues: [defaultIssues()[0]!] });
     h2.config.proof = {
@@ -2084,7 +2089,7 @@ describe("createCrew", () => {
     h2.workspace.proofExists = () => true;
     const crew2 = createCrew(h2.deps, crewOptions(h2, 1));
     await crew2.run(h2.runId);
-    expect(h2.workspace.proofTimeouts).toEqual([1234]);
+    expect(h2.workspace.proofTimeouts).toEqual([1234, 1234]);
   });
 
   it("carries on with a NO-PROOF reason when the test file is missing", async () => {
@@ -2264,6 +2269,7 @@ describe("createCrew", () => {
     expect(h.workspace.prepareProofCalls).toEqual([itemId, itemId]);
     expect(h.workspace.runProofCalls).toEqual([
       { itemId, command: proofCommand },
+      { itemId, command: proofCommand },
       { itemId, command: proofCommand }
     ]);
     expect(h.workspace.runCalls).toEqual([
@@ -2276,6 +2282,23 @@ describe("createCrew", () => {
       .read()
       .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
     expect(testFinished?.data?.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
+  });
+
+  it("marks an item needs-you without a PR when commit is refused", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.commit = async () => {
+      throw new RefusedError("refusing to commit: files changed after the guard: src/lib/a.js");
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.status).toBe("needs-you");
+    expect(h.queue.get(itemId)?.reason).toContain("files changed after the guard");
+    expect(h.forge.createCalls).toEqual([]);
+    expect(h.workspace.pushCalls).toEqual([]);
   });
 
   it("passes the investigator brief to the coder on attempt 1 and on a retry", async () => {

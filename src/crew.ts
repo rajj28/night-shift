@@ -33,6 +33,7 @@ import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
+import { childEnv, RefusedError } from "./worktree.ts";
 import type {
   AgentName,
   CheckRun,
@@ -1012,12 +1013,19 @@ function writeReportIfPossible(config: Config, runId: string): void {
   }
 }
 
+function gitBinary(): string {
+  for (const candidate of ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "git";
+}
+
 function gitOutput(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolveResult, reject) => {
     execFile(
-      "git",
+      gitBinary(),
       ["-C", cwd, ...args],
-      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024, env: childEnv() },
       (error, stdout, stderr) => {
         if (error === null) {
           resolveResult(String(stdout));
@@ -1585,16 +1593,24 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
 
 async function pushStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
-  const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
-  const result = await deps.workspace.push(item);
-  return {
-    ok: true,
-    branch: result.branch,
-    sha: result.sha,
-    pushed: result.pushed,
-    committed: commit.committed,
-    commitSha: commit.sha
-  };
+  try {
+    const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
+    const result = await deps.workspace.push(item);
+    return {
+      ok: true,
+      branch: result.branch,
+      sha: result.sha,
+      pushed: result.pushed,
+      committed: commit.committed,
+      commitSha: commit.sha
+    };
+  } catch (error) {
+    if (error instanceof RefusedError) {
+      const message = errorMessage(error);
+      return { ok: false, findings: [message], error: message };
+    }
+    throw error;
+  }
 }
 
 async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {

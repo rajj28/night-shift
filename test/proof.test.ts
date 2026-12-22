@@ -10,6 +10,7 @@ import {
   parseNoProof,
   proofCommandFor,
   proofFileFor,
+  proofFileProblems,
   proofFromLedger,
   renderBugsProven
 } from "../src/proof.ts";
@@ -118,6 +119,7 @@ class FakeProofWorkspace implements WorkspacePort {
   calls: string[] = [];
   exists = true;
   oldResult: CommandResult = { exitCode: 1, stdout: ASSERTION_FAILURE, stderr: "", timedOut: false };
+  oldResults: CommandResult[] = [];
   newResult: CommandResult = { exitCode: 0, stdout: "new passed", stderr: "", timedOut: false };
   copied: string[] = [];
 
@@ -164,7 +166,8 @@ class FakeProofWorkspace implements WorkspacePort {
 
   async runProof(_item: Item, command: string): Promise<CommandResult> {
     this.calls.push(`runProof:${command}`);
-    return { ...this.oldResult };
+    const next = this.oldResults.shift();
+    return { ...(next ?? this.oldResult) };
   }
 
   async cleanupProof(): Promise<void> {
@@ -176,6 +179,62 @@ class FakeProofWorkspace implements WorkspacePort {
     return this.exists;
   }
 }
+
+describe("proofFileProblems", () => {
+  it("refuses reading files from disk", () => {
+    for (const line of [
+      "const a = readFile('x');",
+      "const a = readFileSync('x');",
+      "const a = createReadStream('x');",
+      "const a = readdir('x');",
+      "const a = readdirSync('x');",
+      "const a = openSync('x');",
+      "const a = readSync(fd);"
+    ]) {
+      expect(proofFileProblems([line]), line).not.toEqual([]);
+    }
+    expect(proofFileProblems(["const a = this._readFile('x');"])).toEqual([]);
+  });
+
+  it("refuses starting processes", () => {
+    for (const line of [
+      "const a = require('child_process');",
+      "const a = execSync('x');",
+      "const a = execFile('x');",
+      "const a = execFileSync('x');",
+      "const a = spawn('x');",
+      "const a = spawnSync('x');",
+      "const a = process.binding('fs');"
+    ]) {
+      expect(proofFileProblems([line]), line).not.toEqual([]);
+    }
+    expect(proofFileProblems(["const a = this._spawn('x');"])).toEqual([]);
+  });
+
+  it("refuses depending on the folder or how it was started", () => {
+    for (const line of [
+      "const a = __dirname;",
+      "const a = __filename;",
+      "const a = import.meta.url;",
+      "const a = process.cwd();",
+      "const a = process.env.PWD;",
+      "const a = process.argv;",
+      "const a = module.filename;",
+      "const a = module.path;"
+    ]) {
+      expect(proofFileProblems([line]), line).not.toEqual([]);
+    }
+  });
+
+  it("accepts a plain proof test", () => {
+    expect(
+      proofFileProblems([
+        "import test from 'node:test';",
+        "import assert from 'node:assert';"
+      ])
+    ).toEqual([]);
+  });
+});
 
 describe("proof helpers", () => {
   it("resolves the proof file and command placeholders", () => {
@@ -241,9 +300,28 @@ describe("checkProof", () => {
       "copyProofFile",
       "runProof:node --test test/proof/javascript-s1481-src-lib-a-js.test.js",
       "run:node --test test/proof/javascript-s1481-src-lib-a-js.test.js",
+      "runProof:node --test test/proof/javascript-s1481-src-lib-a-js.test.js",
       "cleanupProof"
     ]);
     expect(workspace.copied).toEqual(["test/proof/javascript-s1481-src-lib-a-js.test.js"]);
+  });
+
+  it("fails when the test does not fail on the old code the second time", async () => {
+    const config = makeConfig();
+    const item = makeItem();
+    const workspace = new FakeProofWorkspace();
+    workspace.oldResults = [
+      { exitCode: 1, stdout: ASSERTION_FAILURE, stderr: "", timedOut: false },
+      { exitCode: 0, stdout: "passed the second time", stderr: "", timedOut: false }
+    ];
+
+    const result = await checkProof({ config, item, workspace, timeoutMs: 5000 });
+
+    expect(result.ok).toBe(false);
+    expect(result.findings).toEqual([
+      "proof test is not repeatable: it did not fail on the old code the second time"
+    ]);
+    expect(workspace.calls).toContain("cleanupProof");
   });
 
   it("fails when the test passes on the old code", async () => {

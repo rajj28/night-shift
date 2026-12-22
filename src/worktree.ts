@@ -1,9 +1,21 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { defineHarness } from "@future-agi/omega-sdk";
-import { runTracked } from "./children.ts";
+import { runTracked, type TrackedResult } from "./children.ts";
 import { readSecret } from "./config.ts";
 import { clearStaleGitLocks } from "./git-recovery.ts";
+import { readJson, writeJsonAtomic } from "./store.ts";
 import type {
   CommandResult,
   CommitResult,
@@ -18,6 +30,18 @@ const GIT_TIMEOUT_MS = 120_000;
 const NETWORK_RETRIES = 2;
 const RETRY_BACKOFF_MS = 200;
 const REMOTE = "origin";
+const GIT_SAFETY_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotePath=false"
+];
+const SECRET_ENV = /(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|_KEY)(?:_FILE)?$/i;
+const DROPPED_ENV = new Set(["SSH_AUTH_SOCK", "SSH_ASKPASS", "GIT_ASKPASS"]);
+
+export class RefusedError extends Error {}
 
 export interface WorkspaceOptions {
   repoDir?: string;
@@ -28,27 +52,69 @@ interface GitOptions {
   retries?: number;
 }
 
+interface Pin {
+  repoRoot: string;
+  base: string;
+  approved?: string;
+  last?: string;
+}
+
+interface PinStore {
+  get(itemId: string): Pin | null;
+  save(itemId: string, pin: Pin): void;
+}
+
+interface OurWorktree {
+  path: string;
+  gitDir: string;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
+/** Copy process.env without secrets, git config overrides or ssh agent settings. */
+export function childEnv(options: { keepTirion?: boolean } = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (options.keepTirion === true && name.startsWith("TIRION_")) {
+      env[name] = value;
+      continue;
+    }
+    if (SECRET_ENV.test(name)) continue;
+    if (name.startsWith("GIT_CONFIG_")) continue;
+    if (DROPPED_ENV.has(name)) continue;
+    env[name] = value;
+  }
+  return env;
+}
+
+async function gitRun(cwd: string, args: string[], options: GitOptions = {}): Promise<TrackedResult> {
+  const env = options.env ?? childEnv();
   const retries = options.retries ?? 0;
-  let lastMessage = "";
+  let last: TrackedResult = { exitCode: 1, stdout: "", stderr: "", timedOut: false };
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const result = await runTracked("git", args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: options.env });
-    if (result.exitCode === 0) return result.stdout;
-    lastMessage = result.stderr.trim() || `exit code ${result.exitCode}`;
+    last = await runTracked("git", [...GIT_SAFETY_ARGS, ...args], {
+      cwd,
+      timeoutMs: GIT_TIMEOUT_MS,
+      env
+    });
+    if (last.exitCode === 0) return last;
     if (attempt < retries) await sleep(RETRY_BACKOFF_MS * (attempt + 1));
   }
-  throw new Error(`git ${args.join(" ")} failed: ${lastMessage}`);
+  return last;
+}
+
+async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
+  const result = await gitRun(cwd, args, options);
+  if (result.exitCode === 0) return result.stdout;
+  const message = result.stderr.trim() || `exit code ${result.exitCode}`;
+  throw new Error(`git ${args.join(" ")} failed: ${message}`);
 }
 
 async function refExists(cwd: string, ref: string): Promise<boolean> {
-  const result = await runTracked("git", ["rev-parse", "--verify", "--quiet", ref], {
-    cwd,
-    timeoutMs: GIT_TIMEOUT_MS
-  });
+  const result = await gitRun(cwd, ["rev-parse", "--verify", "--quiet", ref]);
   return result.exitCode === 0;
 }
 
@@ -74,10 +140,7 @@ function isCompleteWorktree(path: string): boolean {
 }
 
 async function isWorktreeRegistered(repoRoot: string, path: string): Promise<boolean> {
-  const result = await runTracked("git", ["worktree", "list", "--porcelain"], {
-    cwd: repoRoot,
-    timeoutMs: GIT_TIMEOUT_MS
-  });
+  const result = await gitRun(repoRoot, ["worktree", "list", "--porcelain"]);
   if (result.exitCode !== 0) return false;
   const target = resolve(path);
   return result.stdout
@@ -127,16 +190,124 @@ function safeJoin(root: string, relativePath: string): string {
 }
 
 function authEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env = childEnv();
   const tokenFile = process.env.GITHUB_TOKEN_FILE;
   if (tokenFile === undefined || tokenFile.trim() === "") return env;
   const token = readSecret("GITHUB_TOKEN_FILE");
   const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_CONFIG_COUNT = "1";
-  env.GIT_CONFIG_KEY_0 = "http.extraHeader";
+  env.GIT_CONFIG_KEY_0 = "http.https://github.com/.extraHeader";
   env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
   return env;
+}
+
+function pinPathFor(config: Config, itemId: string): string {
+  return join(resolve(process.cwd(), config.paths.stateDir), "pins", `${itemId}.json`);
+}
+
+function createPinStore(config: Config): PinStore {
+  const cache = new Map<string, Pin>();
+  return {
+    get(itemId: string): Pin | null {
+      const cached = cache.get(itemId);
+      if (cached !== undefined) return cached;
+      let loaded: Pin | null = null;
+      try {
+        loaded = readJson<Pin>(pinPathFor(config, itemId));
+      } catch {
+        loaded = null;
+      }
+      if (
+        loaded === null ||
+        typeof loaded.repoRoot !== "string" ||
+        typeof loaded.base !== "string"
+      ) {
+        return null;
+      }
+      cache.set(itemId, loaded);
+      return loaded;
+    },
+    save(itemId: string, pin: Pin): void {
+      cache.set(itemId, pin);
+      writeJsonAtomic(pinPathFor(config, itemId), pin);
+    }
+  };
+}
+
+async function pinBaseValid(repoRoot: string, pin: Pin): Promise<boolean> {
+  if (resolve(pin.repoRoot) !== resolve(repoRoot)) return false;
+  const result = await gitRun(repoRoot, ["cat-file", "-e", `${pin.base}^{commit}`]);
+  return result.exitCode === 0;
+}
+
+async function ensurePinForExisting(
+  pins: PinStore,
+  repoRoot: string,
+  item: Item,
+  workspace: Workspace,
+  baseRef: string,
+  existing: Pin | null
+): Promise<void> {
+  if (existing !== null && (await pinBaseValid(repoRoot, existing))) return;
+  const mergeBase = (await git(repoRoot, ["merge-base", baseRef, workspace.branch])).trim();
+  pins.save(item.id, { repoRoot: resolve(repoRoot), base: mergeBase });
+}
+
+async function requirePin(
+  pins: PinStore,
+  repoRoot: string,
+  item: Item,
+  workspace: Workspace
+): Promise<Pin> {
+  const existing = pins.get(item.id);
+  if (existing !== null && resolve(existing.repoRoot) === resolve(repoRoot)) return existing;
+  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
+  const base = (await git(repoRoot, ["rev-parse", `${baseRef}^{commit}`])).trim();
+  const pin: Pin = { repoRoot: resolve(repoRoot), base };
+  pins.save(item.id, pin);
+  return pin;
+}
+
+async function assertOurWorktree(repoRoot: string, path: string): Promise<OurWorktree> {
+  const dotGit = join(path, ".git");
+  let isFile = false;
+  try {
+    isFile = lstatSync(dotGit).isFile();
+  } catch {
+    isFile = false;
+  }
+  if (!isFile) throw new Error(`worktree is not ours: ${path}`);
+  const text = readFileSync(dotGit, "utf8");
+  const match = /^gitdir:\s*(.+)$/m.exec(text);
+  if (match === null || match[1] === undefined) throw new Error(`worktree is not ours: ${path}`);
+  const gitDir = realpathSync(resolve(path, match[1].trim()));
+  const commonRaw = (await git(repoRoot, ["rev-parse", "--git-common-dir"])).trim();
+  const commonDir = realpathSync(resolve(repoRoot, commonRaw));
+  const worktreesRoot = `${join(commonDir, "worktrees")}${sep}`;
+  if (!gitDir.startsWith(worktreesRoot)) throw new Error(`worktree is not ours: ${path}`);
+  return { path, gitDir };
+}
+
+function wtArgs(wt: OurWorktree, args: string[]): string[] {
+  return [`--git-dir=${wt.gitDir}`, `--work-tree=${wt.path}`, ...args];
+}
+
+async function snapshot(wt: OurWorktree, base: string, clean: boolean): Promise<string> {
+  const tempDir = mkdtempSync(join(tmpdir(), "night-shift-index-"));
+  const env = childEnv();
+  env.GIT_INDEX_FILE = join(tempDir, "index");
+  try {
+    await git(wt.path, wtArgs(wt, ["read-tree", base]), { env });
+    await git(wt.path, wtArgs(wt, ["add", "-A", "--", "."]), { env });
+    const tree = (await git(wt.path, wtArgs(wt, ["write-tree"]), { env })).trim();
+    if (clean) {
+      await git(wt.path, wtArgs(wt, ["clean", "-ffdXq"]), { env });
+    }
+    return tree;
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 }
 
 function tokenize(command: string): string[] {
@@ -185,40 +356,58 @@ function repoRefs(config: Config, item: Item): string[] {
   return [`refs/heads/night-shift/${item.id}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
 }
 
-async function prepare(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
+async function prepare(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  pins: PinStore
+): Promise<Workspace> {
   const workspace = workspaceFor(config, repoRoot, item);
   await clearStaleGitLocks(repoRoot, repoRefs(config, item));
   await fetchOrigin(repoRoot, workspace.baseBranch);
   const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
   await git(repoRoot, ["worktree", "prune"]);
+  const existingPin = pins.get(item.id);
   if (isCompleteWorktree(workspace.path)) {
     await clearStaleGitLocks(workspace.path);
+    await ensurePinForExisting(pins, repoRoot, item, workspace, baseRef, existingPin);
     return workspace;
   }
   await removeWorktree(repoRoot, workspace.path);
   mkdirSync(dirname(workspace.path), { recursive: true });
   const branchRef = `refs/heads/${workspace.branch}`;
   if (await refExists(repoRoot, branchRef)) {
+    await ensurePinForExisting(pins, repoRoot, item, workspace, baseRef, existingPin);
     await git(repoRoot, ["worktree", "add", workspace.path, workspace.branch]);
   } else {
-    await git(repoRoot, ["worktree", "add", "-b", workspace.branch, workspace.path, baseRef]);
+    const base = (await git(repoRoot, ["rev-parse", `${baseRef}^{commit}`])).trim();
+    pins.save(item.id, { repoRoot: resolve(repoRoot), base });
+    await git(repoRoot, ["worktree", "add", "-b", workspace.branch, workspace.path, base]);
   }
   return workspace;
 }
 
-async function diff(config: Config, repoRoot: string, item: Item): Promise<string> {
+async function diff(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  pins: PinStore
+): Promise<string> {
   const workspace = workspaceFor(config, repoRoot, item);
-  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
-  await runTracked("git", ["-C", workspace.path, "add", "-N", "--", "."], {
-    cwd: workspace.path,
-    timeoutMs: GIT_TIMEOUT_MS
-  });
-  const mergeBase = await runTracked("git", ["-C", workspace.path, "merge-base", baseRef, "HEAD"], {
-    cwd: workspace.path,
-    timeoutMs: GIT_TIMEOUT_MS
-  });
-  const base = mergeBase.exitCode === 0 && mergeBase.stdout.trim() !== "" ? mergeBase.stdout.trim() : baseRef;
-  return git(workspace.path, ["diff", base]);
+  const pin = await requirePin(pins, repoRoot, item, workspace);
+  const wt = await assertOurWorktree(repoRoot, workspace.path);
+  const tree = await snapshot(wt, pin.base, true);
+  pin.approved = tree;
+  pins.save(item.id, pin);
+  return git(wt.path, wtArgs(wt, [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--text",
+    pin.base,
+    tree
+  ]));
 }
 
 interface GovernedExecInput {
@@ -269,7 +458,8 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
       const started = Date.now();
       const result = await runTracked(input.command, [...(input.args ?? [])], {
         cwd: workspacePath,
-        timeoutMs
+        timeoutMs,
+        env: childEnv()
       });
       onResult(result);
       const durationMs = Date.now() - started;
@@ -363,32 +553,81 @@ async function runProof(
   return runInWorkspace(config, item, workspace.path, command, timeoutMs);
 }
 
-async function commit(config: Config, repoRoot: string, item: Item, message: string): Promise<CommitResult> {
+async function commit(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  message: string,
+  pins: PinStore
+): Promise<CommitResult> {
   const workspace = workspaceFor(config, repoRoot, item);
-  await clearStaleGitLocks(workspace.path);
-  await git(workspace.path, ["add", "-A"]);
-  const status = await git(workspace.path, ["status", "--porcelain"]);
-  if (status.trim() === "") {
-    const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
-    return { sha, committed: false };
+  const pin = await requirePin(pins, repoRoot, item, workspace);
+  if (pin.approved === undefined) {
+    throw new RefusedError("refusing to commit: the diff has not been approved by the guard");
   }
-  await git(workspace.path, ["commit", "-m", withTrailer(message, item.id)]);
-  const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
-  return { sha, committed: true };
+  const wt = await assertOurWorktree(repoRoot, workspace.path);
+  await clearStaleGitLocks(workspace.path);
+  const tree = await snapshot(wt, pin.base, false);
+  if (tree !== pin.approved) {
+    const names = (
+      await git(wt.path, wtArgs(wt, ["diff", "--name-only", "-z", pin.approved, tree]))
+    )
+      .split("\0")
+      .filter((name) => name !== "");
+    throw new RefusedError(
+      `refusing to commit: files changed after the guard: ${names.join(", ")}`
+    );
+  }
+  const parent = pin.last ?? pin.base;
+  const parentTree = (
+    await git(wt.path, wtArgs(wt, ["rev-parse", `${parent}^{tree}`]))
+  ).trim();
+  let sha: string;
+  let committed: boolean;
+  if (tree === parentTree) {
+    sha = parent;
+    committed = false;
+  } else {
+    sha = (
+      await git(wt.path, wtArgs(wt, [
+        "commit-tree",
+        tree,
+        "-p",
+        parent,
+        "-m",
+        withTrailer(message, item.id)
+      ]))
+    ).trim();
+    committed = true;
+    pin.last = sha;
+    pins.save(item.id, pin);
+  }
+  await git(wt.path, wtArgs(wt, ["symbolic-ref", "HEAD", `refs/heads/${workspace.branch}`]));
+  await git(wt.path, wtArgs(wt, ["reset", "-q", "--mixed", sha]));
+  return { sha, committed };
 }
 
-async function push(config: Config, repoRoot: string, item: Item): Promise<PushResult> {
+async function push(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  pins: PinStore
+): Promise<PushResult> {
   const workspace = workspaceFor(config, repoRoot, item);
-  const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
+  const pin = pins.get(item.id);
+  if (pin === null || pin.last === undefined) {
+    throw new RefusedError("refusing to push: nothing has been committed");
+  }
+  const sha = pin.last;
   const env = authEnv();
-  const remoteLine = await git(workspace.path, ["ls-remote", REMOTE, `refs/heads/${workspace.branch}`], {
+  const remoteLine = await git(repoRoot, ["ls-remote", REMOTE, `refs/heads/${workspace.branch}`], {
     env,
     retries: NETWORK_RETRIES
   });
   if (parseRemoteSha(remoteLine) === sha) {
     return { branch: workspace.branch, sha, pushed: false };
   }
-  await git(workspace.path, ["push", REMOTE, `${workspace.branch}:refs/heads/${workspace.branch}`], {
+  await git(repoRoot, ["push", REMOTE, `${sha}:refs/heads/${workspace.branch}`], {
     env,
     retries: NETWORK_RETRIES
   });
@@ -397,35 +636,38 @@ async function push(config: Config, repoRoot: string, item: Item): Promise<PushR
 
 async function removeWorktree(repoRoot: string, path: string): Promise<void> {
   if (existsSync(path)) {
-    const result = await runTracked("git", ["worktree", "remove", "--force", "--force", path], {
-      cwd: repoRoot,
-      timeoutMs: GIT_TIMEOUT_MS
-    });
+    const result = await gitRun(repoRoot, ["worktree", "remove", "--force", "--force", path]);
     if (result.exitCode !== 0) rmSync(path, { recursive: true, force: true });
   }
   if (await isWorktreeRegistered(repoRoot, path)) {
-    await runTracked("git", ["worktree", "unlock", path], {
-      cwd: repoRoot,
-      timeoutMs: GIT_TIMEOUT_MS
-    });
+    await gitRun(repoRoot, ["worktree", "unlock", path]);
   }
-  await runTracked("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
+  await gitRun(repoRoot, ["worktree", "prune"]);
 }
 
-async function cleanup(config: Config, repoRoot: string, item: Item): Promise<void> {
+async function cleanup(
+  config: Config,
+  repoRoot: string,
+  item: Item
+): Promise<void> {
   const workspace = workspaceFor(config, repoRoot, item);
   await removeWorktree(repoRoot, workspace.path);
 }
 
-async function prepareProof(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
+async function prepareProof(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  pins: PinStore
+): Promise<Workspace> {
   const workspace = proofWorkspaceFor(config, repoRoot, item);
   await clearStaleGitLocks(repoRoot, repoRefs(config, item));
   await fetchOrigin(repoRoot, workspace.baseBranch);
-  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
   await git(repoRoot, ["worktree", "prune"]);
   await removeWorktree(repoRoot, workspace.path);
   mkdirSync(dirname(workspace.path), { recursive: true });
-  await git(repoRoot, ["worktree", "add", "--detach", workspace.path, baseRef]);
+  const pin = await requirePin(pins, repoRoot, item, workspace);
+  await git(repoRoot, ["worktree", "add", "--detach", workspace.path, pin.base]);
   return workspace;
 }
 
@@ -460,14 +702,15 @@ async function proofFileExists(
 export function createWorkspace(config: Config, options: WorkspaceOptions = {}): WorkspacePort {
   const fixedRoot = options.repoDir === undefined ? undefined : resolve(options.repoDir);
   const repoRoot = (): string => fixedRoot ?? process.cwd();
+  const pins = createPinStore(config);
   return {
-    prepare: (item) => prepare(config, repoRoot(), item),
-    diff: (item) => diff(config, repoRoot(), item),
+    prepare: (item) => prepare(config, repoRoot(), item, pins),
+    diff: (item) => diff(config, repoRoot(), item, pins),
     run: (item, command, timeoutMs) => run(config, repoRoot(), item, command, timeoutMs),
-    commit: (item, message) => commit(config, repoRoot(), item, message),
-    push: (item) => push(config, repoRoot(), item),
+    commit: (item, message) => commit(config, repoRoot(), item, message, pins),
+    push: (item) => push(config, repoRoot(), item, pins),
     cleanup: (item) => cleanup(config, repoRoot(), item),
-    prepareProof: (item) => prepareProof(config, repoRoot(), item),
+    prepareProof: (item) => prepareProof(config, repoRoot(), item, pins),
     copyProofFile: (item, relativePath) => copyProofFile(config, repoRoot(), item, relativePath),
     runProof: (item, command, timeoutMs) => runProof(config, repoRoot(), item, command, timeoutMs),
     cleanupProof: (item) => cleanupProof(config, repoRoot(), item),
