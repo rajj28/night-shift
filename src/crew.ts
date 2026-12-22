@@ -26,6 +26,7 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { checkDiff } from "./guard.ts";
+import { createLessons } from "./lessons.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
@@ -39,6 +40,8 @@ import type {
   Item,
   Ledger,
   LedgerEvent,
+  LessonRecord,
+  LessonsPort,
   PullRequest,
   Queue,
   StepName,
@@ -102,6 +105,7 @@ interface StepContext {
   findings: string[];
   options: CrewOptions;
   now: () => Date;
+  lessons: LessonsPort;
   workspace?: Workspace;
 }
 
@@ -161,6 +165,237 @@ function stringArrayField(data: unknown, key: string): string[] {
 
 function firstFinding(data: Record<string, unknown>): string | undefined {
   return stringArrayField(data, "findings")[0];
+}
+
+function logLessonsError(deps: CrewDeps, runId: string, message: string): void {
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "handoff",
+    to: "dispatcher",
+    data: { lessonsError: message }
+  });
+}
+
+function lessonsFor(deps: CrewDeps, runId: string): LessonsPort {
+  if (deps.lessons !== undefined) return deps.lessons;
+  return createLessons(deps.config, {
+    onError: (message) => logLessonsError(deps, runId, message)
+  });
+}
+
+async function pauseAfterFailureForTest(): Promise<void> {
+  const raw = process.env.NIGHT_SHIFT_TEST_PAUSE_AFTER_FAILURE_MS;
+  if (raw === undefined || raw.trim() === "") return;
+  const ms = Number(raw);
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  await defaultSleep(ms);
+}
+
+async function recallLessons(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  rule: string
+): Promise<string[]> {
+  try {
+    return await lessons.recall(rule);
+  } catch (error) {
+    logLessonsError(deps, runId, errorMessage(error));
+    return [];
+  }
+}
+
+async function saveFailureLesson(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  input: { item: Item; attempt: number; step: StepName; reason: string }
+): Promise<LessonRecord | null> {
+  try {
+    return await lessons.saveFailure(input);
+  } catch (error) {
+    logLessonsError(deps, runId, errorMessage(error));
+    return null;
+  }
+}
+
+async function saveSuccessLesson(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  input: { item: Item; attempt: number; summary?: string }
+): Promise<LessonRecord | null> {
+  try {
+    return await lessons.saveSuccess(input);
+  } catch (error) {
+    logLessonsError(deps, runId, errorMessage(error));
+    return null;
+  }
+}
+
+function logLessonSaved(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  attempt: number,
+  step: StepName,
+  lesson: LessonRecord
+): void {
+  const alreadyLogged = deps.ledger
+    .read()
+    .some(
+      (event) =>
+        event.kind === "lesson.saved" &&
+        isRecord(event.data) &&
+        event.data.lessonId === lesson.id
+    );
+  if (alreadyLogged) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    itemId: item.id,
+    attempt,
+    agent: "gatekeeper",
+    kind: "lesson.saved",
+    step,
+    data: {
+      lessonId: lesson.id,
+      rule: lesson.rule,
+      file: lesson.file,
+      step: lesson.step,
+      reason: lesson.reason,
+      kind: lesson.kind,
+      content: lesson.content
+    }
+  });
+}
+
+function codeSummaryFor(ledger: Ledger, itemId: string, attempt: number): string | undefined {
+  const events = ledger.read();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.attempt === attempt &&
+      event.step === "code"
+    ) {
+      return stringField(event.data, "summary");
+    }
+  }
+  return undefined;
+}
+
+function itemForLesson(deps: CrewDeps, itemId: string): Item | null {
+  const queued = deps.queue.get(itemId);
+  if (queued !== null) return queued;
+  for (const event of deps.ledger.read()) {
+    if (event.itemId !== itemId) continue;
+    const rule = stringField(event.data, "rule");
+    const file = stringField(event.data, "file");
+    if (rule !== undefined && file !== undefined) {
+      return {
+        id: itemId,
+        rule,
+        file,
+        issueKeys: [],
+        messages: [],
+        status: "active",
+        attempts: event.attempt ?? 1
+      };
+    }
+  }
+  return null;
+}
+
+async function recordFailureLesson(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  item: Item,
+  step: StepName,
+  reason: string
+): Promise<void> {
+  await pauseAfterFailureForTest();
+  const saved = await saveFailureLesson(deps, runId, lessons, {
+    item,
+    attempt: item.attempts,
+    step,
+    reason
+  });
+  if (saved !== null) logLessonSaved(deps, runId, item, item.attempts, step, saved);
+}
+
+async function recordSuccessLesson(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  item: Item,
+  attempt: number
+): Promise<void> {
+  if (attempt <= 1) return;
+  const summary = codeSummaryFor(deps.ledger, item.id, attempt);
+  const saved = await saveSuccessLesson(deps, runId, lessons, { item, attempt, summary });
+  if (saved !== null) logLessonSaved(deps, runId, item, attempt, "merge", saved);
+}
+
+async function reconcileFailedStep(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  event: LedgerEvent
+): Promise<void> {
+  if (event.itemId === undefined || typeof event.attempt !== "number" || event.step === undefined) {
+    return;
+  }
+  if (event.step !== "guard" && event.step !== "test" && event.step !== "gate") return;
+  const data = isRecord(event.data) ? event.data : {};
+  if (data.ok !== false) return;
+  const item = itemForLesson(deps, event.itemId);
+  if (item === null) return;
+  const findings = stringArrayField(data, "findings");
+  const reason =
+    findings.length > 0
+      ? findings.join("; ")
+      : stringField(data, "error") ?? `${event.step} failed`;
+  const saved = await saveFailureLesson(deps, runId, lessons, {
+    item,
+    attempt: event.attempt,
+    step: event.step,
+    reason
+  });
+  if (saved !== null) logLessonSaved(deps, runId, item, event.attempt, event.step, saved);
+}
+
+async function reconcileMergedItem(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort,
+  event: LedgerEvent
+): Promise<void> {
+  if (event.itemId === undefined || typeof event.attempt !== "number" || event.attempt <= 1) {
+    return;
+  }
+  const item = itemForLesson(deps, event.itemId);
+  if (item === null) return;
+  await recordSuccessLesson(deps, runId, lessons, item, event.attempt);
+}
+
+async function reconcileLessons(
+  deps: CrewDeps,
+  runId: string,
+  lessons: LessonsPort
+): Promise<void> {
+  for (const event of deps.ledger.read()) {
+    if (event.kind === "step.finished") {
+      await reconcileFailedStep(deps, runId, lessons, event);
+    } else if (event.kind === "item.merged") {
+      await reconcileMergedItem(deps, runId, lessons, event);
+    }
+  }
 }
 
 function tail(text: string, max: number): string {
@@ -749,14 +984,23 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
       lastError !== "" ? `issue no longer exists: ${lastError}` : "issue no longer exists";
     return { ok: false, findings: [reason], reason };
   }
-  return { ok: true, issueKeys: openKeys };
+  const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
+  return { ok: true, issueKeys: openKeys, lessons };
 }
 
-async function codeStep(ctx: StepContext): Promise<StepResult> {
+async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
   const { deps, item, attempt, findings } = ctx;
   const workspace = await deps.workspace.prepare(item);
   ctx.workspace = workspace;
-  const result = await deps.coder.fix({ item, workspace, findings, attempt });
+  const previous = contentOf(input);
+  const lessons = stringArrayField(previous, "lessons");
+  const result = await deps.coder.fix({
+    item,
+    workspace,
+    findings,
+    attempt,
+    ...(lessons.length > 0 ? { lessons } : {})
+  });
   const data: StepResult = {
     ok: result.ok,
     summary: result.summary,
@@ -792,13 +1036,24 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
   const workspace = ctx.workspace ?? (await deps.workspace.prepare(item));
   ctx.workspace = workspace;
   const findings: string[] = [];
-  const commands: { command: string; exitCode: number; timedOut: boolean }[] = [];
+  const commands: {
+    command: string;
+    exitCode: number;
+    timedOut: boolean;
+    receiptStatus?: string;
+  }[] = [];
   const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
     (command) => command.trim() !== ""
   );
   for (const command of commandsToRun) {
     const result = await deps.workspace.run(item, command, deps.config.limits.itemTimeoutMs);
-    commands.push({ command, exitCode: result.exitCode, timedOut: result.timedOut });
+    const entry: { command: string; exitCode: number; timedOut: boolean; receiptStatus?: string } = {
+      command,
+      exitCode: result.exitCode,
+      timedOut: result.timedOut
+    };
+    if (result.receiptStatus !== undefined) entry.receiptStatus = result.receiptStatus;
+    commands.push(entry);
     if (result.timedOut) {
       findings.push(`${command} timed out`);
       break;
@@ -971,7 +1226,7 @@ async function runStep(step: StepName, ctx: StepContext, input: JsonObject): Pro
     case "investigate":
       return investigateStep(ctx);
     case "code":
-      return codeStep(ctx);
+      return codeStep(ctx, input);
     case "guard":
       return guardStep(ctx);
     case "test":
@@ -1076,7 +1331,8 @@ async function markMerged(
   deps: CrewDeps,
   runId: string,
   item: Item,
-  content: Record<string, unknown>
+  content: Record<string, unknown>,
+  lessons: LessonsPort
 ): Promise<ItemOutcome> {
   const now = nowOf(deps)();
   const data: Record<string, unknown> = {};
@@ -1097,6 +1353,7 @@ async function markMerged(
   logHandoff(deps, runId, "gatekeeper", "dispatcher", item.id, item.attempts, {
     status: "merged"
   });
+  await recordSuccessLesson(deps, runId, lessons, item, item.attempts);
   await cleanupWorkspace(deps, item);
   return { status: "merged" };
 }
@@ -1161,11 +1418,12 @@ async function handleStepOutcome(
   runId: string,
   item: Item,
   step: StepName,
-  content: Record<string, unknown>
+  content: Record<string, unknown>,
+  lessons: LessonsPort
 ): Promise<StepOutcome> {
   if (content.ok === true) {
     if (step === "merge") {
-      return { kind: "done", outcome: await markMerged(deps, runId, item, content) };
+      return { kind: "done", outcome: await markMerged(deps, runId, item, content, lessons) };
     }
     return {
       kind: "done",
@@ -1176,17 +1434,20 @@ async function handleStepOutcome(
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "issue is not fixable";
     return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, "investigator") };
   }
+  const failureFindings = stringArrayField(content, "findings");
+  const reason =
+    failureFindings.length > 0
+      ? failureFindings.join("; ")
+      : stringField(content, "error") ?? `${step} failed`;
+  if (step === "guard" || step === "test" || step === "gate") {
+    await recordFailureLesson(deps, runId, lessons, item, step, reason);
+  }
   if (step === "guard" && content.noDiff === true) {
     return { kind: "done", outcome: await markNeedsYou(deps, runId, item, "no diff produced") };
   }
   const retryable =
     content.retryable !== false &&
     (step === "code" || step === "guard" || step === "test" || step === "gate");
-  const failureFindings = stringArrayField(content, "findings");
-  const reason =
-    failureFindings.length > 0
-      ? failureFindings.join("; ")
-      : stringField(content, "error") ?? `${step} failed`;
   if (retryable && item.attempts <= deps.config.limits.retries) {
     const nextAttempt = item.attempts + 1;
     const updated = updateItem(deps.queue, item.id, {
@@ -1213,7 +1474,8 @@ async function processItem(
   deps: CrewDeps,
   runId: string,
   item: Item,
-  options: CrewOptions
+  options: CrewOptions,
+  lessons: LessonsPort
 ): Promise<ItemOutcome> {
   const terminal = await reconcileTerminalItem(deps, item);
   if (terminal !== null) return terminal;
@@ -1232,7 +1494,8 @@ async function processItem(
       attempt,
       findings,
       options,
-      now: () => nowOf(deps)()
+      now: () => nowOf(deps)(),
+      lessons
     };
     let runResult: AgentWorkflowRunOutput;
     try {
@@ -1253,7 +1516,14 @@ async function processItem(
     if (last === null) {
       return markNeedsYou(deps, runId, current, "workflow produced no step result");
     }
-    const outcome = await handleStepOutcome(deps, runId, current, last.step, last.content);
+    const outcome = await handleStepOutcome(
+      deps,
+      runId,
+      current,
+      last.step,
+      last.content,
+      lessons
+    );
     if (outcome.kind === "done") return outcome.outcome;
     current = outcome.item;
   }
@@ -1270,7 +1540,8 @@ async function runLoop(
   runId: string,
   options: CrewOptions,
   nightEnd: number,
-  nightNow: () => number
+  nightNow: () => number,
+  lessons: LessonsPort
 ): Promise<LoopResult> {
   let stopped = false;
   let stopReason: string | undefined;
@@ -1298,7 +1569,7 @@ async function runLoop(
       await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
       continue;
     }
-    const outcome = await processItem(deps, runId, item, options);
+    const outcome = await processItem(deps, runId, item, options, lessons);
     if (outcome.status === "stopped") {
       stopped = true;
       stopReason = "STOP file found";
@@ -1436,9 +1707,11 @@ async function runNight(
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
   await logCrewStart(deps, runId, team, shouldResume, now);
   await refreshQueueFromSonar(deps, runId);
+  const lessons = lessonsFor(deps, runId);
+  await reconcileLessons(deps, runId, lessons);
   let loop: LoopResult;
   try {
-    loop = await runLoop(deps, runId, options, nightEnd, nightNow);
+    loop = await runLoop(deps, runId, options, nightEnd, nightNow, lessons);
   } catch (error) {
     await logCrewError(deps, runId, error, now);
     throw error;

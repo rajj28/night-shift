@@ -54,6 +54,18 @@ describe("writeMorningReport", () => {
         data: { ok: true, usage: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 300, costInr: 1.5 } }
       }),
       event({
+        ts: "2026-01-01T22:06:30.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "guard",
+        agent: "gatekeeper",
+        kind: "lesson.saved",
+        data: {
+          lessonId: "lesson-item-1-try-1-guard",
+          content: "rule=javascript:S7773 file=src/lib/a.js step=guard: changed lines 250 > 200"
+        }
+      }),
+      event({
         ts: "2026-01-01T22:06:00.000Z",
         itemId: "item-1",
         kind: "item.merged",
@@ -93,6 +105,9 @@ describe("writeMorningReport", () => {
     );
     expect(markdown).toContain("- `item-2` — reason: guard failed after 2 retries\n  Repro: `node src/cli.ts resume run-1`");
     expect(markdown).toContain("- `item-1` attempt 1 step `guard`: changed lines 250 > 200");
+    expect(markdown).toContain(
+      "## Lessons learned tonight\n- rule=javascript:S7773 file=src/lib/a.js step=guard: changed lines 250 > 200"
+    );
     expect(markdown).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
     expect(markdown).toContain("- Input tokens: 1500");
     expect(markdown).toContain("- Cached input tokens: 300");
@@ -120,6 +135,7 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("## Hours unattended\n- not recorded");
     expect(markdown).toContain("## Crashes survived\n- not recorded");
     expect(markdown).toContain("## Work repeated\nnot recorded");
+    expect(markdown).toContain("## Lessons learned tonight\nNone recorded.");
     expect(markdown).not.toMatch(/merged 0|needs you 0|crashes survived 0|before 0|after 0|Input tokens: 0|Cost: 0\.00|- 0\.00 h/);
   });
 

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { defineHarness } from "@future-agi/omega-sdk";
 import { readSecret } from "./config.ts";
 import type {
   CommandResult,
@@ -205,6 +206,83 @@ async function diff(config: Config, repoRoot: string, item: Item): Promise<strin
   return git(workspace.path, ["diff", base]);
 }
 
+interface GovernedExecInput {
+  command: string;
+  args?: readonly string[];
+}
+
+interface GovernedExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  truncated: boolean;
+  durationMs: number;
+  evidence: {
+    command: string[];
+    cwd: string;
+    exitCode: number;
+    durationMs: number;
+    metadata: { terminationReason: string };
+  };
+}
+
+function governedRootFor(config: Config): string {
+  return resolve(process.cwd(), config.paths.stateDir, "governed");
+}
+
+interface WorktreeProviderOptions {
+  workspacePath: string;
+  itemId: string;
+  timeoutMs: number;
+  onResult: (result: CommandResult) => void;
+}
+
+function createWorktreeProvider(options: WorktreeProviderOptions) {
+  const { workspacePath, itemId, timeoutMs, onResult } = options;
+  return {
+    kind: "worktree",
+    async createWorkspace() {
+      return {
+        id: `worktree-${itemId}`,
+        rootDir: workspacePath,
+        providerId: "night-shift-worktree",
+        createdAt: new Date().toISOString()
+      };
+    },
+    async exec(_workspace: unknown, input: GovernedExecInput): Promise<GovernedExecResult> {
+      const started = Date.now();
+      const result = await runFile(input.command, [...(input.args ?? [])], {
+        cwd: workspacePath,
+        timeoutMs
+      });
+      onResult(result);
+      const durationMs = Date.now() - started;
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        timedOut: result.timedOut,
+        truncated: false,
+        durationMs,
+        evidence: {
+          command: [input.command, ...(input.args ?? [])],
+          cwd: workspacePath,
+          exitCode: result.exitCode,
+          durationMs,
+          metadata: { terminationReason: result.timedOut ? "timeout" : "exited" }
+        }
+      };
+    },
+    async collectArtifacts(): Promise<never[]> {
+      return [];
+    },
+    async destroyWorkspace(): Promise<void> {
+      // The worktree belongs to the item; the governed command must not delete it.
+    }
+  };
+}
+
 async function run(
   config: Config,
   repoRoot: string,
@@ -216,7 +294,37 @@ async function run(
   const tokens = tokenize(command);
   const program = tokens[0];
   if (program === undefined) throw new Error("Command is empty");
-  return runFile(program, tokens.slice(1), { cwd: workspace.path, timeoutMs });
+  const args = tokens.slice(1);
+  let captured: CommandResult | undefined;
+  const provider = createWorktreeProvider({
+    workspacePath: workspace.path,
+    itemId: item.id,
+    timeoutMs,
+    onResult: (result) => {
+      captured = result;
+    }
+  });
+  const harness = await defineHarness({
+    name: "night-shift",
+    rootDir: governedRootFor(config),
+    sandbox: provider
+  }).start();
+  try {
+    const result = await harness.runGovernedCommand({
+      command: program,
+      args,
+      label: `night-shift ${item.id}`
+    });
+    const commandResult = captured ?? {
+      exitCode: 1,
+      stdout: "",
+      stderr: "governed command produced no result",
+      timedOut: false
+    };
+    return { ...commandResult, receiptStatus: result.receipt.status };
+  } finally {
+    await harness.stop();
+  }
 }
 
 async function commit(config: Config, repoRoot: string, item: Item, message: string): Promise<CommitResult> {

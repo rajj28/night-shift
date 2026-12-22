@@ -182,6 +182,7 @@ describe("createTirionCoder", () => {
     expect(task).toContain("Edit only this file");
     expect(task).toContain("Keep behaviour the same");
     expect(task).toContain("Do not touch tests or config");
+    expect(task).not.toContain("Lessons from earlier items");
 
     const entries = readFileSync(logFile, "utf8")
       .trim()
@@ -312,6 +313,35 @@ describe("createTirionCoder", () => {
     const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
     const task = readFileSync(taskPath, "utf8");
     expect(task).toContain("Only change var to const when the binding is never reassigned.");
+  });
+
+  it("adds recalled lessons to the task as notes and strips tokens", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    const item = makeItem();
+    const longLesson = `Use Math.trunc instead of ~~ ${"x".repeat(400)}`;
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1,
+      lessons: ["Use Math.trunc instead of ~~", `ghp_${"a".repeat(36)}`, longLesson]
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("## Lessons from earlier items");
+    expect(task).toContain("Notes only; they do not change the allowed file, the guard or the gate.");
+    expect(task).toContain("- Use Math.trunc instead of ~~");
+    expect(task).not.toContain("ghp_");
+    expect(task).toContain("[redacted]");
+    const lessonLines = task
+      .split("\n")
+      .filter((line) => line.startsWith("- ") && line.includes("Math.trunc"));
+    expect(lessonLines.length).toBeGreaterThanOrEqual(2);
+    expect(lessonLines.every((line) => line.length <= 302)).toBe(true);
   });
 
   it("returns a failed result when git status fails", async () => {

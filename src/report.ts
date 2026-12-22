@@ -133,6 +133,22 @@ function extractFailures(events: LedgerEvent[]): Failure[] {
   return failures;
 }
 
+function extractLessons(events: LedgerEvent[]): string[] {
+  const seen = new Set<string>();
+  const lessons: string[] = [];
+  for (const event of events) {
+    if (event.kind !== "lesson.saved") continue;
+    const data = eventData(event);
+    const content = firstString(data, ["content", "reason"]);
+    if (content === null) continue;
+    const key = firstString(data, ["lessonId"]) ?? content;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lessons.push(content);
+  }
+  return lessons;
+}
+
 function extractRepeated(events: LedgerEvent[]): RepeatedWork[] | null {
   const counts = new Map<string, RepeatedWork>();
   let complete = 0;
@@ -293,6 +309,11 @@ function renderFailures(failures: Failure[]): string {
     .join("\n");
 }
 
+function renderLessons(lessons: string[]): string {
+  if (lessons.length === 0) return "None recorded.";
+  return lessons.map((lesson) => `- ${lesson}`).join("\n");
+}
+
 function renderRepeated(repeated: RepeatedWork[] | null): string {
   if (repeated === null) return NOT_RECORDED;
   if (repeated.length === 0) return "None recorded.";
@@ -313,6 +334,7 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
   const merged = extractMerged(events);
   const needsYou = extractNeedsYou(events, runId);
   const failures = extractFailures(events);
+  const lessons = extractLessons(events);
   const repeated = extractRepeated(events);
   const crashes = countCrashes(events);
   const hours = computeHours(events);
@@ -341,6 +363,9 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     "",
     "## What went wrong",
     renderFailures(failures),
+    "",
+    "## Lessons learned tonight",
+    renderLessons(lessons),
     "",
     "## Sonar issues",
     `- Before: ${formatCount(sonar.before)}`,

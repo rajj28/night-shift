@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { createCrew } from "../src/crew.ts";
+import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
 import { issuesToItems, openQueue } from "../src/queue.ts";
 import { appendLine, readJson, writeJsonAtomic } from "../src/store.ts";
@@ -68,6 +69,7 @@ interface LedgerLine {
   attempt?: number;
   step?: string;
   ts?: string;
+  data?: Record<string, unknown>;
 }
 
 interface ChildArgs {
@@ -260,6 +262,7 @@ function createFakeForge(workdir: string): ForgePort {
 
 function createFakeWorkspace(workdir: string): WorkspacePort {
   const repoDir = join(workdir, "repo");
+  const failingItemId = issuesToItems(FIXTURE_ISSUES, fixtureConfig())[0]?.id ?? "";
   return {
     async prepare(item: Item): Promise<Workspace> {
       await delay(STEP_DELAY_MS);
@@ -277,6 +280,14 @@ function createFakeWorkspace(workdir: string): WorkspacePort {
     async run(item: Item, command: string, _timeoutMs: number): Promise<CommandResult> {
       await delay(STEP_DELAY_MS);
       recordEffect(workdir, { kind: "workspace.run", itemId: item.id, command });
+      if (item.id === failingItemId && command === "npm test") {
+        const failuresPath = join(workdir, "test-failures.json");
+        const failures = readJson<Record<string, number>>(failuresPath) ?? {};
+        if ((failures[item.id] ?? 0) === 0) {
+          writeJsonAtomic(failuresPath, { ...failures, [item.id]: 1 });
+          return { exitCode: 1, stdout: "", stderr: "test failed on first try", timedOut: false };
+        }
+      }
       return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
     },
     async commit(item: Item, _message: string): Promise<CommitResult> {
@@ -397,7 +408,12 @@ function mulberry32(seed: number): () => number {
 
 function pickKillOrdinals(seed: number): number[] {
   const random = mulberry32(seed);
-  const pool = Array.from({ length: 14 }, (_, index) => index + 1);
+  const firstRetryOrdinal = 5;
+  const lastOrdinal = 19;
+  const pool = Array.from(
+    { length: lastOrdinal - firstRetryOrdinal + 1 },
+    (_, index) => firstRetryOrdinal + index
+  );
   const picked: number[] = [];
   for (let index = 0; index < 3; index += 1) {
     const position = Math.floor(random() * pool.length);
@@ -446,7 +462,8 @@ function spawnChild(
   workdir: string,
   runId: string,
   mode: "run" | "resume",
-  seed: number
+  seed: number,
+  extraEnv: Record<string, string> = {}
 ): { child: ReturnType<typeof spawn>; stdout: () => string; stderr: () => string; exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> } {
   const child = spawn(
     process.execPath,
@@ -463,7 +480,7 @@ function spawnChild(
     ],
     {
       cwd: workdir,
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      env: { ...process.env, NODE_NO_WARNINGS: "1", ...extraEnv },
       stdio: ["ignore", "pipe", "pipe"]
     }
   );
@@ -534,6 +551,53 @@ async function runChildUntilKill(
   return killPoint;
 }
 
+async function runChildUntilFailedStep(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number,
+  killNumber: number
+): Promise<string> {
+  const ledgerPath = join(workdir, "runs", runId, "ledger.jsonl");
+  const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed, {
+    NIGHT_SHIFT_TEST_PAUSE_AFTER_FAILURE_MS: "3000"
+  });
+  let killed = false;
+  let killPoint = "";
+  const deadline = Date.now() + CHILD_TIMEOUT_MS;
+  while (!killed) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      await exited;
+      throw new Error(`Child timed out before failure kill ${killNumber}`);
+    }
+    const events = readLedgerEvents(ledgerPath);
+    const failed = events.find(
+      (event) =>
+        event.kind === "step.finished" &&
+        event.step === "test" &&
+        typeof event.data === "object" &&
+        event.data !== null &&
+        event.data.ok === false
+    );
+    if (failed !== undefined) {
+      killPoint = `item=${failed.itemId ?? "?"} attempt=${failed.attempt ?? "?"} step=${failed.step ?? "?"} (try failed)`;
+      child.kill("SIGKILL");
+      killed = true;
+      break;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(2);
+  }
+  const result = await exited;
+  if (!killed) {
+    throw new Error(
+      `Child exited before failure kill ${killNumber} (code ${result.code}, signal ${result.signal}). stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+  return killPoint;
+}
+
 async function runChildToCompletion(
   workdir: string,
   runId: string,
@@ -551,11 +615,18 @@ async function runChildToCompletion(
   }
 }
 
-function checkResults(
+async function checkResults(
   workdir: string,
   runId: string,
   config: Config
-): { repeated: number; duplicatePrs: number; lost: string[]; details: string[] } {
+): Promise<{
+  repeated: number;
+  duplicatePrs: number;
+  lost: string[];
+  details: string[];
+  failedLessons: number;
+  successLessons: number;
+}> {
   const ledgerPath = join(workdir, "runs", runId, "ledger.jsonl");
   const events = readLedgerEvents(ledgerPath);
   const counts = new Map<string, number>();
@@ -610,7 +681,20 @@ function checkResults(
       lost.push(id);
     }
   }
-  return { repeated, duplicatePrs, lost, details };
+  const failingItemId = issuesToItems(FIXTURE_ISSUES, config)[0]?.id ?? "";
+  const lessons = createLessons(config, {
+    filePath: join(workdir, "state", "lessons.json")
+  });
+  const lessonRecords = await lessons.list();
+  const failedLessons = lessonRecords.filter(
+    (lesson) =>
+      lesson.itemId === failingItemId && lesson.attempt === 1 && lesson.step === "test"
+  ).length;
+  const successLessons = lessonRecords.filter(
+    (lesson) =>
+      lesson.itemId === failingItemId && lesson.attempt === 2 && lesson.step === "merge"
+  ).length;
+  return { repeated, duplicatePrs, lost, details, failedLessons, successLessons };
 }
 
 async function parentMain(seed: number): Promise<number> {
@@ -622,7 +706,9 @@ async function parentMain(seed: number): Promise<number> {
   const ordinals = pickKillOrdinals(seed);
   console.log(`seed: ${seed}`);
   console.log(`kill ordinals: ${ordinals.join(", ")}`);
-  let mode: "run" | "resume" = "run";
+  const failureKill = await runChildUntilFailedStep(workdir, RUN_ID, "run", seed, 1);
+  console.log(`kill failure: ${failureKill}`);
+  let mode: "run" | "resume" = "resume";
   for (let index = 0; index < ordinals.length; index += 1) {
     const ordinal = ordinals[index];
     if (ordinal === undefined) continue;
@@ -631,7 +717,7 @@ async function parentMain(seed: number): Promise<number> {
     mode = "resume";
   }
   await runChildToCompletion(workdir, RUN_ID, mode, seed);
-  const result = checkResults(workdir, RUN_ID, config);
+  const result = await checkResults(workdir, RUN_ID, config);
   const excludePath = join(workdir, "repo", ".git", "info", "exclude");
   const exclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
   const excludeOk = exclude
@@ -641,9 +727,16 @@ async function parentMain(seed: number): Promise<number> {
   console.log(`items lost: ${result.lost.length}`);
   console.log(`duplicate PRs: ${result.duplicatePrs}`);
   console.log(`worktrees excluded: ${excludeOk}`);
+  console.log(`lessons for failed try: ${result.failedLessons}`);
+  console.log(`lessons for merged retry: ${result.successLessons}`);
   for (const detail of result.details) console.log(`  ${detail}`);
   const failed =
-    result.repeated > 0 || result.lost.length > 0 || result.duplicatePrs > 0 || !excludeOk;
+    result.repeated > 0 ||
+    result.lost.length > 0 ||
+    result.duplicatePrs > 0 ||
+    !excludeOk ||
+    result.failedLessons !== 1 ||
+    result.successLessons !== 1;
   if (failed) {
     console.log(`workdir kept at ${workdir}`);
     return 1;

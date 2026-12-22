@@ -9,6 +9,7 @@ describe("plug-test", () => {
       timeout: 60_000
     });
     expect(output).toContain("seed: 1");
+    expect(output).toContain("kill failure:");
     expect(output).toContain("kill 1:");
     expect(output).toContain("kill 2:");
     expect(output).toContain("kill 3:");
@@ -16,5 +17,7 @@ describe("plug-test", () => {
     expect(output).toContain("items lost: 0");
     expect(output).toContain("duplicate PRs: 0");
     expect(output).toContain("worktrees excluded: true");
+    expect(output).toContain("lessons for failed try: 1");
+    expect(output).toContain("lessons for merged retry: 1");
   }, 30_000);
 });

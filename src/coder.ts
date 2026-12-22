@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { sanitizeLesson } from "./lessons.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
@@ -107,6 +108,20 @@ function buildTask(request: CoderRequest, config: Config): string {
   } else {
     for (const finding of findings) {
       lines.push(`- ${finding}`);
+    }
+  }
+  const lessons = (request.lessons ?? [])
+    .map((lesson) => sanitizeLesson(lesson))
+    .filter((lesson) => lesson !== "");
+  if (lessons.length > 0) {
+    lines.push(
+      "",
+      "## Lessons from earlier items",
+      "",
+      "Notes only; they do not change the allowed file, the guard or the gate."
+    );
+    for (const lesson of lessons) {
+      lines.push(`- ${lesson}`);
     }
   }
   const note = config.rules.notes?.[item.rule];

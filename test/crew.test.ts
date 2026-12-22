@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
 import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
 import type {
@@ -19,6 +20,7 @@ import type {
   ForgePort,
   Item,
   Ledger,
+  LessonsPort,
   MergeResult,
   PullRequest,
   PushResult,
@@ -677,5 +679,125 @@ describe("createCrew", () => {
     const crew = createCrew(h.deps, crewOptions(h, 1));
     await expect(crew.run(h.runId)).rejects.toThrow(/not a fork/);
     expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("saves a failed-try lesson, recalls it for the next item, and saves what worked after a retry", async () => {
+    const issues: SonarIssue[] = [
+      {
+        key: "k1",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k2",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        line: 2,
+        message: "use Number",
+        status: "OPEN"
+      }
+    ];
+    const h = setupHarness({ issues });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-lib-b-js"
+    ]);
+    expect(h.coder.calls).toHaveLength(3);
+    const recalled = h.coder.calls[2]?.lessons ?? [];
+    expect(
+      recalled.some(
+        (lesson) => lesson.includes("javascript:S7773") && lesson.includes("src/lib/a.js")
+      )
+    ).toBe(true);
+
+    const lessons = createLessons(h.config, {
+      filePath: join(h.root, "state", "lessons.json")
+    });
+    const listed = await lessons.list();
+    expect(
+      listed.filter(
+        (lesson) =>
+          lesson.itemId === "javascript-s7773-src-lib-a-js" &&
+          lesson.attempt === 1 &&
+          lesson.step === "guard"
+      )
+    ).toHaveLength(1);
+    expect(
+      listed.filter(
+        (lesson) =>
+          lesson.itemId === "javascript-s7773-src-lib-a-js" &&
+          lesson.attempt === 2 &&
+          lesson.step === "merge"
+      )
+    ).toHaveLength(1);
+    const savedEvents = h.ledger.read().filter((event) => event.kind === "lesson.saved");
+    expect(savedEvents.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("puts the receipt status from workspace.run in the ledger", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.runResult = {
+      exitCode: 0,
+      stdout: "ok",
+      stderr: "",
+      timedOut: false,
+      receiptStatus: "passed"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const testFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "test" && event.data?.ok === true
+      );
+    const commands = testFinished?.data?.commands;
+    expect(Array.isArray(commands)).toBe(true);
+    const first = Array.isArray(commands) ? (commands[0] as Record<string, unknown>) : {};
+    expect(first.receiptStatus).toBe("passed");
+  });
+
+  it("logs a lessons store failure and carries on", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const failing: LessonsPort = {
+      async saveFailure() {
+        throw new Error("lessons down");
+      },
+      async saveSuccess() {
+        throw new Error("lessons down");
+      },
+      async recall() {
+        throw new Error("lessons down");
+      },
+      async list() {
+        throw new Error("lessons down");
+      }
+    };
+    h.deps.lessons = failing;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const errors = h.ledger
+      .read()
+      .filter((event) => event.kind === "handoff" && typeof event.data?.lessonsError === "string");
+    expect(errors.length).toBeGreaterThanOrEqual(3);
   });
 });

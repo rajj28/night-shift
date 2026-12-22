@@ -201,12 +201,21 @@ describe("createWorkspace", () => {
     const ok = await workspace.run(item, 'node -e "console.log(process.cwd())"', 5000);
     expect(ok.exitCode).toBe(0);
     expect(ok.stdout.trim()).toBe(ws.path);
+    expect(ok.receiptStatus).toBe("passed");
 
     const failed = await workspace.run(item, 'node -e "process.exit(3)"', 5000);
     expect(failed.exitCode).toBe(3);
+    expect(failed.receiptStatus).toBe("failed");
 
     const timedOut = await workspace.run(item, 'node -e "setTimeout(() => {}, 5000)"', 100);
     expect(timedOut.timedOut).toBe(true);
+    expect(timedOut.receiptStatus).toBe("failed");
+
+    const decisionsPath = join(root, "state", "governed", "promotion", "decisions.jsonl");
+    expect(existsSync(decisionsPath)).toBe(true);
+    const decisions = readFileSync(decisionsPath, "utf8");
+    expect(decisions).toContain('"status":"passed"');
+    expect(decisions).toContain('"status":"failed"');
   });
 
   it("commits changes with the item trailer and is idempotent", async () => {

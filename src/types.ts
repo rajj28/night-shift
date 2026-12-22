@@ -30,7 +30,8 @@ export type LedgerKind =
   | "crew.resumed"
   | "crew.stopped"
   | "item.merged"
-  | "item.needs-you";
+  | "item.needs-you"
+  | "lesson.saved";
 
 export interface ItemMessage {
   line: number;
@@ -218,6 +219,7 @@ export interface CommandResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  receiptStatus?: string;
 }
 
 export interface CommitResult {
@@ -258,6 +260,7 @@ export interface CoderRequest {
   workspace: Workspace;
   findings: string[];
   attempt: number;
+  lessons?: string[];
 }
 
 export interface CoderResult {
@@ -270,6 +273,42 @@ export interface CoderResult {
 export interface CoderPort {
   /** Run Tirion to fix the item in its workspace and return a summary and usage. */
   fix(request: CoderRequest): Promise<CoderResult>;
+}
+
+export interface LessonRecord {
+  id: string;
+  content: string;
+  rule: string;
+  file: string;
+  step: string;
+  reason: string;
+  itemId: string;
+  attempt: number;
+  kind: "failure" | "success";
+}
+
+export interface LessonFailureInput {
+  item: Item;
+  attempt: number;
+  step: StepName;
+  reason: string;
+}
+
+export interface LessonSuccessInput {
+  item: Item;
+  attempt: number;
+  summary?: string;
+}
+
+export interface LessonsPort {
+  /** Save a failed-try lesson; returns the stored record (new or existing), or null when the store failed. */
+  saveFailure(input: LessonFailureInput): Promise<LessonRecord | null>;
+  /** Save what worked after a retry; returns the stored record (new or existing), or null when the store failed. */
+  saveSuccess(input: LessonSuccessInput): Promise<LessonRecord | null>;
+  /** Recall at most three lessons for the same rule. */
+  recall(rule: string): Promise<string[]>;
+  /** List all stored lessons. */
+  list(): Promise<LessonRecord[]>;
 }
 
 export interface Ledger {
@@ -307,6 +346,7 @@ export interface CrewDeps {
   forge: ForgePort;
   workspace: WorkspacePort;
   coder: CoderPort;
+  lessons?: LessonsPort;
   now?: () => Date;
 }
 
