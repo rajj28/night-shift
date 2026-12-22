@@ -282,7 +282,11 @@ describe("loadConfig", () => {
     expect(mathjs.sonar.projectKey).toBe("rajj28_mathjs");
     expect(mathjs.sonar.sources).toBe("src");
     expect(mathjs.sonar.exclusions).toBe("test/**");
-    expect(mathjs.commands).toEqual({ test: "npm run test:src", lint: "npm run lint" });
+    expect(mathjs.commands).toEqual({
+      test: "npm run test:src",
+      lint: "npx eslint --no-eslintrc -c .eslintrc.cjs --resolve-plugins-relative-to . --max-warnings 0 src/ test/ types/"
+    });
+    expect(mathjs.commands.lint).toContain("--no-eslintrc");
     expect(mathjs.rules.allow).toEqual([
       "javascript:S7773",
       "javascript:S7767",
