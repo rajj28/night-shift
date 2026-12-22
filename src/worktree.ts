@@ -118,16 +118,46 @@ async function refExists(cwd: string, ref: string): Promise<boolean> {
   return result.exitCode === 0;
 }
 
+function isLineTerminator(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch !== "" && /\s/.test(ch);
+}
+
+function parseGitDirFile(text: string): string | null {
+  let index = text.indexOf("gitdir:");
+  while (index !== -1) {
+    const atLineStart = index === 0 || isLineTerminator(text.charAt(index - 1));
+    if (atLineStart) {
+      const start = index + 7;
+      let pos = start;
+      while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+      if (pos < text.length && !isLineTerminator(text.charAt(pos))) {
+        let end = pos;
+        while (end < text.length && !isLineTerminator(text.charAt(end))) end += 1;
+        return text.slice(pos, end);
+      }
+      let lastNonTerminator = -1;
+      for (let scan = start; scan < pos; scan += 1) {
+        if (!isLineTerminator(text.charAt(scan))) lastNonTerminator = scan;
+      }
+      if (lastNonTerminator !== -1) return text.charAt(lastNonTerminator);
+    }
+    index = text.indexOf("gitdir:", index + 1);
+  }
+  return null;
+}
+
 function worktreeGitDir(path: string): string | null {
   const dotGit = join(path, ".git");
   if (!existsSync(dotGit)) return null;
   try {
     if (statSync(dotGit).isDirectory()) return dotGit;
     const text = readFileSync(dotGit, "utf8");
-    const match = /^gitdir:\s*(.+)$/m.exec(text);
-    if (match === null) return null;
-    const target = match[1];
-    return target === undefined ? null : resolve(path, target.trim());
+    const target = parseGitDirFile(text);
+    return target === null ? null : resolve(path, target.trim());
   } catch {
     return null;
   }
@@ -279,9 +309,9 @@ async function assertOurWorktree(repoRoot: string, path: string): Promise<OurWor
   }
   if (!isFile) throw new Error(`worktree is not ours: ${path}`);
   const text = readFileSync(dotGit, "utf8");
-  const match = /^gitdir:\s*(.+)$/m.exec(text);
-  if (match === null || match[1] === undefined) throw new Error(`worktree is not ours: ${path}`);
-  const gitDir = realpathSync(resolve(path, match[1].trim()));
+  const target = parseGitDirFile(text);
+  if (target === null) throw new Error(`worktree is not ours: ${path}`);
+  const gitDir = realpathSync(resolve(path, target.trim()));
   const commonRaw = (await git(repoRoot, ["rev-parse", "--git-common-dir"])).trim();
   const commonDir = realpathSync(resolve(repoRoot, commonRaw));
   const worktreesRoot = `${join(commonDir, "worktrees")}${sep}`;

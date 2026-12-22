@@ -21,6 +21,7 @@ import type {
 } from "@future-agi/omega-core";
 import { readSecret } from "./config.ts";
 import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
+import { compareStrings } from "./queue.ts";
 import type {
   Config,
   InvestigationBrief,
@@ -429,8 +430,8 @@ async function listRelatedTestsTool(
     return false;
   };
   await walkFiles({ rootReal, startDir: "", signal, maxFiles: MAX_WALK_FILES, onFile: checkFile });
-  nameMatches.sort();
-  textMatches.sort();
+  nameMatches.sort(compareStrings);
+  textMatches.sort(compareStrings);
   const results = [...nameMatches, ...textMatches].slice(0, MAX_RELATED_TESTS);
   return results.length === 0 ? "no related tests found" : redactExact(results.join("\n"), key);
 }
@@ -589,11 +590,26 @@ function wrapProvider(inner: ModelProvider, limit: number, state: CallState): Mo
   };
 }
 
+function isWhitespaceChar(ch: string): boolean {
+  return ch !== "" && /\s/.test(ch);
+}
+
+function extractFence(text: string): string | null {
+  if (!text.startsWith("```")) return null;
+  let pos = 3;
+  if (text.slice(pos, pos + 4).toLowerCase() === "json") pos += 4;
+  while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  if (text.length - pos < 3 || !text.endsWith("```")) return null;
+  let end = text.length - 3;
+  if (end > pos && text.charAt(end - 1) === "\n") end -= 1;
+  return text.slice(pos, end);
+}
+
 function extractJson(content: string): string | null {
   const trimmed = content.trim();
   if (trimmed === "") return null;
-  const fence = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(trimmed);
-  if (fence !== null) return (fence[1] ?? "").trim();
+  const fenced = extractFence(trimmed);
+  if (fenced !== null) return fenced.trim();
   return trimmed;
 }
 

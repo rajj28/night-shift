@@ -31,9 +31,18 @@ function readProcStat(pid: number): { state: string; startTime: string } | null 
   }
 }
 
+function psBinary(): string | null {
+  for (const candidate of ["/usr/bin/ps", "/bin/ps"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function readPsStartTime(pid: number): string | null {
+  const binary = psBinary();
+  if (binary === null) return null;
   try {
-    const output = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    const output = execFileSync(binary, ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8",
       env: { ...process.env, LC_ALL: "C" },
       stdio: ["ignore", "pipe", "ignore"]

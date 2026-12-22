@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  matchesStatusCodes,
   matchesStatusPattern,
   requestJson,
   stripTrailingSlashes,
@@ -112,5 +113,18 @@ describe("requestJson", () => {
     await expect(
       requestJson("https://example.test/api", { method: "GET" }, options({ fetch, timeoutMs: 10 }))
     ).rejects.toThrow(/aborted/);
+  });
+});
+
+describe("matchesStatusCodes", () => {
+  it("matches only the given codes and handles hostile input quickly", () => {
+    expect(matchesStatusCodes("status 429", ["429", "502"])).toBe(true);
+    expect(matchesStatusCodes("status code 503", ["429", "502", "503", "504"])).toBe(true);
+    expect(matchesStatusCodes("status 500", ["429", "502", "503", "504"])).toBe(false);
+    expect(matchesStatusCodes("xstatus 429", ["429"])).toBe(false);
+    const hostile = `status${" ".repeat(50_000)}x`;
+    const started = Date.now();
+    expect(matchesStatusCodes(hostile, ["429"])).toBe(false);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });

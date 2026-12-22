@@ -7,6 +7,7 @@ import type {
   MemoryScope,
   MemorySearchResult
 } from "@future-agi/omega-memory";
+import { matchesStatusCodes } from "./http.ts";
 import type {
   Config,
   LessonFailureInput,
@@ -33,7 +34,6 @@ const NETWORK_ERROR_PATTERNS: readonly RegExp[] = [
   /\bnetwork error\b/i,
   /\brate[\s-]?limit/i,
   /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:429|502|503|504)\b/i,
-  /\bstatus(?:\s+code)?\s*[:=]?\s*(?:429|502|503|504)\b/i,
   /\b(?:429|502|503|504)\s+(?:too many requests|bad gateway|service unavailable|gateway timeout)\b/i,
   /\bservice unavailable\b/i,
   /\bbad gateway\b/i,
@@ -46,6 +46,7 @@ const SHA_PATTERN = /\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/g;
 
 /** True when a failure reason is an infrastructure problem rather than a coding lesson. */
 export function isInfrastructureProblem(step: string, reason: string): boolean {
+  if (matchesStatusCodes(reason, ["429", "502", "503", "504"])) return true;
   if (NETWORK_ERROR_PATTERNS.some((pattern) => pattern.test(reason))) return true;
   const normalizedStep = step.trim().toLowerCase();
   if (normalizedStep !== "guard" && normalizedStep !== "test" && TIMEOUT_PATTERN.test(reason)) {
@@ -132,9 +133,36 @@ function stepFromContent(content: string): string {
   return match?.[1] ?? "";
 }
 
+function isLineTerminator(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch !== "" && /\s/.test(ch);
+}
+
 function reasonFromContent(content: string): string {
-  const match = /(?:^|\s)step=[^\s:]+:\s*(.*)$/.exec(content);
-  return match?.[1] ?? content;
+  let index = content.indexOf("step=");
+  while (index !== -1) {
+    const atBoundary = index === 0 || isWhitespaceChar(content.charAt(index - 1));
+    if (atBoundary) {
+      let pos = index + 5;
+      const start = pos;
+      while (pos < content.length && !isWhitespaceChar(content.charAt(pos)) && content.charAt(pos) !== ":") pos += 1;
+      if (pos > start && content.charAt(pos) === ":") {
+        pos += 1;
+        while (pos < content.length && isWhitespaceChar(content.charAt(pos))) pos += 1;
+        let end = pos;
+        while (end < content.length && !isLineTerminator(content.charAt(end))) end += 1;
+        const atEnd = end === content.length ||
+          (end === content.length - 1 && isLineTerminator(content.charAt(end))) ||
+          (end === content.length - 2 && content.charAt(end) === "\r" && content.charAt(end + 1) === "\n");
+        if (atEnd) return content.slice(pos, end);
+      }
+    }
+    index = content.indexOf("step=", index + 1);
+  }
+  return content;
 }
 
 function lessonFromRecord(record: MemoryRecord): LessonRecord {

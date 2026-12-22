@@ -613,4 +613,17 @@ describe("createWorkspace", () => {
     expect(secondPush.pushed).toBe(true);
     expect(gitSync(remote, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim()).toBe(second.sha);
   });
+
+  it("reads a gitdir file with a long whitespace run quickly", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    const gitDir = gitSync(ws.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    writeFileSync(join(ws.path, ".git"), `gitdir:${" ".repeat(50_000)}${gitDir}\n`);
+    const started = Date.now();
+    const diff = await workspace.diff(item);
+    expect(diff.trim()).toBe("");
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });

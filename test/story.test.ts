@@ -765,3 +765,24 @@ describe("story", () => {
     expect(markdown).not.toContain("Open issues in not recorded");
   });
 });
+
+describe("endWithPeriod", () => {
+  it("handles a 50,000-character trailing dot run quickly", () => {
+    const events = [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),
+      handoff("item-1", "javascript:S2259", "src/a.js"),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: false, error: `failed${".".repeat(50_000)}` }
+      }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ];
+    const started = Date.now();
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("failed");
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+});
