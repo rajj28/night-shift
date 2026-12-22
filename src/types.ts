@@ -35,6 +35,7 @@ export type LedgerKind =
   | "lesson.saved"
   | "service.waiting"
   | "service.recovered"
+  | "credits.low"
   | "scan.started"
   | "scan.finished";
 
@@ -162,6 +163,13 @@ export interface ReportConfig {
   title: string;
   file: string;
   symptom: string;
+}
+
+export interface CreditsConfig {
+  balance: number;
+  readAt: string;
+  alertAt: number;
+  currency: "INR";
 }
 
 export interface Config {
@@ -378,6 +386,8 @@ export interface CoderResult {
   usage?: TokenUsage;
   /** True when Tirion failed before doing any work because the model provider was unavailable. */
   serviceProblem?: boolean;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
   service?: string;
   reason?: string;
   /** Extra note for the ledger when the code step is accepted with a caveat. */
@@ -407,6 +417,8 @@ export interface InvestigatorResult {
   ok: boolean;
   brief?: InvestigationBrief;
   reason?: string;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
   modelCalls: number;
   toolCalls: number;
   durationMs: number;
@@ -492,6 +504,10 @@ export interface CrewDeps {
   scan?: ScanPort;
   lessons?: LessonsPort;
   now?: () => Date;
+  /** Shift-level credits block, when shift.json sets one. */
+  credits?: CreditsConfig;
+  /** Read every ledger of the shift (all targets), including this run's. */
+  creditLedgers?: () => LedgerEvent[][];
 }
 
 export interface CrewResult {

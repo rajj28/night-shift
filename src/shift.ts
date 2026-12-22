@@ -18,6 +18,7 @@ import { createWorkspace } from "./worktree.ts";
 import type {
   CoderPort,
   Config,
+  CreditsConfig,
   CrewDeps,
   CrewResult,
   ForgePort,
@@ -33,6 +34,7 @@ export const DEFAULT_SHIFT_CONFIG = "shift.json";
 export interface ShiftConfig {
   nightHours: number;
   targets: string[];
+  credits?: CreditsConfig;
 }
 
 export interface ShiftTargetConfig {
@@ -204,6 +206,16 @@ const requireNumber: (value: unknown, path: string, min?: number) => number = (v
 const requireStringArray: (value: unknown, path: string) => string[] = (value, path) =>
   validators.requireStringArray(value, path);
 
+function parseCredits(value: unknown): CreditsConfig {
+  const raw = requireRecord(value, "credits");
+  const balance = requireNumber(raw.balance, "credits.balance", 0);
+  const readAt = requireString(raw.readAt, "credits.readAt");
+  if (!Number.isFinite(Date.parse(readAt))) fail("credits.readAt must be an ISO time");
+  const alertAt = requireNumber(raw.alertAt, "credits.alertAt", 0);
+  if (raw.currency !== "INR") fail('credits.currency must be "INR"');
+  return { balance, readAt, alertAt, currency: "INR" };
+}
+
 /** Load and validate shift.json, including every target config and duplicate checks. */
 export function loadShiftConfig(path: string): LoadedShiftConfig {
   let parsed: unknown;
@@ -215,6 +227,7 @@ export function loadShiftConfig(path: string): LoadedShiftConfig {
   const raw = requireRecord(parsed, "shift config");
   const nightHours = requireNumber(raw.nightHours, "nightHours", 0);
   const targetPaths = requireStringArray(raw.targets, "targets");
+  const credits = raw.credits === undefined ? undefined : parseCredits(raw.credits);
   if (targetPaths.length === 0) fail("targets must contain at least one target");
   const baseDir = dirname(resolve(path));
   const targets: ShiftTargetConfig[] = [];
@@ -236,7 +249,7 @@ export function loadShiftConfig(path: string): LoadedShiftConfig {
     targets.push({ configPath, config });
   }
   return {
-    config: { nightHours, targets: targetPaths },
+    config: { nightHours, targets: targetPaths, ...(credits !== undefined ? { credits } : {}) },
     shiftConfigPath: resolve(path),
     targets
   };
@@ -437,7 +450,8 @@ function buildDepsForTarget(
   config: Config,
   runId: string,
   options: { now?: () => Date },
-  ports: ShiftPorts
+  ports: ShiftPorts,
+  shift?: { loaded: LoadedShiftConfig; shiftId: string }
 ): CrewDeps {
   const stateDir = resolve(process.cwd(), config.paths.stateDir);
   const runDir = resolve(process.cwd(), config.paths.runsDir, runId);
@@ -458,6 +472,18 @@ function buildDepsForTarget(
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
   if (options.now !== undefined) deps.now = options.now;
+  if (shift !== undefined) {
+    if (shift.loaded.config.credits !== undefined) deps.credits = shift.loaded.config.credits;
+    deps.creditLedgers = () =>
+      shift.loaded.targets.map((target) => {
+        const dir = resolve(
+          process.cwd(),
+          target.config.paths.runsDir,
+          `${shift.shiftId}-${target.config.target.repo}`
+        );
+        return readLedgerEvents(dir);
+      });
+  }
   return deps;
 }
 
@@ -549,7 +575,8 @@ async function runShiftLocked(
       data: {
         nightEnd: nightEndIso,
         nightHours: loaded.config.nightHours,
-        targets: targetEntries(loaded, shiftId)
+        targets: targetEntries(loaded, shiftId),
+        ...(loaded.config.credits !== undefined ? { credits: loaded.config.credits } : {})
       }
     });
   } else {
@@ -674,7 +701,7 @@ async function runShiftLocked(
       });
     }
     const ports = portsForTarget(options, config, target.configPath);
-    const deps = buildDepsForTarget(config, runId, options, ports);
+    const deps = buildDepsForTarget(config, runId, options, ports, { loaded, shiftId });
     const crewOptions: CrewOptions = {
       ...options.crewOptions,
       nightEnd: new Date(nightEndMs),
@@ -744,7 +771,7 @@ async function runShiftLocked(
         });
       }
       const ports = portsForTarget(options, config, target.configPath);
-      const deps = buildDepsForTarget(config, runId, options, ports);
+      const deps = buildDepsForTarget(config, runId, options, ports, { loaded, shiftId });
       const crewOptions: CrewOptions = {
         ...options.crewOptions,
         nightEnd: new Date(nightEndMs),

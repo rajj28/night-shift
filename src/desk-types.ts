@@ -65,6 +65,20 @@ export interface RestartView {
   stepsAfter: number;
 }
 
+export interface CreditAlertView {
+  ts: string;
+  estimate: number;
+  missingCosts: boolean;
+  currency: string;
+}
+
+export interface CreditOutageView {
+  startedAt: string;
+  recoveredAt: string | null;
+  waitedMs: number;
+  waits: number;
+}
+
 export interface NightView {
   id: string;
   dir: string;
@@ -78,6 +92,10 @@ export interface NightView {
   repos: RepoView[];
   jobs: JobView[];
   restarts: RestartView[];
+  credits: {
+    alerts: CreditAlertView[];
+    outages: CreditOutageView[];
+  };
   /** Finished steps or merges that happened again; null when the log can't prove it either way. */
   repeatedSteps: number | null;
   unreadableLines: number;

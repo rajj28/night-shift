@@ -1,4 +1,5 @@
-import type { JobView, NightView, RepoView } from "./desk-types.ts";
+import { formatRupees } from "./credits.ts";
+import type { CreditAlertView, CreditOutageView, JobView, NightView, RepoView } from "./desk-types.ts";
 import {
   cleanText,
   clock,
@@ -27,7 +28,7 @@ export interface NoteOptions {
 
 export interface Note {
   id: string;
-  kind: "start" | "merged" | "needs-you" | "restart" | "end";
+  kind: "start" | "merged" | "needs-you" | "restart" | "end" | "credits-low" | "credits-out" | "credits-back";
   text: string;
   jobKey?: string;
 }
@@ -170,6 +171,39 @@ function endNote(view: NightView, options: NoteOptions): Note {
   return { id, kind: "end", text: withRef(id, lines) };
 }
 
+function creditsLowNote(view: NightView, alert: CreditAlertView, index: number): Note {
+  const id = `${view.id}/credits/low/${index}`;
+  const lines = [
+    `About ${formatRupees(alert.estimate)} of model credits left (estimate). The crew keeps working. Please top up.`
+  ];
+  if (alert.missingCosts) {
+    lines.push("Some steps have no recorded cost, so the estimate may be too high.");
+  }
+  return { id, kind: "credits-low", text: withRef(id, lines) };
+}
+
+function creditsOutNote(view: NightView, outage: CreditOutageView, index: number): Note {
+  const id = `${view.id}/credits/out/${index}`;
+  return {
+    id,
+    kind: "credits-out",
+    text: withRef(id, [
+      "Model credits ran out. The crew is waiting and carries on by itself after a top-up."
+    ])
+  };
+}
+
+function creditsBackNote(view: NightView, outage: CreditOutageView, index: number): Note {
+  const id = `${view.id}/credits/back/${index}`;
+  return {
+    id,
+    kind: "credits-back",
+    text: withRef(id, [
+      `Model credits are back. The crew waited ${duration(outage.waitedMs)} and is carrying on.`
+    ])
+  };
+}
+
 /** Build the Slack notes for a night, in the order things happened. */
 export function buildNotes(view: NightView, options: NoteOptions = {}): Note[] {
   const middle: { ts: string; order: number; note: Note }[] = [];
@@ -185,6 +219,19 @@ export function buildNotes(view: NightView, options: NoteOptions = {}): Note[] {
   for (const restart of view.restarts) {
     if (restart.stepsAfter <= 0 && !finished) continue;
     middle.push({ ts: restart.backAt, order: order++, note: restartNote(view, restart, options) });
+  }
+  for (let index = 0; index < view.credits.alerts.length; index += 1) {
+    const alert = view.credits.alerts[index];
+    if (alert === undefined) continue;
+    middle.push({ ts: alert.ts, order: order++, note: creditsLowNote(view, alert, index) });
+  }
+  for (let index = 0; index < view.credits.outages.length; index += 1) {
+    const outage = view.credits.outages[index];
+    if (outage === undefined) continue;
+    middle.push({ ts: outage.startedAt, order: order++, note: creditsOutNote(view, outage, index) });
+    if (outage.recoveredAt !== null) {
+      middle.push({ ts: outage.recoveredAt, order: order++, note: creditsBackNote(view, outage, index) });
+    }
   }
   middle.sort((a, b) => {
     const diff = Date.parse(a.ts) - Date.parse(b.ts);

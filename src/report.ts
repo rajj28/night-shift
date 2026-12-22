@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { creditsFromEvents, readCreditsConfig } from "./credits.ts";
 import { openLedger } from "./ledger.ts";
 import { compareStrings } from "./queue.ts";
 import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
@@ -13,6 +14,7 @@ import {
   computeHours,
   computeRunningHours,
   countCrashes,
+  creditNumberLines,
   eventData,
   extractFailures,
   extractMerged,
@@ -41,7 +43,7 @@ import {
   sumUsage
 } from "./story.ts";
 import type { RepeatedWork, StoryContext } from "./story.ts";
-import type { LedgerEvent } from "./types.ts";
+import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 /** Write runs/<runId>/MORNING.md from the run ledger and return its markdown. */
 export function writeMorningReport(runDir: string): string {
@@ -419,6 +421,15 @@ function renderNightWrongLines(nightEvents: NightEvent[], targetEvents: LedgerEv
   return entries.map((entry) => entry.text);
 }
 
+function creditsFromShiftEvents(shiftEvents: ShiftEvent[]): CreditsConfig | null {
+  for (const event of shiftEvents) {
+    if (event.kind !== "shift.started") continue;
+    const credits = readCreditsConfig(eventData(event).credits);
+    if (credits !== null) return credits;
+  }
+  return null;
+}
+
 function buildShiftMorningReport(
   shiftDir: string,
   shiftEvents: ShiftEvent[],
@@ -463,6 +474,7 @@ function buildShiftMorningReport(
   const provenSummary = hasEvents ? provenCount : null;
   const crashes = combined.crashes;
   const allEvents = data.flatMap((entry) => entry.events);
+  const credits = creditsFromShiftEvents(shiftEvents) ?? creditsFromEvents(allEvents);
   const usage = sumUsage(allEvents);
   const runningValues = data
     .map((entry) => computeRunningHours(entry.events))
@@ -515,6 +527,7 @@ function buildShiftMorningReport(
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ...creditNumberLines(credits, allEvents),
     `- Time the crew was running: ${formatHours(runningHours)}`,
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`
@@ -612,6 +625,13 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const waitedMs = firstNumber(data, ["waitedMs"]) ?? 0;
       const minutes = Math.round(waitedMs / 60_000);
       return `${service} is back after ${waits} pause${waits === 1 ? "" : "s"}, about ${minutes} min`;
+    }
+    case "credits.low": {
+      const estimate = firstNumber(data, ["estimate"]);
+      const missing = firstNumber(data, ["missingCosts"]) ?? 0;
+      const amount = estimate === null ? NOT_RECORDED : `${estimate.toFixed(2)} INR`;
+      const note = missing > 0 ? ", some steps have no recorded cost" : "";
+      return `model credits low: about ${amount} left (estimate)${note}`;
     }
     case "scan.started": {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";

@@ -341,4 +341,24 @@ describe("runDesk", () => {
     expect(f.slackState.posts).toHaveLength(3);
     expect(f.slackState.posts.some((post) => post.text.includes("Night shift finished"))).toBe(false);
   });
+
+  it("posts one low-credit warning and one credit outage start and recovery note", async () => {
+    const f = await setup();
+    const events = [
+      { ts: "2026-01-01T22:00:00.000Z", runId: "night-1", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } },
+      { ts: "2026-01-01T22:01:00.000Z", runId: "night-1", agent: "dispatcher", kind: "credits.low", data: { estimate: 4.5, missingCosts: 1, currency: "INR" } },
+      { ts: "2026-01-01T22:02:00.000Z", runId: "night-1", itemId: "item-1", attempt: 1, step: "code", agent: "coder", kind: "service.waiting", data: { service: "credits", waitMs: 300000 } },
+      { ts: "2026-01-01T22:07:00.000Z", runId: "night-1", itemId: "item-1", attempt: 1, step: "code", agent: "coder", kind: "service.recovered", data: { service: "credits", waits: 1, waitedMs: 300000 } },
+      { ts: "2026-01-01T22:08:00.000Z", runId: "night-1", agent: "dispatcher", kind: "crew.stopped", data: { reason: "all done" } }
+    ];
+    writeFileSync(join(f.nightDir, "ledger.jsonl"), `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+    const c = clock();
+    const logs: string[] = [];
+    expect(await runDesk(deskOptions(f, c, logs, { once: true }))).toBe(0);
+    const texts = f.slackState.posts.map((post) => post.text);
+    expect(texts.some((text) => text.includes("About ₹4.50 of model credits left (estimate). The crew keeps working. Please top up."))).toBe(true);
+    expect(texts.some((text) => text.includes("Some steps have no recorded cost"))).toBe(true);
+    expect(texts.some((text) => text.includes("Model credits ran out. The crew is waiting and carries on by itself after a top-up."))).toBe(true);
+    expect(texts.some((text) => text.includes("Model credits are back. The crew waited 5 min and is carrying on."))).toBe(true);
+  });
 });

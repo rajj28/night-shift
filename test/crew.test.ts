@@ -1387,11 +1387,11 @@ describe("createCrew", () => {
         refusals += 1;
         return {
           ok: false,
-          summary: "provider request failed: HTTP 402",
+          summary: "provider request failed: HTTP 503",
           changedFiles: [],
           serviceProblem: true,
           service: "tirion",
-          reason: "provider request failed: HTTP 402"
+          reason: "provider request failed: HTTP 503"
         };
       }
       return undefined;
@@ -1490,11 +1490,11 @@ describe("createCrew", () => {
       if (calls <= 5) {
         return {
           ok: false,
-          summary: "provider request failed: HTTP 402",
+          summary: "provider request failed: HTTP 503",
           changedFiles: [],
           serviceProblem: true,
           service: "tirion",
-          reason: "provider request failed: HTTP 402"
+          reason: "provider request failed: HTTP 503"
         };
       }
       return undefined;
@@ -3449,5 +3449,213 @@ describe("createCrew", () => {
     const keys = finished.map((event) => `${event.itemId}:${event.attempt}:${event.step}`);
     expect(new Set(keys).size).toBe(keys.length);
     expect(h.queue.list().filter((item) => item.id === "reported-bug-3829")).toHaveLength(1);
+  });
+});
+
+describe("credit guard", () => {
+  const itemId = "javascript-s7773-src-lib-a-js";
+
+  function creditResult() {
+    return {
+      ok: false,
+      summary: "provider request failed: HTTP 402 Payment Required: Insufficient credits",
+      changedFiles: [],
+      serviceProblem: true,
+      service: "tirion",
+      reason: "provider request failed: HTTP 402 Payment Required: Insufficient credits",
+      creditProblem: true
+    };
+  }
+
+  it("writes one credits.low event when the estimate reaches alertAt and not again after a restart", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.deps.credits = { balance: 0.02, readAt: "2026-01-01T00:00:00.000Z", alertAt: 0.015, currency: "INR" };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    const alerts = h.ledger.read().filter((event) => event.kind === "credits.low");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.data).toMatchObject({ estimate: 0.01, missingCosts: 0, currency: "INR" });
+    await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    expect(h.ledger.read().filter((event) => event.kind === "credits.low")).toHaveLength(1);
+  });
+
+  it("waits five minutes on a credit refusal in the Coder and retries the same try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let refusals = 0;
+    h.coder.resultFor = () => {
+      if (refusals < 2) {
+        refusals += 1;
+        return creditResult();
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.coder.calls).toHaveLength(3);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(2);
+    expect(waits.every((event) => event.data?.service === "credits")).toBe(true);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([300000, 300000]);
+    const recovered = h.ledger.read().filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({ service: "credits", waits: 2, waitedMs: 600000 });
+  });
+
+  it("waits five minutes on a credit refusal in the Investigator and retries the same try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    let refusals = 0;
+    h.investigator.resultFor = () => {
+      if (refusals < 1) {
+        refusals += 1;
+        return {
+          ok: false,
+          reason: "HTTP 402 Payment Required: Insufficient credits",
+          creditProblem: true,
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 5
+        };
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.investigator.calls).toHaveLength(2);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("credits");
+    expect(waits[0]?.data?.waitMs).toBe(300000);
+    const recovered = h.ledger.read().filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({ service: "credits", waits: 1, waitedMs: 300000 });
+  });
+
+  it("recovers mid-item on the same try number after a credit refusal", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let testRuns = 0;
+    h.workspace.onRun = (_item, command) => {
+      if (command !== "npm test") return;
+      testRuns += 1;
+      h.workspace.runResult =
+        testRuns === 1
+          ? { exitCode: 1, stdout: "", stderr: "test failed", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    };
+    let refused = false;
+    h.coder.resultFor = (request) => {
+      if (request.attempt === 2 && !refused) {
+        refused = true;
+        return creditResult();
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.attempts).toBe(2);
+    expect(h.coder.calls).toHaveLength(3);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toMatchObject({ attempt: 2, step: "code" });
+    expect(waits[0]?.data?.service).toBe("credits");
+  });
+
+  it("resumes the same try after a restart while waiting for credits", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let refusals = 0;
+    h.coder.resultFor = () => {
+      if (refusals < 1) {
+        refusals += 1;
+        return creditResult();
+      }
+      return undefined;
+    };
+    let chunks = 0;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (h.ledger.read().some((event) => event.kind === "service.waiting" && event.data?.service === "credits")) {
+        chunks += 1;
+        if (chunks >= 300) throw new Error("killed while waiting");
+      }
+    };
+    await expect(createCrew(h.deps, { ...crewOptions(h, 1), sleep }).run(h.runId)).rejects.toThrow(/killed while waiting/);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.ledger.read().filter((event) => event.kind === "service.waiting")).toHaveLength(1);
+    const result = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.coder.calls).toHaveLength(2);
+    const recovered = h.ledger.read().filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({ service: "credits", waits: 1, waitedMs: 300000 });
+  });
+
+  it("stops cleanly at the end of the night while waiting for credits", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.coder.resultFor = () => creditResult();
+    const nightEnd = new Date(h.now().getTime() + 120_000);
+    const result = await createCrew(h.deps, { ...crewOptions(h, 1), nightEnd }).run(h.runId);
+    expect(result.stopped).toBe(false);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.queue.get(itemId)?.status).toBe("active");
+    expect(h.ledger.read().some((event) => event.kind === "item.needs-you")).toBe(false);
+    expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "code")).toBe(false);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("credits");
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("- Time lost waiting for credits: 2 min");
+  });
+
+  it("keeps today's handling for 401 and 429", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    h.coder.resultFor = () => {
+      if (failures < 1) {
+        failures += 1;
+        return {
+          ok: false,
+          summary: "HTTP 401 Unauthorized",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 401 Unauthorized"
+        };
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("tirion");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+
+    const h2 = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures2 = 0;
+    h2.coder.resultFor = () => {
+      if (failures2 < 1) {
+        failures2 += 1;
+        return {
+          ok: false,
+          summary: "HTTP 429 Too Many Requests",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 429 Too Many Requests"
+        };
+      }
+      return undefined;
+    };
+    const result2 = await createCrew(h2.deps, crewOptions(h2, 1)).run(h2.runId);
+    expect(result2.merged).toEqual([itemId]);
+    const waits2 = h2.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits2).toHaveLength(1);
+    expect(waits2[0]?.data?.service).toBe("tirion");
+    expect(waits2[0]?.data?.waitMs).toBe(30000);
   });
 });

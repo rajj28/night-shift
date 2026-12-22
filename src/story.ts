@@ -1,7 +1,9 @@
 import { basename } from "node:path";
+import { creditWaitMs, creditsFromEvents, estimateCredits } from "./credits.ts";
 import { collectBugsProven } from "./proof.ts";
 import { isInfrastructureProblem, lessonKey } from "./lessons.ts";
-import type { LedgerEvent } from "./types.ts";
+import { formatDuration } from "./night-log.ts";
+import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 export const NOT_RECORDED = "not recorded";
 
@@ -318,6 +320,8 @@ export function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
       existing.totalMs += Math.max(0, waitMs);
     }
   }
+  const credits = waits.get("credits");
+  if (credits !== undefined) credits.totalMs = creditWaitMs(events);
   return [...waits.values()].sort((a, b) => a.service.localeCompare(b.service));
 }
 
@@ -1038,6 +1042,23 @@ export function renderLessonEntries(events: LedgerEvent[]): string[] {
   return renderLessonEntriesFor([events]);
 }
 
+export function creditNumberLines(credits: CreditsConfig | null, events: LedgerEvent[]): string[] {
+  const waitMs = creditWaitMs(events);
+  const waitLine =
+    events.length === 0
+      ? `- Time lost waiting for credits: ${NOT_RECORDED}`
+      : `- Time lost waiting for credits: ${formatDuration(waitMs)}`;
+  if (credits === null) {
+    return [`- Model credits left (estimate): ${NOT_RECORDED}`, waitLine];
+  }
+  const estimate = estimateCredits(credits, [events]);
+  const missing = estimate.missingCosts > 0 ? " (some steps have no recorded cost)" : "";
+  return [
+    `- Model credits left (estimate): ${estimate.estimate.toFixed(2)} INR${missing}`,
+    waitLine
+  ];
+}
+
 export function renderNumberLines(events: LedgerEvent[]): string[] {
   const hasEvents = events.length > 0;
   const mergedCount = hasEvents ? extractMerged(events).length : null;
@@ -1049,6 +1070,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
   const usage = sumUsage(events);
   const sonar = extractSonar(events);
   const repeated = extractRepeated(events);
+  const credits = creditsFromEvents(events);
   const lines = [
     `- Merged: ${formatCount(mergedCount)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
@@ -1057,6 +1079,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ...creditNumberLines(credits, events),
     `- Time the crew was running: ${formatHours(runningHours)}`,
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runTracked, type TrackedResult } from "./children.ts";
+import { isCreditRefusalText } from "./credits.ts";
 import { briefSection } from "./investigator.ts";
 import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
@@ -70,6 +71,7 @@ export interface TirionServiceProblem {
   service: string;
   reason: string;
   clearOutage: boolean;
+  creditProblem?: boolean;
 }
 
 export interface TirionRunInfo {
@@ -541,7 +543,12 @@ export function classifyTirionServiceProblem(
     if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
       const reason =
         errorText !== "" ? lastErrorLines(errorText) : `Tirion exited with code ${execResult.exitCode}`;
-      return { service: "tirion", reason, clearOutage: true };
+      return {
+        service: "tirion",
+        reason,
+        clearOutage: true,
+        creditProblem: isCreditRefusalText(errorText)
+      };
     }
     if (didWork) return null;
     if (
@@ -556,7 +563,8 @@ export function classifyTirionServiceProblem(
       return {
         service: "tirion",
         reason,
-        clearOutage: isClearOutageText(text) || execResult.exitCode === 75
+        clearOutage: isClearOutageText(text) || execResult.exitCode === 75,
+        creditProblem: isCreditRefusalText(text)
       };
     }
     return null;
@@ -566,10 +574,20 @@ export function classifyTirionServiceProblem(
   if (isRequestLimitText(stderr) || isRequestLimitText(stdout)) return null;
   if (execResult.exitCode === 75) {
     const reason = stderr !== "" ? lastErrorLines(stderr) : "Tirion exited with code 75";
-    return { service: "tirion", reason, clearOutage: true };
+    return {
+      service: "tirion",
+      reason,
+      clearOutage: true,
+      creditProblem: isCreditRefusalText(stderr)
+    };
   }
   if (isProviderRefusal(stderr)) {
-    return { service: "tirion", reason: lastErrorLines(stderr), clearOutage: true };
+    return {
+      service: "tirion",
+      reason: lastErrorLines(stderr),
+      clearOutage: true,
+      creditProblem: isCreditRefusalText(stderr)
+    };
   }
   if (didWork) return null;
   if (
@@ -586,7 +604,8 @@ export function classifyTirionServiceProblem(
     return {
       service: "tirion",
       reason: lastErrorLines(message),
-      clearOutage: isClearOutageText(message)
+      clearOutage: isClearOutageText(message),
+      creditProblem: isCreditRefusalText(message)
     };
   }
   return null;
@@ -604,7 +623,8 @@ function withServiceProblem(
     service: problem.service,
     reason: problem.reason,
     clearOutage: problem.clearOutage,
-    workedSeconds
+    workedSeconds,
+    ...(problem.creditProblem === true ? { creditProblem: true } : {})
   };
 }
 

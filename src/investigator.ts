@@ -20,6 +20,7 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { readSecret } from "./config.ts";
+import { isCreditRefusalError } from "./credits.ts";
 import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
 import { compareStrings, REPORTED_BUG_RULE } from "./queue.ts";
 import type {
@@ -786,6 +787,7 @@ export interface InvestigatorStepMeta {
 export interface InvestigatorStepOutcome {
   brief?: InvestigationBrief;
   usage?: TokenUsage;
+  creditProblem?: boolean;
   meta: InvestigatorStepMeta;
 }
 
@@ -828,9 +830,12 @@ export async function runInvestigatorStep(
     const outcome: InvestigatorStepOutcome = { meta };
     if (brief !== undefined) outcome.brief = brief;
     if (result.usage !== undefined) outcome.usage = result.usage;
+    if (result.creditProblem === true) outcome.creditProblem = true;
     return outcome;
   } catch (error) {
-    return plainInvestigatorOutcome(started, errorMessage(error));
+    const outcome = plainInvestigatorOutcome(started, errorMessage(error));
+    if (isCreditRefusalError(error)) outcome.creditProblem = true;
+    return outcome;
   }
 }
 
@@ -965,6 +970,7 @@ async function investigate(
     return {
       ok: false,
       reason: cleanReason(errorMessage(error), key),
+      ...(isCreditRefusalError(error) ? { creditProblem: true } : {}),
       modelCalls: state.calls,
       toolCalls: state.toolCalls,
       durationMs: Date.now() - started,

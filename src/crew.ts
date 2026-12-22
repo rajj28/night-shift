@@ -26,6 +26,12 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
+import {
+  CREDIT_WAIT_MS,
+  estimateCredits,
+  hasCreditAlert,
+  isCreditRefusalText
+} from "./credits.ts";
 import { checkDiff } from "./guard.ts";
 import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
@@ -51,6 +57,7 @@ import type {
   Crew,
   CrewDeps,
   CrewResult,
+  CreditsConfig,
   Item,
   Ledger,
   LedgerEvent,
@@ -395,6 +402,67 @@ function openOutage(events: LedgerEvent[]): OpenOutage | null {
   }
   if (waits === 0) return null;
   return { service: service === "" ? "unknown" : service, waits, waitedMs };
+}
+
+function creditLedgersFor(deps: CrewDeps): LedgerEvent[][] {
+  if (deps.creditLedgers !== undefined) return deps.creditLedgers();
+  return [deps.ledger.read()];
+}
+
+function checkCreditAlert(deps: CrewDeps, runId: string): void {
+  const credits: CreditsConfig | undefined = deps.credits;
+  if (credits === undefined) return;
+  const ledgers = creditLedgersFor(deps);
+  if (hasCreditAlert(ledgers)) return;
+  const estimate = estimateCredits(credits, ledgers);
+  if (estimate.estimate > credits.alertAt) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "credits.low",
+    data: {
+      balance: credits.balance,
+      readAt: credits.readAt,
+      alertAt: credits.alertAt,
+      currency: credits.currency,
+      spent: estimate.spent,
+      estimate: estimate.estimate,
+      missingCosts: estimate.missingCosts
+    }
+  });
+}
+
+function openCreditOutage(events: LedgerEvent[]): { waits: number; waitedMs: number } | null {
+  let waits = 0;
+  let waitedMs = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (event.kind === "service.recovered" && stringField(data, "service") === "credits") {
+      return null;
+    }
+    if (event.kind === "service.waiting" && stringField(data, "service") === "credits") {
+      waits += 1;
+      const waitMs = typeof data.waitMs === "number" && Number.isFinite(data.waitMs) ? data.waitMs : 0;
+      waitedMs += Math.max(0, waitMs);
+    }
+  }
+  return waits > 0 ? { waits, waitedMs } : null;
+}
+
+function closeCreditOutageIfOpen(deps: CrewDeps, runId: string, step: StepName): void {
+  const open = openCreditOutage(deps.ledger.read());
+  if (open === null) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: STEP_AGENTS[step],
+    kind: "service.recovered",
+    step,
+    data: { service: "credits", waits: open.waits, waitedMs: open.waitedMs }
+  });
 }
 
 function serviceWaitDelayMs(
@@ -1536,6 +1604,7 @@ function handleWorkflowEvent(
         step,
         data
       });
+      checkCreditAlert(ctx.deps, ctx.runId);
       if (data.ok === true && step === "investigate") {
         logHandoff(ctx.deps, ctx.runId, "investigator", "coder", ctx.item.id, ctx.attempt, {
           step
@@ -1642,6 +1711,11 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
     const result: StepResult = { ok: true, issueKeys: [], lessons };
     if (deps.investigator !== undefined) {
       const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+      if (outcome.creditProblem === true) {
+        const extra: Record<string, unknown> = { creditProblem: true };
+        if (outcome.usage !== undefined) extra.usage = outcome.usage;
+        return serviceResult("credits", outcome.meta.reason ?? "model credits ran out", extra);
+      }
       if (outcome.brief !== undefined) result.brief = outcome.brief;
       if (outcome.usage !== undefined) result.usage = outcome.usage;
       result.investigator = outcome.meta;
@@ -1674,6 +1748,11 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
   const result: StepResult = { ok: true, issueKeys: openKeys, lessons };
   if (deps.investigator !== undefined) {
     const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+    if (outcome.creditProblem === true) {
+      const extra: Record<string, unknown> = { creditProblem: true };
+      if (outcome.usage !== undefined) extra.usage = outcome.usage;
+      return serviceResult("credits", outcome.meta.reason ?? "model credits ran out", extra);
+    }
     if (outcome.brief !== undefined) result.brief = outcome.brief;
     if (outcome.usage !== undefined) result.usage = outcome.usage;
     result.investigator = outcome.meta;
@@ -1711,6 +1790,7 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     if (typeof details.workedSeconds === "number" && Number.isFinite(details.workedSeconds)) {
       extra.workedSeconds = details.workedSeconds;
     }
+    if (result.creditProblem === true) extra.creditProblem = true;
     if (result.usage !== undefined) extra.usage = result.usage;
     return serviceResult(result.service ?? "tirion", result.reason ?? result.summary, extra);
   }
@@ -2409,6 +2489,7 @@ type StepOutcome =
       clearOutage?: boolean;
       workedSeconds?: number;
       usage?: TokenUsage;
+      creditProblem?: boolean;
     };
 
 async function handleStepOutcome(
@@ -2419,6 +2500,18 @@ async function handleStepOutcome(
   content: Record<string, unknown>,
   lessons: LessonsPort
 ): Promise<StepOutcome> {
+  if (content.creditProblem === true) {
+    const reason = stringField(content, "reason") ?? firstFinding(content) ?? "model credits ran out";
+    const usage = isRecord(content.usage) ? (content.usage as unknown as TokenUsage) : undefined;
+    return {
+      kind: "service",
+      service: "credits",
+      reason,
+      step,
+      creditProblem: true,
+      ...(usage !== undefined ? { usage } : {})
+    };
+  }
   if (content.serviceProblem === true) {
     const recorded = finishedResult(deps.ledger, item.id, item.attempts, step);
     if (recorded !== null && recorded.ok === false) content = recorded;
@@ -2427,6 +2520,20 @@ async function handleStepOutcome(
     const service = stringField(content, "service") ?? "unknown";
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
     const usage = isRecord(content.usage) ? (content.usage as unknown as TokenUsage) : undefined;
+    const creditProblem =
+      (service === "tirion" || service === "investigator" || service === "credits") &&
+      isCreditRefusalText(reason);
+    if (creditProblem) {
+      return {
+        kind: "service",
+        service: "credits",
+        reason,
+        step,
+        creditProblem: true,
+        ...(usage !== undefined ? { usage } : {})
+      };
+    }
+    closeCreditOutageIfOpen(deps, runId, step);
     if (content.missingCheck === true) {
       const prior = deps.ledger
         .read()
@@ -2484,6 +2591,7 @@ async function handleStepOutcome(
           step: "code",
           data: failedData
         });
+        checkCreditAlert(deps, runId);
       }
       content = {
         ...content,
@@ -2628,12 +2736,16 @@ async function processItem(
     if (outcome.kind === "done") return outcome.outcome;
     if (outcome.kind === "service") {
       rmSync(checkpointFileFor(deps.config, runId, current.id, attempt), { force: true });
-      const waitMs = serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
+      const waitMs =
+        outcome.creditProblem === true
+          ? CREDIT_WAIT_MS
+          : serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
       const waitData: Record<string, unknown> = {
         service: outcome.service,
         reason: shortReason(outcome.reason),
         waitMs
       };
+      if (outcome.creditProblem === true) waitData.creditProblem = true;
       if (outcome.missingCheck === true) waitData.missingCheck = true;
       if (outcome.clearOutage !== undefined) waitData.clearOutage = outcome.clearOutage;
       if (outcome.workedSeconds !== undefined) waitData.workedSeconds = outcome.workedSeconds;
@@ -2756,6 +2868,7 @@ async function logCrewStart(
     sonarSources: deps.config.sonar.sources ?? "src"
   };
   if (deps.config.proof !== undefined) data.repo = deps.config.target.repo;
+  if (deps.credits !== undefined) data.credits = deps.credits;
   if (counts.allowed !== undefined) {
     data.sonarBefore = counts.allowed;
     data.sonarIssues = counts.allowed;
@@ -2913,6 +3026,7 @@ async function runNight(
   await prepareTargetWithRetry(deps, runId, options, nightEnd, nightNow, now);
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
+  checkCreditAlert(deps, runId);
   for (const item of deps.queue.list()) {
     if (item.status === "queued" || item.status === "active") {
       await reconcileTerminalItem(deps, item);
