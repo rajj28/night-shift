@@ -468,10 +468,10 @@ describe("checkDiff", () => {
       `const x = 1;${'\u0000'.repeat(50_000)}`
     ];
     for (const line of cases) {
-      const started = Date.now();
+      const started = performance.now();
       const result = checkDiff(diffFor("lib/foo.js", [line]), item(), limits());
       expect(result.ok).toBe(false);
-      expect(Date.now() - started).toBeLessThan(200);
+      expect(performance.now() - started).toBeLessThan(200);
     }
   });
 });

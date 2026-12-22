@@ -750,10 +750,10 @@ describe("createWorkspace", () => {
     const ws = await workspace.prepare(item);
     const gitDir = gitSync(ws.path, ["rev-parse", "--absolute-git-dir"]).trim();
     writeFileSync(join(ws.path, ".git"), `gitdir:${" ".repeat(50_000)}${gitDir}\n`);
-    const started = Date.now();
+    const started = performance.now();
     const diff = await workspace.diff(item);
     expect(diff.trim()).toBe("");
-    expect(Date.now() - started).toBeLessThan(2000);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 
   it("runs the baseline on the base commit, links node_modules and removes only its worktree", async () => {

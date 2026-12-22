@@ -1597,8 +1597,8 @@ describe("satisfiesComparator", () => {
 
   it("handles a 50,000-character hostile input quickly", () => {
     const hostile = `>=${' '.repeat(50_000)}x\ny`;
-    const started = Date.now();
+    const started = performance.now();
     expect(satisfiesComparator(version, hostile)).toBe(false);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

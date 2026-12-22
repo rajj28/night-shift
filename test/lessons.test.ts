@@ -497,8 +497,8 @@ describe("createLessons", () => {
     expect(isInfrastructureProblem("gate", "status code 503")).toBe(true);
     expect(isInfrastructureProblem("gate", "status 500")).toBe(false);
     const hostile = `status${" ".repeat(50_000)}x`;
-    const started = Date.now();
+    const started = performance.now();
     expect(isInfrastructureProblem("gate", hostile)).toBe(false);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

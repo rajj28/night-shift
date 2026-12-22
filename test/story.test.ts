@@ -780,9 +780,9 @@ describe("endWithPeriod", () => {
       }),
       event({ agent: "dispatcher", kind: "crew.stopped" })
     ];
-    const started = Date.now();
+    const started = performance.now();
     const markdown = buildMorningReport(events, "run-1");
     expect(markdown).toContain("failed");
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
