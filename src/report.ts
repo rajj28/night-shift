@@ -399,6 +399,10 @@ function describeLedgerEvent(event: LedgerEvent): string {
       return "crew started";
     case "crew.resumed":
       return "crew resumed after a restart";
+    case "crew.start-failed": {
+      const reason = firstString(data, ["reason", "error"]);
+      return reason === null ? "crew failed to start" : `crew failed to start: ${reason}`;
+    }
     case "crew.stopped": {
       const reason = firstString(data, ["reason", "error"]);
       return reason === null ? "crew stopped" : `crew stopped: ${reason}`;

@@ -397,6 +397,67 @@ describe("loadConfig", () => {
     expect(() => loadConfig(writeConfig(dir, noHint))).toThrow(/proof.hint/);
   });
 
+  it("loads the optional investigator section with defaults", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    config.investigator = { baseUrl: "https://api.example.com" };
+    const loaded = loadConfig(writeConfig(dir, config));
+    expect(loaded.investigator).toEqual({
+      baseUrl: "https://api.example.com",
+      maxModelCalls: 6,
+      timeoutMs: 60000
+    });
+  });
+
+  it("accepts custom investigator limits", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    config.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 2, timeoutMs: 1 };
+    const loaded = loadConfig(writeConfig(dir, config));
+    expect(loaded.investigator).toEqual({
+      baseUrl: "https://api.example.com",
+      maxModelCalls: 2,
+      timeoutMs: 1
+    });
+  });
+
+  it("leaves investigator absent when the section is missing", () => {
+    const dir = tempDir();
+    const loaded = loadConfig(writeConfig(dir, validConfig()));
+    expect(loaded.investigator).toBeUndefined();
+  });
+
+  it("rejects invalid investigator settings", () => {
+    const dir = tempDir();
+    const http = validConfig();
+    http.investigator = { baseUrl: "http://api.example.com" };
+    expect(() => loadConfig(writeConfig(dir, http))).toThrow(/investigator.baseUrl/);
+
+    const tooMany = validConfig();
+    tooMany.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 7 };
+    expect(() => loadConfig(writeConfig(dir, tooMany))).toThrow(/investigator.maxModelCalls/);
+
+    const tooFew = validConfig();
+    tooFew.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 1 };
+    expect(() => loadConfig(writeConfig(dir, tooFew))).toThrow(/investigator.maxModelCalls/);
+
+    const fractional = validConfig();
+    fractional.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 2.5 };
+    expect(() => loadConfig(writeConfig(dir, fractional))).toThrow(/investigator.maxModelCalls/);
+
+    const tooLong = validConfig();
+    tooLong.investigator = { baseUrl: "https://api.example.com", timeoutMs: 60001 };
+    expect(() => loadConfig(writeConfig(dir, tooLong))).toThrow(/investigator.timeoutMs/);
+
+    const tooShort = validConfig();
+    tooShort.investigator = { baseUrl: "https://api.example.com", timeoutMs: 0 };
+    expect(() => loadConfig(writeConfig(dir, tooShort))).toThrow(/investigator.timeoutMs/);
+
+    const missingBase = validConfig();
+    missingBase.investigator = { maxModelCalls: 3 };
+    expect(() => loadConfig(writeConfig(dir, missingBase))).toThrow(/investigator.baseUrl/);
+  });
+
   it("reports invalid JSON with the file path", () => {
     const dir = tempDir();
     const path = join(dir, "broken.json");

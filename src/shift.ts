@@ -1,10 +1,12 @@
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { reapOrphans, recordChildrenIn, runTracked } from "./children.ts";
 import { loadConfig, readSecret } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
+import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
+import { acquireStateLock, type StateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
 import { writeShiftReport } from "./report.ts";
 import { createScan } from "./scan.ts";
@@ -18,6 +20,7 @@ import type {
   CrewDeps,
   CrewResult,
   ForgePort,
+  InvestigatorPort,
   LedgerEvent,
   ScanPort,
   SonarPort,
@@ -49,6 +52,7 @@ export interface ShiftPorts {
   forge?: ForgePort;
   workspace?: WorkspacePort;
   coder?: CoderPort;
+  investigator?: InvestigatorPort;
   scan?: ScanPort;
 }
 
@@ -154,13 +158,6 @@ export interface CheckOptions {
   nodeVersion?: string;
   tirionBin?: string;
   tirionArgs?: string[];
-}
-
-interface ExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
 }
 
 const RETRY_MIN_REMAINING_MS = 20 * 60 * 1000;
@@ -363,7 +360,7 @@ function redactText(text: string, secrets: string[], maxLength = 500): string {
 
 function secretsFromEnv(): string[] {
   const secrets: string[] = [];
-  for (const name of ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE"]) {
+  for (const name of ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE", "SARVAM_KEY_FILE"]) {
     try {
       secrets.push(readSecret(name));
     } catch {
@@ -371,31 +368,6 @@ function secretsFromEnv(): string[] {
     }
   }
   return secrets;
-}
-
-function runFile(file: string, args: string[], cwd: string, timeoutMs: number): Promise<ExecResult> {
-  return new Promise((resolveResult) => {
-    execFile(
-      file,
-      args,
-      { cwd, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 10 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error === null) {
-          resolveResult({ exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false });
-          return;
-        }
-        const killed = (error as { killed?: boolean }).killed === true;
-        const code = (error as { code?: unknown }).code;
-        const exitCode = typeof code === "number" ? code : 1;
-        resolveResult({
-          exitCode,
-          stdout: String(stdout),
-          stderr: String(stderr) || error.message,
-          timedOut: killed
-        });
-      }
-    );
-  });
 }
 
 function parseOrigin(url: string): { owner: string; repo: string } | null {
@@ -437,8 +409,14 @@ function buildDepsForTarget(
     ports.workspace ??
     createWorkspace(config, { repoDir: resolve(process.cwd(), config.paths.targetDir) });
   const coder = ports.coder ?? createTirionCoder(config);
+  const investigator =
+    ports.investigator ??
+    (config.investigator !== undefined && ports.coder === undefined
+      ? createOmegaInvestigator(config)
+      : undefined);
   const scan = ports.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
+  if (investigator !== undefined) deps.investigator = investigator;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }
@@ -492,6 +470,29 @@ function targetEntries(loaded: LoadedShiftConfig, shiftId: string): Record<strin
 /** Run every target of the shift in order, resuming an interrupted shift. */
 export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult> {
   const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
+  const locks: StateLock[] = [];
+  try {
+    for (const target of loaded.targets) {
+      locks.push(acquireStateLock(resolve(process.cwd(), target.config.paths.stateDir)));
+    }
+    for (const target of loaded.targets) {
+      const stateDir = resolve(process.cwd(), target.config.paths.stateDir);
+      const reaped = await reapOrphans(stateDir);
+      if (reaped.killed > 0) {
+        console.error(`Reaped ${reaped.killed} orphan process group(s) in ${stateDir}`);
+      }
+    }
+    return await runShiftLocked(loaded, options);
+  } finally {
+    recordChildrenIn(null);
+    for (const lock of locks) lock.release();
+  }
+}
+
+async function runShiftLocked(
+  loaded: LoadedShiftConfig,
+  options: ShiftOptions
+): Promise<ShiftResult> {
   const now = options.now ?? (() => new Date());
   const shiftId = resolveShiftIdForRun(loaded, options, now());
   const shiftDir = shiftDirFor(loaded, shiftId);
@@ -607,6 +608,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
       whenEmpty: isLast ? "wait" : "finish"
     };
     const crew = createCrew(deps, crewOptions);
+    recordChildrenIn(resolve(process.cwd(), config.paths.stateDir));
     try {
       const result: CrewResult = resumeTarget ? await crew.resume(runId) : await crew.run(runId);
       appendShiftEvent(shiftDir, {
@@ -699,6 +701,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
         whenEmpty: isLast ? "wait" : "finish"
       };
       const crew = createCrew(deps, crewOptions);
+      recordChildrenIn(resolve(process.cwd(), config.paths.stateDir));
       try {
         const result: CrewResult = await crew.resume(runId);
         appendShiftEvent(shiftDir, {
@@ -825,6 +828,7 @@ export function shiftStatus(options: ShiftStatusOptions = {}): ShiftStatus {
         (event) =>
           event.kind === "crew.started" ||
           event.kind === "crew.resumed" ||
+          event.kind === "crew.start-failed" ||
           event.kind === "crew.stopped"
       );
     const stopped = lastCrew !== undefined && lastCrew.kind === "crew.stopped";
@@ -994,7 +998,10 @@ async function checkClone(
   if (!existsSync(join(targetDir, ".git"))) {
     return checkResult(repo, "clone", false, `not a git clone at ${targetDir}`);
   }
-  const result = await runFile("git", ["-C", targetDir, "remote", "get-url", "origin"], targetDir, 30_000);
+  const result = await runTracked("git", ["-C", targetDir, "remote", "get-url", "origin"], {
+    cwd: targetDir,
+    timeoutMs: 30_000
+  });
   if (result.exitCode !== 0) {
     return checkResult(
       repo,
@@ -1026,7 +1033,10 @@ async function checkClean(repo: string, targetDir: string, secrets: string[]): P
   if (!existsSync(targetDir)) {
     return checkResult(repo, "clean", false, "clone not found");
   }
-  const result = await runFile("git", ["-C", targetDir, "status", "--porcelain"], targetDir, 30_000);
+  const result = await runTracked("git", ["-C", targetDir, "status", "--porcelain"], {
+    cwd: targetDir,
+    timeoutMs: 30_000
+  });
   if (result.exitCode !== 0) {
     return checkResult(
       repo,
@@ -1211,7 +1221,7 @@ async function checkTirion(
 ): Promise<CheckResult> {
   const bin = tirionBin ?? "tirion";
   const args = tirionArgs ?? ["--version"];
-  const result = await runFile(bin, args, process.cwd(), 10_000);
+  const result = await runTracked(bin, args, { cwd: process.cwd(), timeoutMs: 10_000 });
   if (result.exitCode === 0) return checkResult("all", "tirion", true, `${bin} runs`);
   const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
   return checkResult("all", "tirion", false, `${bin} failed: ${redactText(detail, secrets, 200)}`);
@@ -1228,17 +1238,23 @@ export async function checkShift(options: CheckOptions = {}): Promise<CheckSumma
   const sonarToken = options.sonarToken ?? readSecretOrNull("SONAR_TOKEN_FILE");
   const nodeVersion = options.nodeVersion ?? process.versions.node;
   const results: CheckResult[] = [];
-  for (const target of loaded.targets) {
-    const config = target.config;
-    const repo = config.target.repo;
-    const targetDir = resolve(process.cwd(), config.paths.targetDir);
-    results.push(await checkClone(repo, targetDir, config, secrets));
-    results.push(await checkClean(repo, targetDir, secrets));
-    results.push(checkNode(repo, targetDir, nodeVersion));
-    results.push(checkNodeModules(repo, targetDir));
-    results.push(await checkGithubPush(repo, config, githubToken, fetchFn, secrets));
-    results.push(await checkSonarProject(repo, config, sonarToken, fetchFn, secrets));
+  try {
+    for (const target of loaded.targets) {
+      const config = target.config;
+      const repo = config.target.repo;
+      const targetDir = resolve(process.cwd(), config.paths.targetDir);
+      recordChildrenIn(resolve(process.cwd(), config.paths.stateDir));
+      results.push(await checkClone(repo, targetDir, config, secrets));
+      results.push(await checkClean(repo, targetDir, secrets));
+      results.push(checkNode(repo, targetDir, nodeVersion));
+      results.push(checkNodeModules(repo, targetDir));
+      results.push(await checkGithubPush(repo, config, githubToken, fetchFn, secrets));
+      results.push(await checkSonarProject(repo, config, sonarToken, fetchFn, secrets));
+    }
+    recordChildrenIn(null);
+    results.push(await checkTirion(options.tirionBin, options.tirionArgs, secrets));
+  } finally {
+    recordChildrenIn(null);
   }
-  results.push(await checkTirion(options.tirionBin, options.tirionArgs, secrets));
   return { results, ok: results.every((result) => result.ok) };
 }

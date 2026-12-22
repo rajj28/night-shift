@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { status } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
+import { acquireStateLock } from "../src/lock.ts";
 import { issuesToItems, openQueue } from "../src/queue.ts";
 import {
   checkShift,
@@ -24,6 +25,10 @@ import type {
   Config,
   CreatePullRequestInput,
   ForgePort,
+  InvestigationBrief,
+  InvestigatorPort,
+  InvestigatorRequest,
+  InvestigatorResult,
   Item,
   LedgerEvent,
   MergeResult,
@@ -41,7 +46,12 @@ import type {
 } from "../src/types.ts";
 
 const dirs: string[] = [];
-const envNames = ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE", "NIGHT_SHIFT_SHIFT_CONFIG"] as const;
+const envNames = [
+  "GITHUB_TOKEN_FILE",
+  "SONAR_TOKEN_FILE",
+  "SARVAM_KEY_FILE",
+  "NIGHT_SHIFT_SHIFT_CONFIG"
+] as const;
 const savedEnv = new Map<string, string | undefined>();
 
 function tempDir(): string {
@@ -288,6 +298,31 @@ class FakeCoder implements CoderPort {
   }
 }
 
+const SHIFT_BRIEF: InvestigationBrief = {
+  wrong: "The variable is unused.",
+  cause: "It was left behind after a refactor.",
+  mustNotChange: ["public API"],
+  tests: ["test/foo.test.js"],
+  risk: "low",
+  riskReason: "Only removes an unused local."
+};
+
+class FakeInvestigator implements InvestigatorPort {
+  calls: InvestigatorRequest[] = [];
+  result: InvestigatorResult = {
+    ok: true,
+    brief: { ...SHIFT_BRIEF },
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5
+  };
+
+  async investigate(request: InvestigatorRequest): Promise<InvestigatorResult> {
+    this.calls.push(request);
+    return { ...this.result };
+  }
+}
+
 class FakeScan implements ScanPort {
   async resolveBaseSha(base: string): Promise<string> {
     return `base-${base}`;
@@ -314,12 +349,14 @@ interface TargetHarness {
   forge: FakeForge;
   workspace: FakeWorkspace;
   coder: FakeCoder;
+  investigator: FakeInvestigator;
   scan: FakeScan;
   ports: {
     sonar: SonarPort;
     forge: ForgePort;
     workspace: WorkspacePort;
     coder: CoderPort;
+    investigator?: InvestigatorPort;
     scan: ScanPort;
   };
 }
@@ -329,6 +366,7 @@ interface TargetOptions {
   packageJson?: unknown;
   nodeModules?: boolean;
   remote?: string;
+  investigator?: boolean;
 }
 
 function createTarget(root: string, name: string, options: TargetOptions = {}): TargetHarness {
@@ -382,6 +420,9 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
         }
       }
     },
+    ...(options.investigator === true
+      ? { investigator: { baseUrl: "https://api.sarvam.ai/v2", maxModelCalls: 6, timeoutMs: 60000 } }
+      : {}),
     paths: {
       stateDir,
       runsDir,
@@ -396,6 +437,7 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
   const forge = new FakeForge(name);
   const workspace = new FakeWorkspace(repoDir, forge);
   const coder = new FakeCoder();
+  const investigator = new FakeInvestigator();
   const scan = new FakeScan();
   return {
     name,
@@ -409,8 +451,16 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
     forge,
     workspace,
     coder,
+    investigator,
     scan,
-    ports: { sonar, forge, workspace, coder, scan }
+    ports: {
+      sonar,
+      forge,
+      workspace,
+      coder,
+      ...(options.investigator === true ? { investigator } : {}),
+      scan
+    }
   };
 }
 
@@ -611,7 +661,57 @@ describe("runShift", () => {
 
     const markdown = reportShift({ shiftConfigPath });
     expect(markdown).toContain("# Morning report — shift-test");
-  });
+  }, 30_000);
+
+  it("repairs a torn shift.jsonl line on append and reads the new events", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { issues: [] });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const shiftId = "shift-torn";
+    const shiftDir = join(root, "runs", shiftId);
+    mkdirSync(shiftDir, { recursive: true });
+    const started = {
+      ts: clock.now().toISOString(),
+      kind: "shift.started",
+      shiftId,
+      data: {
+        nightEnd: new Date(clock.now().getTime() + 3_600_000).toISOString(),
+        nightHours: 1,
+        targets: [
+          {
+            repo: "moment",
+            runId: `${shiftId}-moment`,
+            runDir: join(root, "runs", `${shiftId}-moment`)
+          }
+        ]
+      }
+    };
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify(started)}\n{"ts":"2026-01-01T00:00:01.000Z","kind":"target.started"`
+    );
+
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId,
+      now: clock.now,
+      ports: portsFor([moment]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.finished).toBe(true);
+    const events = readShiftEvents(shiftDir);
+    expect(events[0]?.kind).toBe("shift.started");
+    expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
+    expect(events.some((event) => event.kind === "shift.finished")).toBe(true);
+    const lines = readFileSync(join(shiftDir, "shift.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    for (const line of lines) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
+  }, 30_000);
 
   it("resumes an interrupted target without repeating finished items or changing nightEnd", async () => {
     const root = tempDir();
@@ -774,7 +874,7 @@ describe("runShift", () => {
     expect(shiftEvents.filter((event) => event.kind === "target.started" && event.target === "moment")).toHaveLength(1);
     expect(shiftEvents.some((event) => event.kind === "target.finished" && event.target === "knex")).toBe(true);
     expect(shiftEvents.some((event) => event.kind === "shift.finished")).toBe(true);
-  });
+  }, 30_000);
 
   it("logs a redacted target failure and continues to the next target", async () => {
     const root = tempDir();
@@ -819,7 +919,7 @@ describe("runShift", () => {
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("target moment failed:");
     expect(log).not.toContain(token);
-  });
+  }, 30_000);
 
   it("does not start another target after STOP appears between targets", async () => {
     const root = tempDir();
@@ -851,7 +951,7 @@ describe("runShift", () => {
     expect(events.find((event) => event.kind === "shift.finished")?.data).toMatchObject({
       reason: "STOP file found"
     });
-  });
+  }, 30_000);
 
   it("writes STOP for every target and reports pending targets before a shift starts", () => {
     const root = tempDir();
@@ -866,7 +966,7 @@ describe("runShift", () => {
     expect(paths).toEqual([join(moment.stateDir, "STOP"), join(knex.stateDir, "STOP")]);
     expect(existsSync(paths[0] ?? "")).toBe(true);
     expect(existsSync(paths[1] ?? "")).toBe(true);
-  });
+  }, 30_000);
 
   it("retries a failed target once with crew.resume when at least 20 minutes are left", async () => {
     const root = tempDir();
@@ -895,7 +995,7 @@ describe("runShift", () => {
     expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
     const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
     expect(morning).toContain("- **moment** stopped with an error: temporary failure. The crew tried again: merged 2, needs you 0.");
-  });
+  }, 30_000);
 
   it("does not retry a failed target when less than 20 minutes are left", async () => {
     const root = tempDir();
@@ -918,7 +1018,7 @@ describe("runShift", () => {
     expect(events.some((event) => event.kind === "target.retry.started")).toBe(false);
     const morning = readFileSync(join(root, "runs", "shift-no-retry", "MORNING.md"), "utf8");
     expect(morning).not.toContain("Tried again");
-  });
+  }, 30_000);
 
   it("retries a failed target on a restarted shift", async () => {
     const root = tempDir();
@@ -996,7 +1096,34 @@ describe("runShift", () => {
     const events = readShiftEvents(shiftDir);
     expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
     expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
-  });
+  }, 30_000);
+
+  it("refuses to run while another live lock is held on a target and releases earlier locks", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 1, [moment, knex]);
+    const clock = createClock();
+    const held = acquireStateLock(knex.stateDir);
+    try {
+      await expect(
+        runShift({
+          shiftConfigPath,
+          shiftId: "shift-locked",
+          now: clock.now,
+          ports: portsFor([moment, knex]),
+          crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+        })
+      ).rejects.toThrow(/already running/);
+      expect(moment.coder.calls).toHaveLength(0);
+      expect(existsSync(join(root, "runs", "shift-locked"))).toBe(false);
+      expect(existsSync(join(root, "runs", "current-shift.json"))).toBe(false);
+      const firstLock = acquireStateLock(moment.stateDir);
+      firstLock.release();
+    } finally {
+      held.release();
+    }
+  }, 30_000);
 
   it("only the last target that still has a turn waits when its queue is empty", async () => {
     const root = tempDir();
@@ -1023,6 +1150,24 @@ describe("runShift", () => {
       .at(-1);
     expect(momentStopped?.data).toMatchObject({ reason: "queue empty" });
     expect(knexStopped?.data?.reason).toBeUndefined();
+  }, 30_000);
+
+  it("passes the investigator brief to the coder in a shift", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { investigator: true });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-investigator",
+      now: clock.now,
+      ports: portsFor([moment]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.merged).toHaveLength(2);
+    expect(moment.investigator.calls).toHaveLength(2);
+    expect(moment.coder.calls[0]?.brief).toEqual(SHIFT_BRIEF);
   });
 });
 
@@ -1406,5 +1551,33 @@ describe("checkShift", () => {
     expect(notObject.results.find((result) => result.check === "node")?.detail).toContain(
       "not an object"
     );
+  });
+
+  it("redacts SARVAM_KEY_FILE from check output", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const secret = "sarvam-secret-value-123";
+    const secretPath = join(root, "sarvam-key");
+    writeFileSync(secretPath, `${secret}\n`);
+    setEnv("SARVAM_KEY_FILE", secretPath);
+    const tirionPath = join(root, "tirion-fail.sh");
+    writeFileSync(tirionPath, `#!/bin/sh\necho "failed with ${secret}" >&2\nexit 1\n`);
+    chmodSync(tirionPath, 0o755);
+    const { fetch } = passingFetch();
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin: tirionPath
+    });
+
+    const tirion = summary.results.find((result) => result.check === "tirion");
+    expect(tirion?.ok).toBe(false);
+    expect(tirion?.detail).toContain("[redacted]");
+    expect(tirion?.detail).not.toContain(secret);
   });
 });

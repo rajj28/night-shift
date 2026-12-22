@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -55,5 +55,61 @@ describe("appendLine", () => {
     appendLine(path, "first");
     appendLine(path, "second");
     expect(readFileSync(path, "utf8")).toBe("first\nsecond\n");
+  });
+
+  it("leaves a normal file unchanged before appending", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, '{"a":1}\n');
+    appendLine(path, '{"b":2}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"b":2}\n');
+  });
+
+  it("truncates a half line back to the last newline", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, '{"a":1}\n{"b":');
+    appendLine(path, '{"c":3}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"c":3}\n');
+  });
+
+  it("adds the missing newline when the last line is complete JSON", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, '{"a":1}\n{"b":2}');
+    appendLine(path, '{"c":3}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"b":2}\n{"c":3}\n');
+  });
+
+  it("truncates a file that contains only half a line", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, '{"a":');
+    appendLine(path, '{"b":2}');
+    expect(readFileSync(path, "utf8")).toBe('{"b":2}\n');
+  });
+
+  it("handles NUL bytes in a torn tail", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, Buffer.concat([Buffer.from('{"a":1}\n{"b":'), Buffer.from([0, 0, 0])]));
+    appendLine(path, '{"c":3}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"c":3}\n');
+  });
+
+  it("handles cut UTF-8 in a torn tail", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, Buffer.concat([Buffer.from('{"a":1}\n{"b":"'), Buffer.from([0xc3])]));
+    appendLine(path, '{"c":3}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"c":3}\n');
+  });
+
+  it("finds the last newline when the torn tail is longer than one chunk", () => {
+    const dir = tempDir();
+    const path = join(dir, "events.jsonl");
+    writeFileSync(path, `{"a":1}\n${'x'.repeat(5000)}`);
+    appendLine(path, '{"b":2}');
+    expect(readFileSync(path, "utf8")).toBe('{"a":1}\n{"b":2}\n');
   });
 });

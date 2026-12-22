@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -572,5 +572,52 @@ describe("createScan", () => {
     const scanDir = join(f.target, ".worktrees", ".scan");
     expect(git(scanDir, ["rev-parse", "HEAD"]).trim()).toBe(f.prSha);
     expect(git(scanDir, ["rev-parse", "--abbrev-ref", "HEAD"]).trim()).toBe("HEAD");
+  });
+
+  it("clears a stale index.lock in the scan clone before reusing it", async () => {
+    const f = setupFixture();
+    process.env.SCAN_TEST_LOG = f.logFile;
+    const scan = createScan(f.config, {
+      token: "squ_test_token_1234567890",
+      scannerBin: f.scannerBin,
+      sleep: async () => {}
+    });
+    const input = { sha: f.prSha, prNumber: 7, branch: "b", base: "master" };
+    expect((await scan.scanPullRequest(input)).ok).toBe(true);
+
+    const scanDir = join(f.target, ".worktrees", ".scan");
+    const gitDir = git(scanDir, ["rev-parse", "--absolute-git-dir"]).trim();
+    const indexLock = join(gitDir, "index.lock");
+    writeFileSync(indexLock, "");
+
+    const result = await scan.scanPullRequest(input);
+    expect(result.ok).toBe(true);
+    expect(existsSync(indexLock)).toBe(false);
+  });
+
+  it("deletes leftover temporary clones and renames a complete clone into place", async () => {
+    const f = setupFixture();
+    process.env.SCAN_TEST_LOG = f.logFile;
+    const worktreesDir = join(f.target, ".worktrees");
+    const leftover = join(worktreesDir, ".scan.tmp-old");
+    mkdirSync(leftover, { recursive: true });
+    writeFileSync(join(leftover, "junk"), "junk\n");
+    const scan = createScan(f.config, {
+      token: "squ_test_token_1234567890",
+      scannerBin: f.scannerBin,
+      sleep: async () => {}
+    });
+
+    const result = await scan.scanPullRequest({
+      sha: f.prSha,
+      prNumber: 7,
+      branch: "b",
+      base: "master"
+    });
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(leftover)).toBe(false);
+    expect(existsSync(join(worktreesDir, ".scan", ".git"))).toBe(true);
+    expect(readdirSync(worktreesDir).filter((entry) => entry.startsWith(".scan.tmp-"))).toEqual([]);
   });
 });

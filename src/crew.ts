@@ -27,6 +27,7 @@ import type {
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
+import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
@@ -1456,7 +1457,14 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
     return { ok: false, findings: ["issue no longer exists"], reason: "issue no longer exists" };
   }
   const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
-  return { ok: true, issueKeys: openKeys, lessons };
+  const result: StepResult = { ok: true, issueKeys: openKeys, lessons };
+  if (deps.investigator !== undefined) {
+    const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+    if (outcome.brief !== undefined) result.brief = outcome.brief;
+    if (outcome.usage !== undefined) result.usage = outcome.usage;
+    result.investigator = outcome.meta;
+  }
+  return result;
 }
 
 async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
@@ -1472,12 +1480,15 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   ctx.workspace = workspace;
   const previous = contentOf(input);
   const lessons = stringArrayField(previous, "lessons");
+  const investigate = finishedResult(deps.ledger, item.id, 1, "investigate");
+  const brief = investigate === null ? undefined : validateBrief(investigate.brief);
   const result = await deps.coder.fix({
     item,
     workspace,
     findings,
     attempt,
-    ...(lessons.length > 0 ? { lessons } : {})
+    ...(lessons.length > 0 ? { lessons } : {}),
+    ...(brief !== undefined ? { brief } : {})
   });
   if (result.serviceProblem === true) {
     return serviceResult(result.service ?? "tirion", result.reason ?? result.summary);
@@ -2150,6 +2161,19 @@ async function handleStepOutcome(
     (step === "code" || step === "guard" || step === "test" || step === "gate");
   if (retryable && item.attempts <= deps.config.limits.retries) {
     const nextAttempt = item.attempts + 1;
+    const findings = failureFindings.length > 0 ? failureFindings : [reason];
+    const handoffLogged = deps.ledger
+      .read()
+      .some(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === item.id &&
+          event.to === "coder" &&
+          event.attempt === nextAttempt
+      );
+    if (!handoffLogged) {
+      logHandoff(deps, runId, "gatekeeper", "coder", item.id, nextAttempt, { findings });
+    }
     const updated = updateItem(deps.queue, item.id, {
       status: "active",
       attempts: nextAttempt,
@@ -2161,9 +2185,6 @@ async function handleStepOutcome(
       attempts: nextAttempt,
       reason: undefined
     };
-    logHandoff(deps, runId, "gatekeeper", "coder", nextItem.id, nextAttempt, {
-      findings: failureFindings.length > 0 ? failureFindings : [reason]
-    });
     return { kind: "retry", item: nextItem };
   }
   const failureAgent: AgentName = step === "code" ? "coder" : "gatekeeper";
@@ -2326,6 +2347,7 @@ function isInterrupted(events: LedgerEvent[]): boolean {
       (event) =>
         event.kind === "crew.started" ||
         event.kind === "crew.resumed" ||
+        event.kind === "crew.start-failed" ||
         event.kind === "crew.stopped"
     );
   return hasStarted && lastCrew !== undefined && lastCrew.kind !== "crew.stopped";
@@ -2338,6 +2360,7 @@ async function logCrewStart(
   shouldResume: boolean,
   now: () => Date
 ): Promise<void> {
+  const hasStarted = deps.ledger.read().some((event) => event.kind === "crew.started");
   if (shouldResume) {
     deps.ledger.append({
       ts: now().toISOString(),
@@ -2345,7 +2368,7 @@ async function logCrewStart(
       agent: "dispatcher",
       kind: "crew.resumed"
     });
-    return;
+    if (hasStarted) return;
   }
   const counts = await readSonarCounts(deps);
   const data: Record<string, unknown> = {
@@ -2444,7 +2467,7 @@ async function runNight(
       ts: now().toISOString(),
       runId,
       agent: "dispatcher",
-      kind: "crew.stopped",
+      kind: "crew.start-failed",
       data: { error: shortReason(message) }
     });
     throw error;
@@ -2461,6 +2484,11 @@ async function runNight(
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
+  for (const item of deps.queue.list()) {
+    if (item.status === "queued" || item.status === "active") {
+      await reconcileTerminalItem(deps, item);
+    }
+  }
   await refreshQueueFromSonar(deps, runId);
   const lessons = lessonsFor(deps, runId);
   await reconcileLessons(deps, runId, lessons);

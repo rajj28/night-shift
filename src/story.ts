@@ -133,13 +133,13 @@ export function extractFailureRecords(events: LedgerEvent[]): FailureRecord[] {
         detail: detail.replace(/\s+/g, " ").trim(),
         index
       });
-    } else if (event.kind === "crew.stopped") {
+    } else if (event.kind === "crew.stopped" || event.kind === "crew.start-failed") {
       const error = firstString(data, ["error"]);
       if (error !== null) {
         failures.push({
           itemId: event.itemId ?? "run",
           attempt: null,
-          step: "crew.stopped",
+          step: event.kind,
           detail: error.replace(/\s+/g, " ").trim(),
           index
         });
@@ -182,11 +182,20 @@ function crewEventCounts(events: LedgerEvent[]): { crashes: number; cleanResumes
   let crashes = 0;
   let cleanResumes = 0;
   for (const event of events) {
-    if (event.kind !== "crew.started" && event.kind !== "crew.resumed" && event.kind !== "crew.stopped") continue;
+    if (
+      event.kind !== "crew.started" &&
+      event.kind !== "crew.resumed" &&
+      event.kind !== "crew.stopped" &&
+      event.kind !== "crew.start-failed"
+    ) {
+      continue;
+    }
     hasCrew = true;
     if (event.kind === "crew.resumed") {
-      if (lastKind === "crew.stopped") cleanResumes += 1;
+      if (lastKind === "crew.stopped" || lastKind === "crew.start-failed") cleanResumes += 1;
       else crashes += 1;
+    } else if (event.kind === "crew.start-failed") {
+      if (lastKind === "crew.started" || lastKind === "crew.resumed") crashes += 1;
     }
     lastKind = event.kind;
   }
@@ -231,9 +240,10 @@ export function computeRunningHours(events: LedgerEvent[]): number | null {
   for (let index = 0; index < timed.length; index += 1) {
     const current = timed[index]!;
     const isResume = current.event.kind === "crew.resumed";
+    const isStartFailed = current.event.kind === "crew.start-failed";
     const isSecondStart = current.event.kind === "crew.started" && seenStarted;
     if (current.event.kind === "crew.started") seenStarted = true;
-    if (!isResume && !isSecondStart) continue;
+    if (!isResume && !isStartFailed && !isSecondStart) continue;
     const candidates: number[] = [];
     const previous = timed[index - 1];
     if (previous !== undefined) candidates.push(Math.max(0, current.ms - previous.ms));
@@ -739,7 +749,7 @@ interface FailureGroup {
 }
 
 interface FailureBlock {
-  kind: "item" | "shift";
+  kind: "item" | "shift" | "start-failed";
   itemId: string;
   groups: FailureGroup[];
   detail: string;
@@ -753,6 +763,16 @@ function failureBlocks(records: FailureRecord[]): FailureBlock[] {
     if (record.step === "crew.stopped") {
       blocks.push({
         kind: "shift",
+        itemId: record.itemId,
+        groups: [],
+        detail: record.detail,
+        index: record.index
+      });
+      continue;
+    }
+    if (record.step === "crew.start-failed") {
+      blocks.push({
+        kind: "start-failed",
         itemId: record.itemId,
         groups: [],
         detail: record.detail,
@@ -827,6 +847,14 @@ function itemEnding(events: LedgerEvent[], itemId: string): string {
   return "no ending in the ledger";
 }
 
+function crewStartedAfter(events: LedgerEvent[], index: number): boolean {
+  for (let later = index + 1; later < events.length; later += 1) {
+    const kind = events[later]?.kind;
+    if (kind === "crew.started" || kind === "crew.resumed") return true;
+  }
+  return false;
+}
+
 export function renderFailureEntries(events: LedgerEvent[], repo?: string): string[] {
   const entries: string[] = [];
   for (const block of failureBlocks(extractFailureRecords(events))) {
@@ -834,6 +862,13 @@ export function renderFailureEntries(events: LedgerEvent[], repo?: string): stri
       const detail = trimPeriod(shortenDetail(cleanTranscript(block.detail)));
       const prefix = repo === undefined ? "- Shift error: " : `- ${repo}: Shift error: `;
       entries.push(`${prefix}${detail} — the shift stopped here.`);
+      continue;
+    }
+    if (block.kind === "start-failed") {
+      const detail = trimPeriod(shortenDetail(cleanTranscript(block.detail)));
+      const prefix = repo === undefined ? "- The crew could not start: " : `- ${repo}: The crew could not start: `;
+      const later = crewStartedAfter(events, block.index) ? " It started on a later try." : "";
+      entries.push(`${prefix}${detail}.${later}`);
       continue;
     }
     const data = handoffDataFor(events, block.itemId);
@@ -1034,11 +1069,16 @@ function repoName(events: LedgerEvent[]): string | null {
 function shiftEnding(events: LedgerEvent[]): { ended: boolean; error: boolean } {
   let lastStart = -1;
   let lastStop = -1;
+  let lastStartFailed = -1;
   for (let index = 0; index < events.length; index += 1) {
     const event = events[index];
     if (event === undefined) continue;
     if (event.kind === "crew.started" || event.kind === "crew.resumed") lastStart = index;
     if (event.kind === "crew.stopped") lastStop = index;
+    if (event.kind === "crew.start-failed") lastStartFailed = index;
+  }
+  if (lastStartFailed > lastStart && lastStartFailed > lastStop) {
+    return { ended: true, error: true };
   }
   if (lastStart < 0 || lastStop <= lastStart) return { ended: false, error: false };
   const stopEvent = events[lastStop];
