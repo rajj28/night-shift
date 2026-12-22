@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { runTracked, type TrackedResult } from "./children.ts";
 import { sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
@@ -35,50 +35,6 @@ interface TirionResultFile {
   final_text?: string;
   error?: string | null;
   usage?: { turn?: TirionTurnUsage };
-}
-
-interface ExecOptions {
-  cwd: string;
-  timeoutMs: number;
-}
-
-interface ExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-}
-
-function runFile(file: string, args: string[], options: ExecOptions): Promise<ExecResult> {
-  return new Promise((resolveResult) => {
-    execFile(
-      file,
-      args,
-      {
-        cwd: options.cwd,
-        timeout: options.timeoutMs,
-        killSignal: "SIGKILL",
-        maxBuffer: 10 * 1024 * 1024,
-        env: process.env
-      },
-      (error, stdout, stderr) => {
-        if (error === null) {
-          resolveResult({ exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false });
-          return;
-        }
-        const killed = (error as { killed?: boolean }).killed === true;
-        const code = (error as { code?: unknown }).code;
-        const exitCode = typeof code === "number" ? code : 1;
-        const stderrText = String(stderr) || (typeof code === "number" ? "" : error.message);
-        resolveResult({
-          exitCode,
-          stdout: String(stdout),
-          stderr: stderrText,
-          timedOut: killed
-        });
-      }
-    );
-  });
 }
 
 function parseResultFile(path: string): TirionResultFile | null {
@@ -241,7 +197,7 @@ function isTirionServiceText(text: string): boolean {
   return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
-function isSessionExistsError(parsed: TirionResultFile | null, execResult: ExecResult): boolean {
+function isSessionExistsError(parsed: TirionResultFile | null, execResult: TrackedResult): boolean {
   const texts = [
     parsed?.error ?? "",
     parsed?.final_text ?? "",
@@ -255,7 +211,7 @@ function isSessionExistsError(parsed: TirionResultFile | null, execResult: ExecR
 
 function classifyTirionServiceProblem(
   file: TirionResultFile | null,
-  execResult: ExecResult,
+  execResult: TrackedResult,
   changedFiles: string[]
 ): TirionServiceProblem | null {
   const didWork = changedFiles.length > 0 || usageHasTokens(file?.usage?.turn);
@@ -307,7 +263,7 @@ interface ChangedFilesResult {
 }
 
 async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> {
-  const result = await runFile("git", ["-C", workspacePath, "status", "--porcelain"], {
+  const result = await runTracked("git", ["-C", workspacePath, "status", "--porcelain"], {
     cwd: workspacePath,
     timeoutMs: GIT_STATUS_TIMEOUT_MS
   });
@@ -371,8 +327,8 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
 
   writeFileSync(taskPath, buildTask(request, config));
   const timeoutSeconds = Math.max(1, Math.ceil(config.limits.itemTimeoutMs / 1000));
-  const runTirion = (resumeExisting: boolean): Promise<ExecResult> =>
-    runFile("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
+  const runTirion = (resumeExisting: boolean): Promise<TrackedResult> =>
+    runTracked("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
       cwd: dir,
       timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS
     });

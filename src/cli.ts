@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { reapOrphans, recordChildrenIn } from "./children.ts";
 import { loadConfig } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
@@ -243,8 +244,14 @@ function buildDeps(
 /** Start a night, or resume the current run when it was interrupted. */
 export async function run(options: CliRunOptions = {}): Promise<CrewResult> {
   const config = loadConfig(configPathOf(options));
-  const lock = acquireStateLock(stateDirOf(config));
+  const stateDir = stateDirOf(config);
+  const lock = acquireStateLock(stateDir);
   try {
+    const reaped = await reapOrphans(stateDir);
+    if (reaped.killed > 0) {
+      console.error(`Reaped ${reaped.killed} orphan process group(s) in ${stateDir}`);
+    }
+    recordChildrenIn(stateDir);
     const now = options.now ?? (() => new Date());
     const runId = resolveRunIdForRun(config, options, now());
     const stored = readRunOptions(config, runId);
@@ -257,6 +264,7 @@ export async function run(options: CliRunOptions = {}): Promise<CrewResult> {
     const crew = createCrew(deps, crewOptions);
     return await crew.run(runId);
   } finally {
+    recordChildrenIn(null);
     lock.release();
   }
 }
@@ -264,8 +272,14 @@ export async function run(options: CliRunOptions = {}): Promise<CrewResult> {
 /** Resume an interrupted run from its saved ledger and checkpoints. */
 export async function resume(options: CliResumeOptions = {}): Promise<CrewResult> {
   const config = loadConfig(configPathOf(options));
-  const lock = acquireStateLock(stateDirOf(config));
+  const stateDir = stateDirOf(config);
+  const lock = acquireStateLock(stateDir);
   try {
+    const reaped = await reapOrphans(stateDir);
+    if (reaped.killed > 0) {
+      console.error(`Reaped ${reaped.killed} orphan process group(s) in ${stateDir}`);
+    }
+    recordChildrenIn(stateDir);
     const runId = resolveRunIdForResume(config, options);
     const stored = readRunOptions(config, runId);
     const maxItems = options.maxItems ?? stored.maxItems;
@@ -278,6 +292,7 @@ export async function resume(options: CliResumeOptions = {}): Promise<CrewResult
     const crew = createCrew(deps, crewOptions);
     return await crew.resume(runId);
   } finally {
+    recordChildrenIn(null);
     lock.release();
   }
 }

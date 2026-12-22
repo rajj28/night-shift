@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { main, report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
 import { openQueue } from "../src/queue.ts";
+import { processIdentity } from "../src/process-id.ts";
+import { writeJsonAtomic } from "../src/store.ts";
 import type {
   CheckRun,
   CoderPort,
@@ -452,6 +454,66 @@ describe("cli", () => {
     expect(existsSync(path)).toBe(true);
     const currentStatus = await status({ configPath: h.configPath });
     expect(currentStatus.stopFile).toBe(true);
+  });
+
+  it("reaps an orphan recorded in the state dir before the workspace port's first call", async () => {
+    const h = setupCliHarness();
+    const stateDir = join(h.root, "state");
+    const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore"
+    });
+    const pid = orphan.pid!;
+    try {
+      const identity = processIdentity(pid);
+      expect(identity).not.toBeNull();
+      const recordPath = join(stateDir, "children", `${pid}.json`);
+      writeJsonAtomic(recordPath, {
+        pid,
+        startTime: identity!.startTime,
+        bootId: identity!.bootId,
+        program: "node"
+      });
+      let orphanGoneAtPrepare = false;
+      const base = h.ports.workspace!;
+      const workspace: WorkspacePort = {
+        prepare: async (item) => {
+          orphanGoneAtPrepare = processIdentity(pid) === null;
+          return base.prepare(item);
+        },
+        diff: (item) => base.diff(item),
+        run: (item, command, timeoutMs) => base.run(item, command, timeoutMs),
+        commit: (item, message) => base.commit(item, message),
+        push: (item) => base.push(item),
+        cleanup: (item) => base.cleanup(item),
+        prepareProof: (item) => base.prepareProof(item),
+        copyProofFile: (item, relativePath) => base.copyProofFile(item, relativePath),
+        runProof: (item, command, timeoutMs) => base.runProof(item, command, timeoutMs),
+        cleanupProof: (item) => base.cleanupProof(item),
+        proofFileExists: (item, relativePath) => base.proofFileExists(item, relativePath)
+      };
+      const result = await run({
+        configPath: h.configPath,
+        ports: { ...h.ports, workspace },
+        maxItems: 1,
+        crewOptions: FAST_CREW
+      });
+      expect(result.merged).toHaveLength(1);
+      expect(orphanGoneAtPrepare).toBe(true);
+      expect(processIdentity(pid)).toBeNull();
+      expect(existsSync(recordPath)).toBe(false);
+    } finally {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // The group may already be gone.
+      }
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // The process may already be gone.
+      }
+    }
   });
 
   it("throws when resuming with no current run", async () => {

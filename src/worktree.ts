@@ -1,7 +1,7 @@
-import { execFile } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { defineHarness } from "@future-agi/omega-sdk";
+import { runTracked } from "./children.ts";
 import { readSecret } from "./config.ts";
 import type {
   CommandResult,
@@ -22,12 +22,6 @@ export interface WorkspaceOptions {
   repoDir?: string;
 }
 
-interface ExecOptions {
-  cwd: string;
-  timeoutMs: number;
-  env?: NodeJS.ProcessEnv;
-}
-
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
   retries?: number;
@@ -37,42 +31,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-function runFile(file: string, args: string[], options: ExecOptions): Promise<CommandResult> {
-  return new Promise((resolveResult) => {
-    execFile(
-      file,
-      args,
-      {
-        cwd: options.cwd,
-        timeout: options.timeoutMs,
-        killSignal: "SIGKILL",
-        maxBuffer: 10 * 1024 * 1024,
-        env: options.env ?? process.env
-      },
-      (error, stdout, stderr) => {
-        if (error === null) {
-          resolveResult({ exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false });
-          return;
-        }
-        const killed = (error as { killed?: boolean }).killed === true;
-        const code = (error as { code?: unknown }).code;
-        const exitCode = typeof code === "number" ? code : 1;
-        resolveResult({
-          exitCode,
-          stdout: String(stdout),
-          stderr: String(stderr) || error.message,
-          timedOut: killed
-        });
-      }
-    );
-  });
-}
-
 async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   const retries = options.retries ?? 0;
   let lastMessage = "";
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const result = await runFile("git", args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: options.env });
+    const result = await runTracked("git", args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: options.env });
     if (result.exitCode === 0) return result.stdout;
     lastMessage = result.stderr.trim() || `exit code ${result.exitCode}`;
     if (attempt < retries) await sleep(RETRY_BACKOFF_MS * (attempt + 1));
@@ -81,7 +44,7 @@ async function git(cwd: string, args: string[], options: GitOptions = {}): Promi
 }
 
 async function refExists(cwd: string, ref: string): Promise<boolean> {
-  const result = await runFile("git", ["rev-parse", "--verify", "--quiet", ref], {
+  const result = await runTracked("git", ["rev-parse", "--verify", "--quiet", ref], {
     cwd,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -90,7 +53,7 @@ async function refExists(cwd: string, ref: string): Promise<boolean> {
 
 async function isWorktree(path: string): Promise<boolean> {
   if (!existsSync(join(path, ".git"))) return false;
-  const result = await runFile("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
+  const result = await runTracked("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
     cwd: path,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -212,11 +175,11 @@ async function prepare(config: Config, repoRoot: string, item: Item): Promise<Wo
 async function diff(config: Config, repoRoot: string, item: Item): Promise<string> {
   const workspace = workspaceFor(config, repoRoot, item);
   const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
-  await runFile("git", ["-C", workspace.path, "add", "-N", "--", "."], {
+  await runTracked("git", ["-C", workspace.path, "add", "-N", "--", "."], {
     cwd: workspace.path,
     timeoutMs: GIT_TIMEOUT_MS
   });
-  const mergeBase = await runFile("git", ["-C", workspace.path, "merge-base", baseRef, "HEAD"], {
+  const mergeBase = await runTracked("git", ["-C", workspace.path, "merge-base", baseRef, "HEAD"], {
     cwd: workspace.path,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -270,7 +233,7 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
     },
     async exec(_workspace: unknown, input: GovernedExecInput): Promise<GovernedExecResult> {
       const started = Date.now();
-      const result = await runFile(input.command, [...(input.args ?? [])], {
+      const result = await runTracked(input.command, [...(input.args ?? [])], {
         cwd: workspacePath,
         timeoutMs
       });
@@ -399,13 +362,13 @@ async function push(config: Config, repoRoot: string, item: Item): Promise<PushR
 
 async function removeWorktree(repoRoot: string, path: string): Promise<void> {
   if (existsSync(path)) {
-    const result = await runFile("git", ["worktree", "remove", "--force", path], {
+    const result = await runTracked("git", ["worktree", "remove", "--force", path], {
       cwd: repoRoot,
       timeoutMs: GIT_TIMEOUT_MS
     });
     if (result.exitCode !== 0) rmSync(path, { recursive: true, force: true });
   }
-  await runFile("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
+  await runTracked("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
 }
 
 async function cleanup(config: Config, repoRoot: string, item: Item): Promise<void> {
