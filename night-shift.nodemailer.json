@@ -29,7 +29,10 @@
       "javascript:S7718",
       "javascript:S7773",
       "javascript:S7776",
-      "javascript:S7763"
+      "javascript:S7763",
+      "typescript:S8786",
+      "typescript:S2310",
+      "typescript:S6324"
     ],
     "include": [
       "lib/"
@@ -65,6 +68,12 @@
         }
       }
     }
+  },
+  "proof": {
+    "rules": ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
+    "file": "test/night-shift/{id}-test.ts",
+    "command": "node --import tsx --test {file}",
+    "hint": "node:test with tsx: import { describe, it } from 'node:test'; import assert from 'node:assert/strict'; import the module from '../../src/.../index.js'; use describe/it and assert.*"
   },
   "paths": {
     "stateDir": "state/nodemailer",

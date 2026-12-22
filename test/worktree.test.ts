@@ -301,4 +301,49 @@ describe("createWorkspace", () => {
     const second = await workspace.prepare(item);
     expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
   });
+
+  it("creates a temporary proof worktree at the base commit, copies one file and cleans it up", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const itemWorkspace = await workspace.prepare(item);
+    writeFileSync(join(itemWorkspace.path, "file.txt"), "fixed\n");
+    mkdirSync(join(itemWorkspace.path, "test", "proof"), { recursive: true });
+    writeFileSync(join(itemWorkspace.path, "test", "proof", "item.test.js"), "assert.equal(1, 1);\n");
+
+    expect(await workspace.proofFileExists(item, "test/proof/item.test.js")).toBe(true);
+    expect(await workspace.proofFileExists(item, "test/proof/missing.test.js")).toBe(false);
+
+    const proofWorkspace = await workspace.prepareProof(item);
+    expect(proofWorkspace.path).not.toBe(itemWorkspace.path);
+    expect(readFileSync(join(proofWorkspace.path, "file.txt"), "utf8")).toBe("base\n");
+    expect(existsSync(join(proofWorkspace.path, "test", "proof", "item.test.js"))).toBe(false);
+
+    await workspace.copyProofFile(item, "test/proof/item.test.js");
+    expect(readFileSync(join(proofWorkspace.path, "test", "proof", "item.test.js"), "utf8")).toBe(
+      "assert.equal(1, 1);\n"
+    );
+
+    const run = await workspace.runProof(item, 'node -e "console.log(process.cwd())"', 5000);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.trim()).toBe(proofWorkspace.path);
+
+    await workspace.cleanupProof(item);
+    expect(existsSync(proofWorkspace.path)).toBe(false);
+  });
+
+  it("removes a leftover proof worktree when preparing again", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    await workspace.prepare(item);
+    const first = await workspace.prepareProof(item);
+    writeFileSync(join(first.path, "leftover.txt"), "leftover\n");
+
+    const second = await workspace.prepareProof(item);
+    expect(second.path).toBe(first.path);
+    expect(existsSync(join(second.path, "leftover.txt"))).toBe(false);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("base\n");
+    await workspace.cleanupProof(item);
+  });
 });

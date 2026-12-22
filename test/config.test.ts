@@ -82,6 +82,13 @@ describe("loadConfig", () => {
     expect(config.rules.exclude).toEqual(["src/test/"]);
     expect(config.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
     expect(config.rules.notes?.["javascript:S6861"]).toContain("exported setters");
+    expect(config.proof).toEqual({
+      rules: ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
+      file: "src/test/moment/night-shift-{id}.js",
+      command:
+        "node -e \"const f=process.argv[1];const p=f.slice(9,-3);require('child_process').execFileSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'})\" {file}",
+      hint: expect.stringContaining("QUnit")
+    });
     expect(config.paths.targetDir).toBe("../moment-fork");
     expect(config.tirion.modelProfile).toBe("sarvam");
     expect(config.tirion.profiles.sarvam).toEqual({
@@ -128,7 +135,11 @@ describe("loadConfig", () => {
       "javascript:S7718",
       "javascript:S7786",
       "javascript:S7755",
-      "javascript:S7746"
+      "javascript:S7746",
+      "javascript:S8786",
+      "javascript:S930",
+      "javascript:S3403",
+      "javascript:S2871"
     ]);
     expect(knex.rules.include).toEqual(["lib/"]);
     expect(knex.rules.exclude).toEqual(["test/"]);
@@ -136,6 +147,12 @@ describe("loadConfig", () => {
     expect(knex.rules.notes?.["javascript:S7755"]).toContain(".at()");
     expect(knex.rules.notes?.["javascript:S7718"]).toContain("parseInt");
     expect(knex.rules.notes?.["javascript:S7772"]).toBeUndefined();
+    expect(knex.proof).toEqual({
+      rules: ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+      file: "test/unit/night-shift/{id}.js",
+      command: "npx mocha --exit {file}",
+      hint: expect.stringContaining("Mocha")
+    });
     expect(knex.paths.stateDir).toBe("state/knex");
     expect(knex.paths.targetDir).toBe("../knex-fork");
 
@@ -158,13 +175,22 @@ describe("loadConfig", () => {
       "javascript:S7718",
       "javascript:S7773",
       "javascript:S7776",
-      "javascript:S7763"
+      "javascript:S7763",
+      "typescript:S8786",
+      "typescript:S2310",
+      "typescript:S6324"
     ]);
     expect(nodemailer.rules.include).toEqual(["lib/"]);
     expect(nodemailer.rules.exclude).toEqual(["test/"]);
     expect(nodemailer.rules.notes?.["javascript:S7758"]).toContain("surrogate");
     expect(nodemailer.rules.notes?.["javascript:S7763"]).toContain("includes");
     expect(nodemailer.rules.notes?.["javascript:S7776"]).toBeUndefined();
+    expect(nodemailer.proof).toEqual({
+      rules: ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
+      file: "test/night-shift/{id}-test.ts",
+      command: "node --import tsx --test {file}",
+      hint: expect.stringContaining("node:test")
+    });
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
   });
@@ -221,6 +247,72 @@ describe("loadConfig", () => {
     const badNotes = validConfig();
     (badNotes.rules as Record<string, unknown>).notes = { "javascript:S7767": 42 };
     expect(() => loadConfig(writeConfig(dir, badNotes))).toThrow(/rules.notes.javascript:S7767/);
+  });
+
+  it("accepts a valid proof block and rejects invalid proof blocks", () => {
+    const dir = tempDir();
+    const withProof = validConfig();
+    withProof.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test and assert."
+    };
+    const loaded = loadConfig(writeConfig(dir, withProof));
+    expect(loaded.proof).toEqual(withProof.proof);
+
+    const notAllowed = validConfig();
+    notAllowed.proof = {
+      rules: ["javascript:S9999"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, notAllowed))).toThrow(/proof.rules/);
+
+    const absolute = validConfig();
+    absolute.proof = {
+      rules: ["javascript:S1481"],
+      file: "/tmp/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, absolute))).toThrow(/proof.file/);
+
+    const parent = validConfig();
+    parent.proof = {
+      rules: ["javascript:S1481"],
+      file: "../{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, parent))).toThrow(/proof.file/);
+
+    const noId = validConfig();
+    noId.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/fixed.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, noId))).toThrow(/proof.file/);
+
+    const noFile = validConfig();
+    noFile.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, noFile))).toThrow(/proof.command/);
+
+    const noHint = validConfig();
+    noHint.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}"
+    };
+    expect(() => loadConfig(writeConfig(dir, noHint))).toThrow(/proof.hint/);
   });
 
   it("reports invalid JSON with the file path", () => {

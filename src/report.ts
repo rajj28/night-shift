@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
+import { renderBugsProven } from "./proof.ts";
 import type { LedgerEvent } from "./types.ts";
 
 const NOT_RECORDED = "not recorded";
@@ -386,12 +387,11 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     `Sonar issues: before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}.`,
     `Unattended ${formatHours(hours)}; tokens ${formatTokens(usage?.inputTokens ?? null)} in / ${formatTokens(usage?.cachedInputTokens ?? null)} cached / ${formatTokens(usage?.outputTokens ?? null)} out; cost ${formatCost(usage?.costInr ?? null)}.`
   ].join("\n");
+  const proofSection = renderBugsProven(events);
 
-  return [
-    `# Morning report — ${runId}`,
-    "",
-    summary,
-    "",
+  const parts = [`# Morning report — ${runId}`, "", summary, ""];
+  if (proofSection !== "") parts.push(proofSection, "");
+  parts.push(
     "## Merged",
     renderMerged(merged),
     "",
@@ -426,7 +426,8 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     "## Work repeated",
     renderRepeated(repeated),
     ""
-  ].join("\n");
+  );
+  return parts.join("\n");
 }
 
 /** Write runs/<runId>/MORNING.md from the run ledger and return its markdown. */

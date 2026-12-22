@@ -1,10 +1,13 @@
 import { basename } from "node:path";
-import type { GuardResult, Item, LimitsConfig } from "./types.ts";
+import { proofFileFor } from "./proof.ts";
+import type { GuardResult, Item, LimitsConfig, ProofConfig } from "./types.ts";
 
 interface DiffFile {
   path: string;
   added: string[];
   removed: string[];
+  isNew: boolean;
+  isDeleted: boolean;
 }
 
 const LOCKFILES = new Set([
@@ -58,7 +61,7 @@ function parseDiff(diff: string): DiffFile[] {
   function startFile(path: string): DiffFile {
     const existing = byPath.get(path);
     if (existing !== undefined) return existing;
-    const file: DiffFile = { path, added: [], removed: [] };
+    const file: DiffFile = { path, added: [], removed: [], isNew: false, isDeleted: false };
     byPath.set(path, file);
     files.push(file);
     return file;
@@ -90,14 +93,26 @@ function parseDiff(diff: string): DiffFile[] {
       fromGitHeader = true;
       continue;
     }
+    if (line.startsWith("new file mode ")) {
+      if (current !== null) current.isNew = true;
+      continue;
+    }
+    if (line.startsWith("deleted file mode ")) {
+      if (current !== null) current.isDeleted = true;
+      continue;
+    }
     if (line.startsWith("--- ")) {
+      const raw = line.slice(4).trim();
       const path = parseHeaderPath(line.slice(4));
       if (!fromGitHeader && path !== "") current = startFile(path);
+      if (path === "" && raw.startsWith("/dev/null") && current !== null) current.isNew = true;
       continue;
     }
     if (line.startsWith("+++ ")) {
+      const raw = line.slice(4).trim();
       const path = parseHeaderPath(line.slice(4));
       if (!fromGitHeader && path !== "") current = startFile(path);
+      if (path === "" && raw.startsWith("/dev/null") && current !== null) current.isDeleted = true;
       fromGitHeader = false;
       continue;
     }
@@ -122,20 +137,43 @@ function isProtectedConfig(path: string): boolean {
 }
 
 /** Check a unified diff against the item's file, size limit and safety rules. */
-export function checkDiff(diff: string, item: Item, limits: LimitsConfig): GuardResult {
+export function checkDiff(
+  diff: string,
+  item: Item,
+  limits: LimitsConfig,
+  proof?: ProofConfig
+): GuardResult {
   const files = parseDiff(diff);
   const findings: string[] = [];
   const itemFile = normalizePath(item.file);
+  const proofFile =
+    proof !== undefined && proof.rules.includes(item.rule) ? proofFileFor(proof, item.id) : undefined;
   let changedLines = 0;
+  let limitLines = 0;
 
   for (const file of files) {
-    if (file.path !== itemFile) {
-      findings.push(`file outside item: ${file.path} (expected ${itemFile})`);
+    const isProofFile = proofFile !== undefined && file.path === proofFile;
+    if (file.path !== itemFile && !isProofFile) {
+      const expected = proofFile === undefined ? itemFile : `${itemFile} or ${proofFile}`;
+      findings.push(`file outside item: ${file.path} (expected ${expected})`);
     }
     if (isProtectedConfig(file.path)) {
       findings.push(`protected config file changed: ${file.path}`);
     }
-    changedLines += file.added.length + file.removed.length;
+    const lines = file.added.length + file.removed.length;
+    changedLines += lines;
+    if (!isProofFile) limitLines += lines;
+    if (isProofFile) {
+      if (!file.isNew || file.isDeleted || file.removed.length > 0) {
+        findings.push(`proof file must be a new file: ${file.path}`);
+      }
+      if (file.added.length > 80) {
+        findings.push(`proof file has ${file.added.length} lines, limit is 80`);
+      }
+      if (!file.added.some((line) => ASSERTION.test(line))) {
+        findings.push(`proof file has no assertion: ${file.path}`);
+      }
+    }
     for (const line of file.added) {
       if (SKIP_ONLY_TODO.test(line)) {
         findings.push(`adds .skip/.only/.todo in ${file.path}: ${line.trim()}`);
@@ -154,8 +192,8 @@ export function checkDiff(diff: string, item: Item, limits: LimitsConfig): Guard
     }
   }
 
-  if (changedLines > limits.maxChangedLines) {
-    findings.push(`changed lines ${changedLines} exceed limit ${limits.maxChangedLines}`);
+  if (limitLines > limits.maxChangedLines) {
+    findings.push(`changed lines ${limitLines} exceed limit ${limits.maxChangedLines}`);
   }
 
   return {

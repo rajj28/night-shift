@@ -89,7 +89,11 @@ export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
       });
     }
   }
-  return items;
+  const proofRules = new Set(config.proof?.rules ?? []);
+  if (proofRules.size === 0) return items;
+  const proofItems = items.filter((item) => proofRules.has(item.rule));
+  const rest = items.filter((item) => !proofRules.has(item.rule));
+  return [...proofItems, ...rest];
 }
 
 /** Open the durable queue file in the state directory. */

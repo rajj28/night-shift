@@ -223,6 +223,18 @@ class FakeWorkspace implements WorkspacePort {
   commitCalls: string[] = [];
   pushCalls: string[] = [];
   cleanupCalls: string[] = [];
+  proofExists: (item: Item, path: string) => boolean = () => false;
+  proofRunResult: (item: Item, command: string) => CommandResult = () => ({
+    exitCode: 1,
+    stdout: "old code failed",
+    stderr: "",
+    timedOut: false
+  });
+  prepareProofCalls: string[] = [];
+  copyProofCalls: { itemId: string; path: string }[] = [];
+  runProofCalls: { itemId: string; command: string }[] = [];
+  cleanupProofCalls: string[] = [];
+  callOrder: string[] = [];
 
   constructor(repo: string, shared: Shared) {
     this.repo = repo;
@@ -246,6 +258,7 @@ class FakeWorkspace implements WorkspacePort {
 
   async run(item: Item, command: string): Promise<CommandResult> {
     this.runCalls.push({ itemId: item.id, command });
+    this.callOrder.push(`run:${command}`);
     return { ...this.runResult };
   }
 
@@ -263,6 +276,37 @@ class FakeWorkspace implements WorkspacePort {
 
   async cleanup(item: Item): Promise<void> {
     this.cleanupCalls.push(item.id);
+  }
+
+  async prepareProof(item: Item): Promise<Workspace> {
+    this.prepareProofCalls.push(item.id);
+    this.callOrder.push("prepareProof");
+    return {
+      itemId: `${item.id}-proof`,
+      branch: `proof/${item.id}`,
+      path: join(this.repo, ".worktrees", `${item.id}-proof`),
+      baseBranch: "master"
+    };
+  }
+
+  async copyProofFile(item: Item, relativePath: string): Promise<void> {
+    this.copyProofCalls.push({ itemId: item.id, path: relativePath });
+    this.callOrder.push("copyProofFile");
+  }
+
+  async runProof(item: Item, command: string): Promise<CommandResult> {
+    this.runProofCalls.push({ itemId: item.id, command });
+    this.callOrder.push(`runProof:${command}`);
+    return { ...this.proofRunResult(item, command) };
+  }
+
+  async cleanupProof(item: Item): Promise<void> {
+    this.cleanupProofCalls.push(item.id);
+    this.callOrder.push("cleanupProof");
+  }
+
+  async proofFileExists(item: Item, relativePath: string): Promise<boolean> {
+    return this.proofExists(item, relativePath);
   }
 }
 
@@ -1499,5 +1543,168 @@ describe("createCrew", () => {
       .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
     expect(branchFinished).toHaveLength(1);
     expect(branchFinished[0]?.data?.result).toBe("service-problem");
+  });
+
+  it("runs the proof check before normal tests and records the proof in the ledger and PR body", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    h.workspace.proofRunResult = () => ({ exitCode: 1, stdout: "old failed", stderr: "", timedOut: false });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const proofFile = `test/proof/${itemId}.test.js`;
+
+    expect(result.merged).toEqual([itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toEqual({
+      file: proofFile,
+      failedOnOld: true,
+      passedOnNew: true,
+      oldOutput: "old failed"
+    });
+    expect(h.workspace.runProofCalls).toEqual([{ itemId, command: `node --test ${proofFile}` }]);
+    expect(h.workspace.runCalls).toEqual([
+      { itemId, command: `node --test ${proofFile}` },
+      { itemId, command: "npm test" },
+      { itemId, command: "npm run lint" }
+    ]);
+    expect(h.workspace.callOrder).toEqual([
+      "prepareProof",
+      "copyProofFile",
+      `runProof:node --test ${proofFile}`,
+      `run:node --test ${proofFile}`,
+      "cleanupProof",
+      "run:npm test",
+      "run:npm run lint"
+    ]);
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("## Proof");
+    expect(body).toContain(`Test file: \`${proofFile}\``);
+    expect(body).toContain("fails on the old code:");
+    expect(body).toContain("old failed");
+    expect(body).toContain("passes on the fix.");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("## Bugs proven");
+    expect(report).toContain(
+      "- express: `src/lib/a.js` — javascript:S7773 — PR [#1](https://github.com/rajj28/express/pull/1)"
+    );
+  });
+
+  it("carries on with a NO-PROOF reason when the test file is missing", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toEqual({ noProof: "cannot observe from outside" });
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual(["npm test", "npm run lint"]);
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("NO-PROOF: cannot observe from outside");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("- express: `src/lib/a.js` — no proof: cannot observe from outside");
+  });
+
+  it("fails the try when the proof test passes on the old code and retries with the finding", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    h.workspace.proofRunResult = () => ({ exitCode: 0, stdout: "old passed", stderr: "", timedOut: false });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("proof test passed on the old code");
+    expect(h.workspace.runCalls).toEqual([]);
+    expect(h.workspace.cleanupProofCalls).toEqual([itemId, itemId]);
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) =>
+            event.kind === "lesson.saved" && event.data?.reason === "proof test passed on the old code"
+        )
+    ).toBe(true);
+  });
+
+  it("resumes after a kill between the old-code check and the new-code check", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const proofFile = `test/proof/${itemId}.test.js`;
+    const proofCommand = `node --test ${proofFile}`;
+    let killed = false;
+    const originalRun = h.workspace.run.bind(h.workspace);
+    h.workspace.run = async (item, command) => {
+      if (!killed && command === proofCommand) {
+        killed = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+        throw Object.assign(new Error("HTTP 503 simulated kill"), { status: 503 });
+      }
+      return originalRun(item, command);
+    };
+
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const first = await crew.run(h.runId);
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.workspace.runProofCalls).toEqual([{ itemId, command: proofCommand }]);
+    expect(
+      h.ledger
+        .read()
+        .some((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId)
+    ).toBe(false);
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.workspace.prepareProofCalls).toEqual([itemId, itemId]);
+    expect(h.workspace.runProofCalls).toEqual([
+      { itemId, command: proofCommand },
+      { itemId, command: proofCommand }
+    ]);
+    expect(h.workspace.runCalls).toEqual([
+      { itemId, command: proofCommand },
+      { itemId, command: "npm test" },
+      { itemId, command: "npm run lint" }
+    ]);
+    expect(h.workspace.cleanupProofCalls).toEqual([itemId, itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
   });
 });

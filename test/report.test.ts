@@ -417,4 +417,79 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("- Output tokens: 50");
     expect(markdown).toContain("- Cost: not recorded");
   });
+
+  it("places the Bugs proven section right after the summary and lists proven and unproven items", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-1",
+        attempt: 1,
+        to: "investigator",
+        data: { rule: "javascript:S2259", file: "src/lib/a.js" }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "pr",
+        kind: "step.finished",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
+      }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-2",
+        attempt: 1,
+        to: "investigator",
+        data: { rule: "javascript:S3923", file: "src/lib/b.js" }
+      }),
+      event({
+        itemId: "item-2",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: { ok: true, proof: { noProof: "cannot observe from outside" } }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+    const lines = markdown.split("\n");
+    expect(lines.slice(2, 5)).toEqual([
+      "Run run-1: merged 0, needs you 0, crashes survived 0.",
+      "Sonar issues: before not recorded, after not recorded.",
+      "Unattended 0.00 h; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
+    ]);
+    expect(lines[5]).toBe("");
+    expect(lines[6]).toBe("## Bugs proven");
+    expect(markdown).toContain(
+      "- moment: `src/lib/a.js` — javascript:S2259 — PR [#42](https://github.com/rajj28/moment/pull/42)"
+    );
+    expect(markdown).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
+  });
+
+  it("omits the Bugs proven section when there are no proof results", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started" }),
+      event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: true } })
+    ]);
+    expect(writeMorningReport(dir)).not.toContain("## Bugs proven");
+  });
 });

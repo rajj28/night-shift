@@ -27,6 +27,7 @@ import type {
 } from "@future-agi/omega-core";
 import { checkDiff } from "./guard.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
+import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
@@ -1263,7 +1264,7 @@ function handleWorkflowEvent(
   }
 }
 
-function buildPrBody(item: Item): string {
+function buildPrBody(item: Item, proof: ProofRecord | null): string {
   const lines = [
     `Night-shift item: \`${item.id}\``,
     "",
@@ -1274,6 +1275,23 @@ function buildPrBody(item: Item): string {
   ];
   for (const message of item.messages) {
     lines.push(`- Line ${message.line}: ${message.message}`);
+  }
+  if (proof !== null) {
+    lines.push("", "## Proof", "");
+    if ("noProof" in proof) {
+      lines.push(`NO-PROOF: ${proof.noProof}`);
+    } else {
+      lines.push(
+        `Test file: \`${proof.file}\``,
+        "",
+        "fails on the old code:",
+        "```",
+        proof.oldOutput,
+        "```",
+        "",
+        "passes on the fix."
+      );
+    }
   }
   lines.push("", `Night-Shift-Item: ${item.id}`);
   return lines.join("\n");
@@ -1359,7 +1377,7 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
   if (diff.trim() === "") {
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
-  const result = checkDiff(diff, item, deps.config.limits);
+  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof);
   return {
     ok: result.ok,
     findings: result.findings,
@@ -1379,6 +1397,24 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
     timedOut: boolean;
     receiptStatus?: string;
   }[] = [];
+  let proof: ProofRecord | undefined;
+  if (deps.config.proof !== undefined && deps.config.proof.rules.includes(item.rule)) {
+    const codeSummary = codeSummaryFor(deps.ledger, item.id, ctx.attempt);
+    const proofResult = await checkProof({
+      config: deps.config,
+      item,
+      workspace: deps.workspace,
+      ...(codeSummary !== undefined ? { codeSummary } : {}),
+      timeoutMs: deps.config.limits.itemTimeoutMs
+    });
+    if (proofResult.proof !== undefined) proof = proofResult.proof;
+    if (!proofResult.ok) {
+      findings.push(...proofResult.findings);
+      const data: StepResult = { ok: false, findings, commands };
+      if (proof !== undefined) data.proof = proof;
+      return data;
+    }
+  }
   const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
     (command) => command.trim() !== ""
   );
@@ -1404,7 +1440,9 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       break;
     }
   }
-  return { ok: findings.length === 0, findings, commands };
+  const data: StepResult = { ok: findings.length === 0, findings, commands };
+  if (proof !== undefined) data.proof = proof;
+  return data;
 }
 
 async function pushStep(ctx: StepContext): Promise<StepResult> {
@@ -1432,11 +1470,12 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   const base = deps.config.target.branch;
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
+    const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
     pr = await deps.forge.createPullRequest({
       branch,
       base,
       title: `Fix ${item.rule} in ${item.file}`,
-      body: buildPrBody(item)
+      body: buildPrBody(item, proof)
     });
   }
   const result: StepResult = {
@@ -2120,6 +2159,7 @@ async function logCrewStart(
   }
   const sonarCount = await safeSonarCount(deps);
   const data: Record<string, unknown> = { team: team.id };
+  if (deps.config.proof !== undefined) data.repo = deps.config.target.repo;
   if (sonarCount !== undefined) {
     data.sonarBefore = sonarCount;
     data.sonarIssues = sonarCount;

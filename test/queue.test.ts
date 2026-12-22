@@ -212,4 +212,32 @@ describe("issuesToItems", () => {
     );
     expect(items.map((entry) => entry.file)).toEqual(["src/lib/a.js"]);
   });
+
+  it("puts items whose rule is in proof.rules first and keeps today's order for the rest", () => {
+    const cfg = config({
+      proof: {
+        rules: ["javascript:S7767"],
+        file: "test/proof/{id}.test.js",
+        command: "node --test {file}",
+        hint: "Use node:test."
+      }
+    });
+    const items = issuesToItems(
+      [
+        issue("k1", "javascript:S7773", "src/lib/a.js"),
+        issue("k2", "javascript:S6861", "src/lib/b.js"),
+        issue("k3", "javascript:S7767", "src/lib/c.js"),
+        issue("k4", "javascript:S7767", "src/lib/a.js"),
+        issue("k5", "javascript:S7773", "src/lib/b.js")
+      ],
+      cfg
+    );
+    expect(items.map((entry) => entry.id)).toEqual([
+      "javascript-s7767-src-lib-a-js",
+      "javascript-s7767-src-lib-c-js",
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-lib-b-js",
+      "javascript-s6861-src-lib-b-js"
+    ]);
+  });
 });

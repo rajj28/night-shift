@@ -401,6 +401,28 @@ function createFakeWorkspace(workdir: string): WorkspacePort {
     async cleanup(item: Item): Promise<void> {
       await delay(STEP_DELAY_MS);
       recordEffect(workdir, { kind: "workspace.cleanup", itemId: item.id });
+    },
+    async prepareProof(item: Item): Promise<Workspace> {
+      await delay(STEP_DELAY_MS);
+      return {
+        itemId: `${item.id}-proof`,
+        branch: `proof/${item.id}`,
+        path: join(repoDir, ".worktrees", `${item.id}-proof`),
+        baseBranch: "master"
+      };
+    },
+    async copyProofFile(): Promise<void> {
+      await delay(STEP_DELAY_MS);
+    },
+    async runProof(): Promise<CommandResult> {
+      await delay(STEP_DELAY_MS);
+      return { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+    },
+    async cleanupProof(): Promise<void> {
+      await delay(STEP_DELAY_MS);
+    },
+    async proofFileExists(): Promise<boolean> {
+      return false;
     }
   };
 }
@@ -595,6 +617,28 @@ function createShiftFakeWorkspace(workdir: string, config: Config): WorkspacePor
     async cleanup(item: Item): Promise<void> {
       await delay(STEP_DELAY_MS);
       recordEffect(workdir, { kind: "workspace.cleanup", itemId: item.id });
+    },
+    async prepareProof(item: Item): Promise<Workspace> {
+      await delay(STEP_DELAY_MS);
+      return {
+        itemId: `${item.id}-proof`,
+        branch: `proof/${item.id}`,
+        path: join(repoDir, ".worktrees", `${item.id}-proof`),
+        baseBranch: config.target.branch
+      };
+    },
+    async copyProofFile(): Promise<void> {
+      await delay(STEP_DELAY_MS);
+    },
+    async runProof(): Promise<CommandResult> {
+      await delay(STEP_DELAY_MS);
+      return { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+    },
+    async cleanupProof(): Promise<void> {
+      await delay(STEP_DELAY_MS);
+    },
+    async proofFileExists(): Promise<boolean> {
+      return false;
     }
   };
 }
@@ -1236,7 +1280,7 @@ async function runShiftPlugScenario(seed: number): Promise<{ ok: boolean; workdi
   writeFileSync(
     join(workdir, "shift.json"),
     JSON.stringify(
-      { nightHours: 0.002, targets: ["config-express.json", "config-moment.json"] },
+      { nightHours: 0.004, targets: ["config-express.json", "config-moment.json"] },
       null,
       2
     )
