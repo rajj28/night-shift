@@ -1,0 +1,136 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig, readSecret } from "../src/config.ts";
+
+const dirs: string[] = [];
+const savedEnv = new Map<string, string | undefined>();
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-config-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  if (!savedEnv.has(name)) savedEnv.set(name, process.env[name]);
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  savedEnv.clear();
+});
+
+function writeConfig(dir: string, value: unknown): string {
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify(value));
+  return path;
+}
+
+function validConfig(): Record<string, unknown> {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: { allow: ["javascript:S1481"] },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+        }
+      }
+    },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees" }
+  };
+}
+
+describe("loadConfig", () => {
+  it("loads the repository config for rajj28/express", () => {
+    const config = loadConfig(join(process.cwd(), "night-shift.config.json"));
+    expect(config.target).toEqual({
+      owner: "rajj28",
+      repo: "express",
+      branch: "master",
+      upstream: "expressjs/express"
+    });
+    expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(config.limits.retries).toBe(2);
+    expect(config.rules.allow).toContain("javascript:S1481");
+    expect(config.tirion.modelProfile).toBe("sarvam");
+    expect(config.tirion.profiles.sarvam).toEqual({
+      provider: "sarvam",
+      model: "deepseekv4.1-flash-1214",
+      pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+    });
+  });
+
+  it("rejects a missing required section", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    delete config.target;
+    expect(() => loadConfig(writeConfig(dir, config))).toThrow(/target must be an object/);
+  });
+
+  it("rejects an unknown model profile", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    (config.tirion as Record<string, unknown>).modelProfile = "missing";
+    expect(() => loadConfig(writeConfig(dir, config))).toThrow(/not defined in tirion.profiles/);
+  });
+
+  it("rejects invalid limits and rule entries", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    (config.limits as Record<string, unknown>).maxChangedLines = 0;
+    expect(() => loadConfig(writeConfig(dir, config))).toThrow(/limits.maxChangedLines/);
+
+    const badRules = validConfig();
+    (badRules.rules as Record<string, unknown>).allow = [42];
+    expect(() => loadConfig(writeConfig(dir, badRules))).toThrow(/rules.allow/);
+  });
+
+  it("reports invalid JSON with the file path", () => {
+    const dir = tempDir();
+    const path = join(dir, "broken.json");
+    writeFileSync(path, "{ not json");
+    expect(() => loadConfig(path)).toThrow(/Cannot read config/);
+  });
+});
+
+describe("readSecret", () => {
+  it("reads and trims the secret from the file named by the env var", () => {
+    const dir = tempDir();
+    const secretPath = join(dir, "token");
+    writeFileSync(secretPath, "  s3cret-value\n");
+    setEnv("NIGHT_SHIFT_TEST_TOKEN_FILE", secretPath);
+    expect(readSecret("NIGHT_SHIFT_TEST_TOKEN_FILE")).toBe("s3cret-value");
+  });
+
+  it("throws when the env var is missing", () => {
+    setEnv("NIGHT_SHIFT_TEST_MISSING_FILE", undefined);
+    expect(() => readSecret("NIGHT_SHIFT_TEST_MISSING_FILE")).toThrow(/Missing environment variable/);
+  });
+
+  it("throws when the secret file is missing or empty", () => {
+    const dir = tempDir();
+    setEnv("NIGHT_SHIFT_TEST_TOKEN_FILE", join(dir, "absent"));
+    expect(() => readSecret("NIGHT_SHIFT_TEST_TOKEN_FILE")).toThrow(/Cannot read secret file/);
+
+    const emptyPath = join(dir, "empty");
+    writeFileSync(emptyPath, " \n");
+    setEnv("NIGHT_SHIFT_TEST_TOKEN_FILE", emptyPath);
+    expect(() => readSecret("NIGHT_SHIFT_TEST_TOKEN_FILE")).toThrow(/is empty/);
+  });
+});

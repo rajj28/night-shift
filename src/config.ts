@@ -1,0 +1,173 @@
+import { readFileSync } from "node:fs";
+import type {
+  CommandsConfig,
+  Config,
+  GitHubConfig,
+  LimitsConfig,
+  PathsConfig,
+  PricingConfig,
+  RulesConfig,
+  SonarConfig,
+  TargetConfig,
+  TirionConfig,
+  TirionProfile
+} from "./types.ts";
+
+function fail(message: string): never {
+  throw new Error(`Invalid config: ${message}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireRecord(value: unknown, path: string): Record<string, unknown> {
+  if (!isRecord(value)) fail(`${path} must be an object`);
+  return value;
+}
+
+function requireString(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.trim() === "") fail(`${path} must be a non-empty string`);
+  return value;
+}
+
+function requireNumber(value: unknown, path: string, min?: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) fail(`${path} must be a finite number`);
+  if (min !== undefined && value < min) fail(`${path} must be >= ${min}`);
+  return value;
+}
+
+function requireStringArray(value: unknown, path: string): string[] {
+  if (!Array.isArray(value)) fail(`${path} must be an array of strings`);
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim() === "") fail(`${path} must contain only non-empty strings`);
+  }
+  return value as string[];
+}
+
+function parseTarget(value: unknown): TargetConfig {
+  const raw = requireRecord(value, "target");
+  const target: TargetConfig = {
+    owner: requireString(raw.owner, "target.owner"),
+    repo: requireString(raw.repo, "target.repo"),
+    branch: requireString(raw.branch, "target.branch")
+  };
+  if (raw.upstream !== undefined) target.upstream = requireString(raw.upstream, "target.upstream");
+  return target;
+}
+
+function parseGithub(value: unknown): GitHubConfig {
+  const raw = requireRecord(value, "github");
+  return { apiUrl: requireString(raw.apiUrl, "github.apiUrl") };
+}
+
+function parseSonar(value: unknown): SonarConfig {
+  const raw = requireRecord(value, "sonar");
+  return {
+    hostUrl: requireString(raw.hostUrl, "sonar.hostUrl"),
+    organization: requireString(raw.organization, "sonar.organization"),
+    projectKey: requireString(raw.projectKey, "sonar.projectKey")
+  };
+}
+
+function parseCommands(value: unknown): CommandsConfig {
+  const raw = requireRecord(value, "commands");
+  return {
+    test: requireString(raw.test, "commands.test"),
+    lint: requireString(raw.lint, "commands.lint")
+  };
+}
+
+function parseRules(value: unknown): RulesConfig {
+  const raw = requireRecord(value, "rules");
+  return { allow: requireStringArray(raw.allow, "rules.allow") };
+}
+
+function parseLimits(value: unknown): LimitsConfig {
+  const raw = requireRecord(value, "limits");
+  return {
+    retries: requireNumber(raw.retries, "limits.retries", 0),
+    maxChangedLines: requireNumber(raw.maxChangedLines, "limits.maxChangedLines", 1),
+    itemTimeoutMs: requireNumber(raw.itemTimeoutMs, "limits.itemTimeoutMs", 1),
+    nightHours: requireNumber(raw.nightHours, "limits.nightHours", 0)
+  };
+}
+
+function parsePricing(value: unknown, path: string): PricingConfig {
+  const raw = requireRecord(value, path);
+  return {
+    currency: requireString(raw.currency, `${path}.currency`),
+    inputPerMillion: requireNumber(raw.inputPerMillion, `${path}.inputPerMillion`, 0),
+    cachedInputPerMillion: requireNumber(raw.cachedInputPerMillion, `${path}.cachedInputPerMillion`, 0),
+    outputPerMillion: requireNumber(raw.outputPerMillion, `${path}.outputPerMillion`, 0)
+  };
+}
+
+function parseProfile(value: unknown, path: string): TirionProfile {
+  const raw = requireRecord(value, path);
+  return {
+    provider: requireString(raw.provider, `${path}.provider`),
+    model: requireString(raw.model, `${path}.model`),
+    pricing: parsePricing(raw.pricing, `${path}.pricing`)
+  };
+}
+
+function parseTirion(value: unknown): TirionConfig {
+  const raw = requireRecord(value, "tirion");
+  const modelProfile = requireString(raw.modelProfile, "tirion.modelProfile");
+  const profilesRaw = requireRecord(raw.profiles, "tirion.profiles");
+  const profiles: Record<string, TirionProfile> = {};
+  for (const [name, profile] of Object.entries(profilesRaw)) {
+    profiles[name] = parseProfile(profile, `tirion.profiles.${name}`);
+  }
+  if (profiles[modelProfile] === undefined) {
+    fail(`tirion.modelProfile "${modelProfile}" is not defined in tirion.profiles`);
+  }
+  return { modelProfile, profiles };
+}
+
+function parsePaths(value: unknown): PathsConfig {
+  const raw = requireRecord(value, "paths");
+  return {
+    stateDir: requireString(raw.stateDir, "paths.stateDir"),
+    runsDir: requireString(raw.runsDir, "paths.runsDir"),
+    worktreesDir: requireString(raw.worktreesDir, "paths.worktreesDir")
+  };
+}
+
+/** Load and validate the night-shift config file. */
+export function loadConfig(path: string): Config {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    throw new Error(`Cannot read config ${path}: ${(error as Error).message}`);
+  }
+  const raw = requireRecord(parsed, "config");
+  return {
+    target: parseTarget(raw.target),
+    github: parseGithub(raw.github),
+    sonar: parseSonar(raw.sonar),
+    commands: parseCommands(raw.commands),
+    rules: parseRules(raw.rules),
+    limits: parseLimits(raw.limits),
+    tirion: parseTirion(raw.tirion),
+    paths: parsePaths(raw.paths)
+  };
+}
+
+/** Read a secret from the file named by the given environment variable. */
+export function readSecret(envName: string): string {
+  const filePath = process.env[envName];
+  if (filePath === undefined || filePath.trim() === "") {
+    throw new Error(`Missing environment variable ${envName}`);
+  }
+  let value: string;
+  try {
+    value = readFileSync(filePath, "utf8").trim();
+  } catch {
+    throw new Error(`Cannot read secret file named by ${envName}`);
+  }
+  if (value === "") throw new Error(`Secret file named by ${envName} is empty`);
+  return value;
+}
