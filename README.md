@@ -96,7 +96,7 @@ node src/cli.ts status
 node src/cli.ts report
 ```
 
-`stop` writes `state/STOP`; the crew ends cleanly after the current step. `resume` continues from the saved ledger and checkpoints. `run` also resumes an interrupted current run.
+`stop` writes `state/STOP`; the crew ends cleanly after the current step. `resume` continues from the saved ledger and checkpoints. `run` also resumes an interrupted current run. For a shift, `stop` writes `STOP` for every target, `status` shows every target, and `report` writes `runs/<shift id>/MORNING.md` and `runs/<shift id>/LOG.md`.
 
 ## Set up and run
 
@@ -111,7 +111,7 @@ node src/cli.ts report
 - Set `GITHUB_TOKEN_FILE` and `SONAR_TOKEN_FILE`. Each variable names a file that holds the secret; never put the secret itself in the environment. `.env.example` shows the shape. The GitHub token needs access to the fork (push, pull requests, checks, merge) and the SonarQube token needs access to the project's issues and scan API.
 - Prepare the target clone at `paths.targetDir` (default `../moment-fork`). Its `origin` must point at the configured fork (`rajj28/moment`). The crew creates worktrees under `paths.worktreesDir` and adds that directory to the clone's `.git/info/exclude`. It also keeps a scan clone at `<targetDir>/.worktrees/.scan`.
 - Turn off Automatic Analysis on the target SonarQube Cloud project when `sonar.scan` is `crew`, because the crew scans pull requests itself. With `sonar.scan` set to `automatic`, the crew does not run the scanner and waits for an existing check run.
-- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization` and `sonar.projectKey`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. The scanner properties in `src/scan.ts` currently set `sonar.sources=src` and `sonar.exclusions=src/test/**`.
+- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization`, `sonar.projectKey`, `sonar.sources` and `sonar.exclusions`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. `sonar.sources` defaults to `src` and `sonar.exclusions` to `src/test/**`. Target configs for knex and nodemailer are included as `night-shift.knex.json` and `night-shift.nodemailer.json`.
 - Start a night:
 
   ```bash
@@ -119,6 +119,14 @@ node src/cli.ts report
   ```
 
   `npm start` runs the same command. Options include `--config PATH`, `--run-id ID` and `--max-items N`.
+- Run several repos in one night with a shift. `shift.json` lists the target configs and `nightHours`; targets run one after another, never in parallel, and share one night end. The last target stays on watch until the shift ends.
+
+  ```bash
+  node src/cli.ts shift [--shift-id ID] [--shift-config FILE]
+  node src/cli.ts check [--shift-config FILE]
+  ```
+
+  `shift` resumes an interrupted shift when run again. Each target keeps its own ledger under run id `<shift id>-<repo>`, and the shift writes `runs/<shift id>/shift.jsonl`, `MORNING.md` and `LOG.md`. `check` is a preflight for every target: clone and origin, clean clone, Node engines and devEngines, `node_modules`, GitHub push access, Sonar token and project, and the `tirion` binary. It prints one line per check and exits 1 if any fails.
 
 ## The unattended run
 
@@ -134,10 +142,10 @@ Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. 
 - The guard checks the diff with text patterns, not a parser.
 - Retries are capped by `limits.retries` (2), then the item becomes `needs-you` and stays in the queue for a later resume.
 - The gate only accepts a completed `success` check from the `sonarqubecloud` GitHub app on the exact pushed commit. If the app is not installed or the check never appears, the item becomes `needs-you` after two waits.
-- In `crew` scan mode, the scanner properties in `src/scan.ts` hardcode `sonar.sources=src` and `sonar.exclusions=src/test/**`, so a different repo layout needs a code change.
+- In `crew` scan mode, `sonar.sources` and `sonar.exclusions` come from the target config (defaults `src` and `src/test/**`), so a different repo layout needs a config change, not a code change.
 - Lessons are best-effort: store errors are logged and ignored, and recall returns at most three lessons for the same rule.
 - The morning report reads only the ledger; missing values show `not recorded`.
-- The crew processes one item at a time.
+- The crew processes one item at a time. A shift runs one target at a time, never in parallel.
 - The crew never waits for a human. `needs-you` items need a later resume.
 - The target must be a fork owned by the configured owner; the crew refuses otherwise.
 - The Coder runs Tirion with `--no-subagents` and `auto-approve-ask`, and tells it not to run tests or network commands. The crew runs tests afterwards.

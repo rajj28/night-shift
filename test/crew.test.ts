@@ -526,6 +526,33 @@ describe("createCrew", () => {
     expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
   });
 
+  it("uses nightEnd instead of nightHours", async () => {
+    const h = setupHarness({ nightHours: 0 });
+    const future = new Date(h.now().getTime() + 3_600_000);
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), nightEnd: future });
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+
+    const h2 = setupHarness({ nightHours: 1 });
+    const past = new Date(h2.now().getTime() - 1);
+    const crew2 = createCrew(h2.deps, { ...crewOptions(h2), nightEnd: past });
+    const result2 = await crew2.run(h2.runId);
+    expect(result2.merged).toEqual([]);
+    expect(h2.coder.calls).toHaveLength(0);
+  });
+
+  it("finishes normally with a clear reason when the queue is empty and whenEmpty is finish", async () => {
+    const h = setupHarness({ issues: [] });
+    const crew = createCrew(h.deps, { ...crewOptions(h), whenEmpty: "finish" });
+    const result = await crew.run(h.runId);
+    expect(result.stopped).toBe(true);
+    expect(result.stopReason).toBe("queue empty");
+    expect(h.coder.calls).toHaveLength(0);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ reason: "queue empty" });
+  });
+
   it("checks Sonar again at intervals while the queue is empty", async () => {
     const h = setupHarness({ nightHours: 0.001 });
     let calls = 0;

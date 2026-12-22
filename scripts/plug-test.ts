@@ -8,6 +8,7 @@ import { createCrew } from "../src/crew.ts";
 import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
 import { issuesToItems, openQueue } from "../src/queue.ts";
+import { runShift, type ShiftPorts } from "../src/shift.ts";
 import { appendLine, readJson, writeJsonAtomic } from "../src/store.ts";
 import type {
   CheckRun,
@@ -38,6 +39,7 @@ const STEP_DELAY_MS = 40;
 const SCAN_DELAY_MS = 100;
 const CHILD_TIMEOUT_MS = 30_000;
 const RUN_ID = "plug-run";
+const SHIFT_ID = "plug-shift";
 
 const FIXTURE_ISSUES: SonarIssue[] = [
   {
@@ -52,6 +54,44 @@ const FIXTURE_ISSUES: SonarIssue[] = [
     key: "k2",
     rule: "javascript:S6861",
     file: "src/lib/b.js",
+    line: 2,
+    message: "use const",
+    status: "OPEN"
+  }
+];
+
+const SHIFT_ISSUES_A: SonarIssue[] = [
+  {
+    key: "s1",
+    rule: "javascript:S7773",
+    file: "src/lib/a.js",
+    line: 1,
+    message: "use Number",
+    status: "OPEN"
+  },
+  {
+    key: "s2",
+    rule: "javascript:S6861",
+    file: "src/lib/b.js",
+    line: 2,
+    message: "use const",
+    status: "OPEN"
+  }
+];
+
+const SHIFT_ISSUES_B: SonarIssue[] = [
+  {
+    key: "s3",
+    rule: "javascript:S7773",
+    file: "src/lib/c.js",
+    line: 1,
+    message: "use Number",
+    status: "OPEN"
+  },
+  {
+    key: "s4",
+    rule: "javascript:S6861",
+    file: "src/lib/d.js",
     line: 2,
     message: "use const",
     status: "OPEN"
@@ -80,7 +120,7 @@ interface LedgerLine {
 interface ChildArgs {
   workdir: string;
   runId: string;
-  mode: "run" | "resume";
+  mode: "run" | "resume" | "shift";
   seed: number;
 }
 
@@ -139,6 +179,35 @@ function setupFixtureRepo(workdir: string): void {
   git(repo, ["add", "."]);
   git(repo, ["commit", "-q", "-m", "fixture"]);
   git(repo, ["remote", "add", "origin", "https://github.com/rajj28/express.git"]);
+}
+
+function setupShiftFixtureRepo(workdir: string, dirName: string, repoName: string): void {
+  const repo = join(workdir, dirName);
+  mkdirSync(join(repo, "src", "lib"), { recursive: true });
+  for (const file of ["a.js", "b.js", "c.js", "d.js"]) {
+    writeFileSync(join(repo, "src", "lib", file), "const value = 1;\n");
+  }
+  git(repo, ["init", "-q", "-b", "master"]);
+  git(repo, ["config", "user.name", "Plug Test"]);
+  git(repo, ["config", "user.email", "plug@example.invalid"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "fixture"]);
+  git(repo, ["remote", "add", "origin", `https://github.com/rajj28/${repoName}.git`]);
+}
+
+function shiftFixtureConfig(repoName: string): Config {
+  const base = fixtureConfig();
+  return {
+    ...base,
+    target: { owner: "rajj28", repo: repoName, branch: "master", upstream: `upstream/${repoName}` },
+    sonar: { ...base.sonar, projectKey: `rajj28_${repoName}` },
+    paths: {
+      stateDir: `state-${repoName}`,
+      runsDir: "runs",
+      worktreesDir: ".worktrees",
+      targetDir: `repo-${repoName}`
+    }
+  };
 }
 
 function diffFor(file: string): string {
@@ -398,7 +467,169 @@ function createFakeCoder(workdir: string): CoderPort {
   };
 }
 
+function createShiftFakeSonar(workdir: string, repoName: string): SonarPort {
+  const issues = readJson<SonarIssue[]>(join(workdir, `sonar-issues-${repoName}.json`)) ?? [];
+  return {
+    async listIssues(): Promise<SonarIssue[]> {
+      return issues.map((issue) => ({ ...issue }));
+    },
+    async getIssue(key: string): Promise<SonarIssue> {
+      await delay(STEP_DELAY_MS);
+      const issue = issues.find((entry) => entry.key === key);
+      if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
+      return { ...issue };
+    }
+  };
+}
+
+function createShiftFakeForge(workdir: string, config: Config): ForgePort {
+  return {
+    async getRepo(): Promise<RepoInfo> {
+      return {
+        owner: config.target.owner,
+        name: config.target.repo,
+        fork: true,
+        parent: { owner: "upstream", name: config.target.repo },
+        defaultBranch: config.target.branch
+      };
+    },
+    async findPullRequest(branch: string): Promise<PullRequest | null> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const matches = prs.filter((pr) => pr.branch === branch);
+      const chosen = matches.find((pr) => pr.state === "open") ?? matches[0];
+      return chosen === undefined ? null : { ...chosen };
+    },
+    async createPullRequest(input: CreatePullRequestInput): Promise<PullRequest> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const existing = prs.find((pr) => pr.branch === input.branch);
+      if (existing !== undefined) return { ...existing };
+      const pushes = readPushes(workdir);
+      const headSha = pushes[input.branch] ?? `sha-${input.branch}`;
+      const number = prs.reduce((max, pr) => Math.max(max, pr.number), 0) + 1;
+      const pr: FakePr = {
+        number,
+        url: `https://github.com/${config.target.owner}/${config.target.repo}/pull/${number}`,
+        branch: input.branch,
+        baseBranch: input.base,
+        headSha,
+        state: "open",
+        merged: false
+      };
+      writePrs(workdir, [...prs, pr]);
+      recordEffect(workdir, { kind: "pr.created", branch: input.branch, number });
+      return { ...pr };
+    },
+    async getPullRequest(number: number): Promise<PullRequest> {
+      await delay(STEP_DELAY_MS);
+      const pr = readPrs(workdir).find((entry) => entry.number === number);
+      if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+      return { ...pr };
+    },
+    async listCheckRuns(sha: string): Promise<CheckRun[]> {
+      await delay(STEP_DELAY_MS);
+      const checks = readJson<Record<string, CheckRun[]>>(join(workdir, "checks.json")) ?? {};
+      return checks[sha] ?? [];
+    },
+    async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const index = prs.findIndex((entry) => entry.number === number);
+      const pr = prs[index];
+      if (pr === undefined) return { merged: false, message: "pull request not found" };
+      if (pr.merged) return { merged: true, sha: pr.headSha, message: "already merged" };
+      if (pr.headSha !== sha) {
+        return { merged: false, message: `head ${pr.headSha} does not match ${sha}` };
+      }
+      prs[index] = { ...pr, merged: true, state: "closed" };
+      writePrs(workdir, prs);
+      recordEffect(workdir, { kind: "pr.merged", branch: pr.branch, number });
+      return { merged: true, sha: pr.headSha, message: "merged" };
+    }
+  };
+}
+
+function createShiftFakeWorkspace(workdir: string, config: Config): WorkspacePort {
+  const repoDir = join(workdir, config.paths.targetDir);
+  return {
+    async prepare(item: Item): Promise<Workspace> {
+      await delay(STEP_DELAY_MS);
+      return {
+        itemId: item.id,
+        branch: `night-shift/${item.id}`,
+        path: join(repoDir, ".worktrees", item.id),
+        baseBranch: config.target.branch
+      };
+    },
+    async diff(item: Item): Promise<string> {
+      await delay(STEP_DELAY_MS);
+      return diffFor(item.file);
+    },
+    async run(item: Item, command: string, _timeoutMs: number): Promise<CommandResult> {
+      await delay(STEP_DELAY_MS);
+      recordEffect(workdir, { kind: "workspace.run", itemId: item.id, command });
+      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    },
+    async commit(item: Item, _message: string): Promise<CommitResult> {
+      await delay(STEP_DELAY_MS);
+      const commits = readCommits(workdir);
+      const existing = commits[item.id];
+      if (existing !== undefined) return { sha: existing, committed: false };
+      const sha = `sha-${item.id}`;
+      writeJsonAtomic(join(workdir, "commits.json"), { ...commits, [item.id]: sha });
+      recordEffect(workdir, { kind: "workspace.commit", itemId: item.id, sha });
+      return { sha, committed: true };
+    },
+    async push(item: Item): Promise<PushResult> {
+      await delay(STEP_DELAY_MS);
+      const branch = `night-shift/${item.id}`;
+      const pushes = readPushes(workdir);
+      const existing = pushes[branch];
+      if (existing !== undefined) return { branch, sha: existing, pushed: false };
+      const sha = `sha-${item.id}`;
+      writeJsonAtomic(join(workdir, "pushes.json"), { ...pushes, [branch]: sha });
+      recordEffect(workdir, { kind: "workspace.push", itemId: item.id, branch, sha });
+      return { branch, sha, pushed: true };
+    },
+    async cleanup(item: Item): Promise<void> {
+      await delay(STEP_DELAY_MS);
+      recordEffect(workdir, { kind: "workspace.cleanup", itemId: item.id });
+    }
+  };
+}
+
+function createShiftPorts(workdir: string, config: Config): ShiftPorts {
+  return {
+    sonar: createShiftFakeSonar(workdir, config.target.repo),
+    forge: createShiftFakeForge(workdir, config),
+    workspace: createShiftFakeWorkspace(workdir, config),
+    coder: createFakeCoder(workdir),
+    scan: createFakeScan(workdir)
+  };
+}
+
+async function shiftChildMain(args: ChildArgs): Promise<number> {
+  const shiftConfigPath = join(args.workdir, "shift.json");
+  let current = Date.now();
+  const now = (): Date => new Date(current);
+  const sleep = async (ms: number): Promise<void> => {
+    await delay(15);
+    current += ms;
+  };
+  const result = await runShift({
+    shiftConfigPath,
+    shiftId: args.runId,
+    now,
+    ports: (config) => createShiftPorts(args.workdir, config),
+    crewOptions: { sonarPollMs: 10, gateTimeoutMs: 1000, gatePollMs: 10, sleep }
+  });
+  console.log(JSON.stringify(result));
+  return 0;
+}
+
 async function childMain(args: ChildArgs): Promise<number> {
+  if (args.mode === "shift") return shiftChildMain(args);
   const config = loadConfig(join(args.workdir, "config.json"));
   const runDir = join(args.workdir, "runs", args.runId);
   const ledger = openLedger(runDir);
@@ -436,7 +667,7 @@ function parseChildArgs(argv: string[]): ChildArgs | null {
   if (!argv.includes("--child")) return null;
   let workdir = "";
   let runId = RUN_ID;
-  let mode: "run" | "resume" = "run";
+  let mode: "run" | "resume" | "shift" = "run";
   let seed = 1;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -447,7 +678,8 @@ function parseChildArgs(argv: string[]): ChildArgs | null {
       runId = argv[index + 1] ?? runId;
       index += 1;
     } else if (arg === "--mode") {
-      mode = argv[index + 1] === "resume" ? "resume" : "run";
+      const value = argv[index + 1];
+      mode = value === "resume" ? "resume" : value === "shift" ? "shift" : "run";
       index += 1;
     } else if (arg === "--seed") {
       seed = Number(argv[index + 1] ?? "1");
@@ -524,7 +756,7 @@ function readJsonLines(path: string): Record<string, unknown>[] {
 function spawnChild(
   workdir: string,
   runId: string,
-  mode: "run" | "resume",
+  mode: "run" | "resume" | "shift",
   seed: number,
   extraEnv: Record<string, string> = {}
 ): { child: ReturnType<typeof spawn>; stdout: () => string; stderr: () => string; exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> } {
@@ -741,7 +973,7 @@ async function runChildUntilScanKill(
 async function runChildToCompletion(
   workdir: string,
   runId: string,
-  mode: "run" | "resume",
+  mode: "run" | "resume" | "shift",
   seed: number
 ): Promise<void> {
   const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed);
@@ -753,6 +985,162 @@ async function runChildToCompletion(
       `Final child exited with code ${result.code} signal ${result.signal}. stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
     );
   }
+}
+
+async function runChildUntilShiftKill(
+  workdir: string,
+  shiftId: string,
+  mode: "run" | "resume" | "shift",
+  seed: number,
+  killNumber: number
+): Promise<string> {
+  const shiftLogPath = join(workdir, "runs", shiftId, "shift.jsonl");
+  const secondLedgerPath = join(workdir, "runs", `${shiftId}-moment`, "ledger.jsonl");
+  const { child, stdout, stderr, exited } = spawnChild(workdir, shiftId, mode, seed);
+  let killed = false;
+  let killPoint = "";
+  const deadline = Date.now() + CHILD_TIMEOUT_MS;
+  while (!killed) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      await exited;
+      throw new Error(`Child timed out before shift kill ${killNumber}`);
+    }
+    const shiftEvents = readJsonLines(shiftLogPath);
+    const secondStarted = shiftEvents.some(
+      (event) => event.kind === "target.started" && event.target === "moment"
+    );
+    if (secondStarted) {
+      const events = readLedgerEvents(secondLedgerPath);
+      const started = events.filter((event) => event.kind === "step.started");
+      if (started.length > 0) {
+        const latest = started[started.length - 1];
+        if (latest !== undefined) {
+          const finished = events.some(
+            (event) =>
+              event.kind === "step.finished" &&
+              event.itemId === latest.itemId &&
+              event.attempt === latest.attempt &&
+              event.step === latest.step
+          );
+          if (!finished) {
+            killPoint = `target=moment item=${latest.itemId ?? "?"} attempt=${latest.attempt ?? "?"} step=${latest.step ?? "?"} (shift second target)`;
+            child.kill("SIGKILL");
+            killed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(2);
+  }
+  const result = await exited;
+  if (!killed) {
+    throw new Error(
+      `Child exited before shift kill ${killNumber} (code ${result.code}, signal ${result.signal}). stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+  return killPoint;
+}
+
+async function checkShiftResults(
+  workdir: string,
+  shiftId: string,
+  configs: Config[],
+  issuesList: SonarIssue[][]
+): Promise<{
+  repeated: number;
+  duplicatePrs: number;
+  lost: string[];
+  details: string[];
+  excludeOk: boolean;
+  shiftResumed: boolean;
+  reportsExist: boolean;
+}> {
+  let repeated = 0;
+  const details: string[] = [];
+  const lost: string[] = [];
+  let excludeOk = true;
+  for (let index = 0; index < configs.length; index += 1) {
+    const config = configs[index];
+    const issues = issuesList[index];
+    if (config === undefined || issues === undefined) continue;
+    const runId = `${shiftId}-${config.target.repo}`;
+    const ledgerPath = join(workdir, config.paths.runsDir, runId, "ledger.jsonl");
+    const events = readLedgerEvents(ledgerPath);
+    const counts = new Map<string, number>();
+    for (const event of events) {
+      if (event.kind !== "step.finished") continue;
+      if (event.itemId === undefined || event.attempt === undefined || event.step === undefined) continue;
+      const key = `${event.itemId}\u0000${event.attempt}\u0000${event.step}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const [key, count] of counts) {
+      if (count > 1) {
+        repeated += count - 1;
+        details.push(`repeated step: ${key.replace(/\u0000/g, " ")} x${count}`);
+      }
+    }
+    const expected = issuesToItems(issues, config).map((item) => item.id);
+    const terminal = new Set<string>();
+    for (const event of events) {
+      if (
+        (event.kind === "item.merged" || event.kind === "item.needs-you") &&
+        event.itemId !== undefined
+      ) {
+        terminal.add(event.itemId);
+      }
+    }
+    const queue = openQueue(join(workdir, config.paths.stateDir));
+    const queueItems = queue.list();
+    for (const id of expected) {
+      const queueItem = queueItems.find((item) => item.id === id);
+      if (
+        !terminal.has(id) ||
+        queueItem === undefined ||
+        (queueItem.status !== "merged" && queueItem.status !== "needs-you")
+      ) {
+        lost.push(`${config.target.repo}:${id}`);
+      }
+    }
+    const excludePath = join(workdir, config.paths.targetDir, ".git", "info", "exclude");
+    const exclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+    const repoExcludeOk = exclude
+      .split("\n")
+      .some((line) => line.trim() === ".worktrees/" || line.trim() === ".worktrees");
+    if (!repoExcludeOk) excludeOk = false;
+  }
+  const effects = readJsonLines(join(workdir, "effects.jsonl"));
+  const prCounts = new Map<string, number>();
+  for (const effect of effects) {
+    if (effect.kind === "pr.created" && typeof effect.branch === "string") {
+      prCounts.set(effect.branch, (prCounts.get(effect.branch) ?? 0) + 1);
+    }
+  }
+  let duplicatePrs = 0;
+  for (const [branch, count] of prCounts) {
+    if (count > 1) {
+      duplicatePrs += count - 1;
+      details.push(`duplicate PR creation: ${branch} x${count}`);
+    }
+  }
+  const shiftEvents = readJsonLines(join(workdir, "runs", shiftId, "shift.jsonl"));
+  const shiftResumed = shiftEvents.some((event) => event.kind === "shift.resumed");
+  const shiftFinished = shiftEvents.some((event) => event.kind === "shift.finished");
+  const reportsExist =
+    existsSync(join(workdir, "runs", shiftId, "MORNING.md")) &&
+    existsSync(join(workdir, "runs", shiftId, "LOG.md"));
+  if (!shiftFinished) details.push("shift did not finish");
+  return {
+    repeated,
+    duplicatePrs,
+    lost,
+    details,
+    excludeOk,
+    shiftResumed: shiftResumed && shiftFinished,
+    reportsExist
+  };
 }
 
 async function checkResults(
@@ -837,6 +1225,51 @@ async function checkResults(
   return { repeated, duplicatePrs, lost, details, failedLessons, successLessons };
 }
 
+async function runShiftPlugScenario(seed: number): Promise<{ ok: boolean; workdir: string }> {
+  const workdir = mkdtempSync(join(tmpdir(), "night-shift-plug-shift-"));
+  const configA = shiftFixtureConfig("express");
+  const configB = shiftFixtureConfig("moment");
+  setupShiftFixtureRepo(workdir, "repo-express", "express");
+  setupShiftFixtureRepo(workdir, "repo-moment", "moment");
+  writeFileSync(join(workdir, "config-express.json"), JSON.stringify(configA, null, 2));
+  writeFileSync(join(workdir, "config-moment.json"), JSON.stringify(configB, null, 2));
+  writeFileSync(
+    join(workdir, "shift.json"),
+    JSON.stringify(
+      { nightHours: 0.002, targets: ["config-express.json", "config-moment.json"] },
+      null,
+      2
+    )
+  );
+  writeFileSync(join(workdir, "sonar-issues-express.json"), JSON.stringify(SHIFT_ISSUES_A, null, 2));
+  writeFileSync(join(workdir, "sonar-issues-moment.json"), JSON.stringify(SHIFT_ISSUES_B, null, 2));
+  const killPoint = await runChildUntilShiftKill(workdir, SHIFT_ID, "shift", seed, 1);
+  console.log(`kill shift: ${killPoint}`);
+  await runChildToCompletion(workdir, SHIFT_ID, "shift", seed);
+  const result = await checkShiftResults(
+    workdir,
+    SHIFT_ID,
+    [configA, configB],
+    [SHIFT_ISSUES_A, SHIFT_ISSUES_B]
+  );
+  console.log(`shift work repeated: ${result.repeated}`);
+  console.log(`shift items lost: ${result.lost.length}`);
+  console.log(`shift duplicate PRs: ${result.duplicatePrs}`);
+  console.log(`shift worktrees excluded: ${result.excludeOk}`);
+  console.log(`shift resumed: ${result.shiftResumed}`);
+  console.log(`shift reports: ${result.reportsExist}`);
+  for (const detail of result.details) console.log(`  ${detail}`);
+  const ok =
+    result.repeated === 0 &&
+    result.lost.length === 0 &&
+    result.duplicatePrs === 0 &&
+    result.excludeOk &&
+    result.shiftResumed &&
+    result.reportsExist;
+  if (ok) rmSync(workdir, { recursive: true, force: true });
+  return { ok, workdir };
+}
+
 async function parentMain(seed: number): Promise<number> {
   const workdir = mkdtempSync(join(tmpdir(), "night-shift-plug-"));
   const config = fixtureConfig();
@@ -884,6 +1317,11 @@ async function parentMain(seed: number): Promise<number> {
     result.successLessons !== 1;
   if (failed) {
     console.log(`workdir kept at ${workdir}`);
+    return 1;
+  }
+  const shiftResult = await runShiftPlugScenario(seed);
+  if (!shiftResult.ok) {
+    console.log(`shift workdir kept at ${shiftResult.workdir}`);
     return 1;
   }
   rmSync(workdir, { recursive: true, force: true });

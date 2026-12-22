@@ -1,0 +1,75 @@
+{
+  "target": {
+    "owner": "rajj28",
+    "repo": "nodemailer",
+    "branch": "master",
+    "upstream": "nodemailer/nodemailer"
+  },
+  "github": {
+    "apiUrl": "https://api.github.com"
+  },
+  "sonar": {
+    "hostUrl": "https://sonarcloud.io",
+    "organization": "rajj28",
+    "projectKey": "rajj28_nodemailer",
+    "scan": "crew",
+    "sources": "lib",
+    "exclusions": "test/**"
+  },
+  "commands": {
+    "test": "npm test",
+    "lint": "npm run lint"
+  },
+  "rules": {
+    "allow": [
+      "javascript:S7772",
+      "javascript:S7781",
+      "javascript:S7758",
+      "javascript:S7755",
+      "javascript:S7718",
+      "javascript:S7773",
+      "javascript:S7776",
+      "javascript:S7763"
+    ],
+    "include": [
+      "lib/"
+    ],
+    "exclude": [
+      "test/"
+    ],
+    "notes": {
+      "javascript:S7781": "replaceAll needs a global regex or a string; keep the same matches and flags when replacing replace().",
+      "javascript:S7755": ".at() differs from [length - n] for array-likes and strings without .at, and for assignments; only replace reads where the value is a real array or string.",
+      "javascript:S7758": "codePointAt differs from charCodeAt for surrogate pairs; leave it when the code works on UTF-16 units.",
+      "javascript:S7718": "Number.parseInt is not affected by a local or global parseInt override; only replace the global parseInt and leave shadowed or reassigned parseInt alone.",
+      "javascript:S7763": "includes differs from indexOf: Array#includes uses SameValueZero (NaN matches, holes are undefined) and String#includes throws on a RegExp. Only replace indexOf checks where those cases cannot occur."
+    }
+  },
+  "limits": {
+    "retries": 2,
+    "maxChangedLines": 200,
+    "itemTimeoutMs": 1800000,
+    "nightHours": 8
+  },
+  "tirion": {
+    "modelProfile": "sarvam",
+    "profiles": {
+      "sarvam": {
+        "provider": "sarvam",
+        "model": "deepseekv4.1-flash-1214",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 14,
+          "cachedInputPerMillion": 0.25,
+          "outputPerMillion": 55
+        }
+      }
+    }
+  },
+  "paths": {
+    "stateDir": "state/nodemailer",
+    "runsDir": "runs",
+    "worktreesDir": ".worktrees",
+    "targetDir": "../nodemailer-fork"
+  }
+}

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
 import type { LedgerEvent } from "./types.ts";
@@ -16,6 +16,7 @@ interface NeedsYouItem {
   itemId: string;
   reason: string;
   repro: string;
+  links?: string[];
 }
 
 interface Failure {
@@ -70,7 +71,7 @@ function firstNumber(data: Record<string, unknown>, keys: string[]): number | nu
   return null;
 }
 
-function eventData(event: LedgerEvent): Record<string, unknown> {
+function eventData(event: { data?: unknown }): Record<string, unknown> {
   return isRecord(event.data) ? event.data : {};
 }
 
@@ -435,4 +436,443 @@ export function writeMorningReport(runDir: string): string {
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, "MORNING.md"), markdown, "utf8");
   return markdown;
+}
+
+interface ShiftEvent {
+  ts: string;
+  kind: string;
+  shiftId?: string;
+  target?: string;
+  runId?: string;
+  data?: unknown;
+}
+
+interface ShiftTargetInfo {
+  repo: string;
+  runId: string;
+  runDir: string;
+}
+
+function readJsonLines<T>(path: string): T[] {
+  if (!existsSync(path)) return [];
+  const lines = readFileSync(path, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+  const result: T[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    try {
+      result.push(JSON.parse(line) as T);
+    } catch (error) {
+      if (index !== lines.length - 1) throw error;
+    }
+  }
+  return result;
+}
+
+function readShiftEvents(shiftDir: string): ShiftEvent[] {
+  return readJsonLines<ShiftEvent>(join(shiftDir, "shift.jsonl"));
+}
+
+function readTargetLedger(runDir: string): LedgerEvent[] {
+  return readJsonLines<LedgerEvent>(join(runDir, "ledger.jsonl"));
+}
+
+function resolveShiftId(events: ShiftEvent[], shiftDir: string): string {
+  for (const event of events) {
+    if (typeof event.shiftId === "string" && event.shiftId.trim() !== "") return event.shiftId;
+  }
+  return basename(shiftDir);
+}
+
+function shiftTargets(events: ShiftEvent[]): ShiftTargetInfo[] {
+  const started = events.find((event) => event.kind === "shift.started");
+  const data = started === undefined ? {} : eventData(started);
+  const rawTargets = Array.isArray(data.targets) ? data.targets : [];
+  const targets: ShiftTargetInfo[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTargets) {
+    if (!isRecord(raw)) continue;
+    const repo = typeof raw.repo === "string" ? raw.repo : "";
+    const runId = typeof raw.runId === "string" ? raw.runId : "";
+    const runDir = typeof raw.runDir === "string" ? raw.runDir : "";
+    if (repo === "" || runId === "" || runDir === "" || seen.has(repo)) continue;
+    seen.add(repo);
+    targets.push({ repo, runId, runDir });
+  }
+  if (targets.length > 0) return targets;
+  for (const event of events) {
+    if (event.kind !== "target.started") continue;
+    const targetData = eventData(event);
+    const repo = event.target ?? (typeof targetData.repo === "string" ? targetData.repo : "");
+    const runId = event.runId ?? (typeof targetData.runId === "string" ? targetData.runId : "");
+    const runDir = typeof targetData.runDir === "string" ? targetData.runDir : "";
+    if (repo === "" || runId === "" || runDir === "" || seen.has(repo)) continue;
+    seen.add(repo);
+    targets.push({ repo, runId, runDir });
+  }
+  return targets;
+}
+
+function linksForItem(events: LedgerEvent[], itemId: string): string[] {
+  const links: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value === "string" && /^https?:\/\//i.test(value) && !seen.has(value)) {
+      seen.add(value);
+      links.push(value);
+    }
+  };
+  for (const event of events) {
+    if (event.itemId !== itemId) continue;
+    const data = eventData(event);
+    add(data.prUrl);
+    add(data.pullRequestUrl);
+    add(data.gateUrl);
+    add(data.checkUrl);
+    add(data.url);
+    const pr = isRecord(data.pr) ? data.pr : {};
+    add(pr.url);
+    const gate = isRecord(data.gate) ? data.gate : {};
+    add(gate.url);
+  }
+  return links;
+}
+
+function linkFromData(data: Record<string, unknown>): string {
+  for (const key of ["prUrl", "pullRequestUrl", "gateUrl", "checkUrl", "url", "html_url"]) {
+    const value = data[key];
+    if (typeof value === "string" && /^https?:\/\//i.test(value)) return value;
+  }
+  for (const key of ["pr", "gate"]) {
+    const nested = data[key];
+    if (isRecord(nested)) {
+      const link = linkFromData(nested);
+      if (link !== "") return link;
+    }
+  }
+  return "";
+}
+
+function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): string {
+  const shiftId = resolveShiftId(shiftEvents, shiftDir);
+  const targets = shiftTargets(shiftEvents);
+  const merged: MergedItem[] = [];
+  const needsYou: NeedsYouItem[] = [];
+  const failures: Failure[] = [];
+  const repeated: RepeatedWork[] = [];
+  const sonarSections: string[] = [];
+  const allTimes: number[] = [];
+  let totalEvents = 0;
+  let crashesSum = 0;
+  let crashesMissing = false;
+  let usageInput = 0;
+  let usageCached = 0;
+  let usageOutput = 0;
+  let usageCost = 0;
+  let usageCount = 0;
+  let usageCostMissing = false;
+  for (const target of targets) {
+    const events = readTargetLedger(target.runDir);
+    totalEvents += events.length;
+    for (const event of events) {
+      const ms = Date.parse(event.ts);
+      if (Number.isFinite(ms)) allTimes.push(ms);
+    }
+    for (const item of extractMerged(events)) {
+      merged.push({ ...item, itemId: `${target.repo}/${item.itemId}` });
+    }
+    for (const item of extractNeedsYou(events, target.runId)) {
+      needsYou.push({
+        ...item,
+        itemId: `${target.repo}/${item.itemId}`,
+        links: linksForItem(events, item.itemId)
+      });
+    }
+    for (const failure of extractFailures(events)) {
+      const itemId = failure.itemId === "run" ? target.repo : `${target.repo}/${failure.itemId}`;
+      failures.push({ ...failure, itemId });
+    }
+    const targetRepeated = extractRepeated(events);
+    if (targetRepeated !== null) {
+      for (const entry of targetRepeated) {
+        repeated.push({ ...entry, itemId: `${target.repo}/${entry.itemId}` });
+      }
+    }
+    const crashes = countCrashes(events);
+    if (crashes === null) crashesMissing = true;
+    else crashesSum += crashes;
+    const usage = sumUsage(events);
+    if (usage !== null) {
+      usageCount += 1;
+      usageInput += usage.inputTokens;
+      usageCached += usage.cachedInputTokens;
+      usageOutput += usage.outputTokens;
+      if (usage.costInr === null) usageCostMissing = true;
+      else usageCost += usage.costInr;
+    }
+    const sonar = extractSonar(events);
+    sonarSections.push(
+      `## ${target.repo}\n- Sonar issues: before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}`
+    );
+  }
+  for (const event of shiftEvents) {
+    if (event.kind !== "target.failed") continue;
+    const data = eventData(event);
+    const error = firstString(data, ["error", "reason"]) ?? NOT_RECORDED;
+    failures.push({
+      itemId: event.target ?? "target",
+      attempt: null,
+      step: "target.failed",
+      detail: error
+    });
+  }
+  const hasEvents = totalEvents > 0;
+  const mergedCount = hasEvents ? merged.length : null;
+  const needsYouCount = hasEvents ? needsYou.length : null;
+  const crashes = targets.length === 0 ? null : crashesMissing ? null : crashesSum;
+  const hours =
+    allTimes.length === 0
+      ? null
+      : Math.max(0, Math.max(...allTimes) - Math.min(...allTimes)) / 3_600_000;
+  const usage =
+    usageCount === 0
+      ? null
+      : {
+          inputTokens: usageInput,
+          cachedInputTokens: usageCached,
+          outputTokens: usageOutput,
+          costInr: usageCostMissing ? null : usageCost
+        };
+  const repeatedResult = totalEvents === 0 ? null : repeated;
+  const whatWentWrong =
+    failures.length === 0
+      ? "nothing recorded"
+      : `${failures.length} failure${failures.length === 1 ? "" : "s"}`;
+  const summary = [
+    `Merged: ${formatCount(mergedCount)}.`,
+    `Needs you: ${formatCount(needsYouCount)}.`,
+    `What went wrong: ${whatWentWrong}.`
+  ].join("\n");
+  const needsYouText =
+    needsYou.length === 0
+      ? "None recorded."
+      : needsYou
+          .map((item) => {
+            const links =
+              item.links === undefined || item.links.length === 0
+                ? `link: ${NOT_RECORDED}`
+                : `links: ${item.links.map((url) => `[link](${url})`).join(", ")}`;
+            return `- \`${item.itemId}\` — reason: ${item.reason}; ${links}\n  Repro: \`${item.repro}\``;
+          })
+          .join("\n");
+  const repeatedText =
+    repeatedResult === null
+      ? NOT_RECORDED
+      : repeatedResult.length === 0
+        ? "None recorded."
+        : repeatedResult
+            .map(
+              (entry) =>
+                `- \`${entry.itemId}\` attempt ${entry.attempt} step \`${entry.step}\`: ${entry.count} step.finished events`
+            )
+            .join("\n");
+  return [
+    `# Morning report — ${shiftId}`,
+    "",
+    summary,
+    "",
+    "## Needs you",
+    needsYouText,
+    "",
+    "## What went wrong",
+    renderFailures(failures),
+    "",
+    "## Repos",
+    sonarSections.length === 0 ? "None recorded." : sonarSections.join("\n\n"),
+    "",
+    "## Hours unattended",
+    `- ${formatHours(hours)}`,
+    "",
+    "## Crashes survived",
+    `- ${formatCount(crashes)}`,
+    "",
+    "## Work repeated",
+    repeatedText,
+    "",
+    "## Tokens and cost",
+    `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
+    `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
+    `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
+    `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ""
+  ].join("\n");
+}
+
+function formatLocalTime(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absolute = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} ${offset}`;
+}
+
+function describeLedgerEvent(event: LedgerEvent): string {
+  const data = eventData(event);
+  const item = event.itemId ?? "";
+  const attempt = typeof event.attempt === "number" ? ` attempt ${event.attempt}` : "";
+  switch (event.kind) {
+    case "crew.started":
+      return "crew started";
+    case "crew.resumed":
+      return "crew resumed after a restart";
+    case "crew.stopped": {
+      const reason = firstString(data, ["reason", "error"]);
+      return reason === null ? "crew stopped" : `crew stopped: ${reason}`;
+    }
+    case "step.started":
+      return `started ${event.step ?? "step"} for ${item}${attempt}`;
+    case "step.finished": {
+      const findings = Array.isArray(data.findings)
+        ? data.findings.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+        : [];
+      const error = firstString(data, ["error", "reason"]);
+      const failed = data.ok === false || error !== null || findings.length > 0;
+      if (!failed) return `finished ${event.step ?? "step"} for ${item}${attempt}`;
+      const detail = error ?? (findings.length > 0 ? findings.join("; ") : "failed");
+      return `failed ${event.step ?? "step"} for ${item}${attempt}: ${detail}`;
+    }
+    case "handoff": {
+      const status = firstString(data, ["status"]);
+      const reason = firstString(data, ["reason"]);
+      const findings = Array.isArray(data.findings)
+        ? data.findings.filter((entry): entry is string => typeof entry === "string").join("; ")
+        : "";
+      let detail = status ?? reason ?? findings;
+      if (detail === "" && Object.keys(data).length > 0) {
+        detail = Object.entries(data)
+          .map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`)
+          .join(", ");
+      }
+      return `handed ${item === "" ? "work" : item} from ${event.agent} to ${event.to ?? "next"}${detail === "" ? "" : `: ${detail}`}`;
+    }
+    case "item.merged":
+      return `merged ${item}`;
+    case "item.needs-you": {
+      const reason = firstString(data, ["reason"]) ?? NOT_RECORDED;
+      return `needs you: ${item} — ${reason}`;
+    }
+    case "lesson.saved":
+      return `saved a lesson for ${item === "" ? "the crew" : item}`;
+    case "service.waiting": {
+      const service = firstString(data, ["service"]) ?? "service";
+      const waitMs = firstNumber(data, ["waitMs", "delayMs"]);
+      const reason = firstString(data, ["reason"]);
+      return `waiting on ${service}${waitMs === null ? "" : ` for ${waitMs} ms`}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "scan.started": {
+      const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
+      return `started ${kind} scan`;
+    }
+    case "scan.finished": {
+      const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
+      const result = firstString(data, ["result"]) ?? (data.ok === true ? "success" : "finished");
+      const reason = firstString(data, ["reason"]);
+      return `finished ${kind} scan: ${result}${reason === null ? "" : ` (${reason})`}`;
+    }
+    default:
+      return event.kind;
+  }
+}
+
+function describeShiftEvent(event: ShiftEvent): string {
+  const data = eventData(event);
+  switch (event.kind) {
+    case "shift.started":
+      return "shift started";
+    case "shift.resumed":
+      return "shift resumed after a restart";
+    case "shift.finished": {
+      const reason = firstString(data, ["reason"]);
+      return reason === null ? "shift finished" : `shift finished: ${reason}`;
+    }
+    case "target.started":
+      return `started target ${event.target ?? ""}`.trim();
+    case "target.finished": {
+      const mergedCount = firstNumber(data, ["merged"]);
+      const needsYouCount = firstNumber(data, ["needsYou"]);
+      const parts: string[] = [];
+      if (mergedCount !== null) parts.push(`merged ${mergedCount}`);
+      if (needsYouCount !== null) parts.push(`needs you ${needsYouCount}`);
+      return `finished target ${event.target ?? ""}${parts.length === 0 ? "" : ` (${parts.join(", ")})`}`.trim();
+    }
+    case "target.failed": {
+      const error = firstString(data, ["error", "reason"]) ?? NOT_RECORDED;
+      return `target ${event.target ?? ""} failed: ${error}`.trim();
+    }
+    default:
+      return event.kind;
+  }
+}
+
+function buildShiftLog(shiftDir: string, shiftEvents: ShiftEvent[]): string {
+  const targets = shiftTargets(shiftEvents);
+  interface LogLine {
+    ts: number;
+    seq: number;
+    text: string;
+  }
+  const lines: LogLine[] = [];
+  let seq = 0;
+  const addLine = (ts: string, repo: string, agent: string, what: string, link: string): void => {
+    const ms = Date.parse(ts);
+    const time = Number.isFinite(ms) ? formatLocalTime(new Date(ms)) : ts;
+    lines.push({
+      ts: Number.isFinite(ms) ? ms : 0,
+      seq,
+      text: `| ${time} | ${repo} | ${agent} | ${what} | ${link === "" ? "-" : link} |`
+    });
+    seq += 1;
+  };
+  for (const event of shiftEvents) {
+    addLine(
+      event.ts,
+      event.target ?? "shift",
+      "dispatcher",
+      describeShiftEvent(event),
+      linkFromData(eventData(event))
+    );
+  }
+  for (const target of targets) {
+    for (const event of readTargetLedger(target.runDir)) {
+      addLine(
+        event.ts,
+        target.repo,
+        event.agent,
+        describeLedgerEvent(event),
+        linkFromData(eventData(event))
+      );
+    }
+  }
+  lines.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+  return [
+    `# Night log — ${resolveShiftId(shiftEvents, shiftDir)}`,
+    "",
+    "| Local time | Repo | Agent | What happened | Link |",
+    "|---|---|---|---|---|",
+    ...lines.map((line) => line.text),
+    ""
+  ].join("\n");
+}
+
+/** Write runs/<shiftId>/MORNING.md and LOG.md from the shift log and target ledgers. */
+export function writeShiftReport(shiftDir: string): string {
+  const shiftEvents = readShiftEvents(shiftDir);
+  const morning = buildShiftMorningReport(shiftDir, shiftEvents);
+  const log = buildShiftLog(shiftDir, shiftEvents);
+  mkdirSync(shiftDir, { recursive: true });
+  writeFileSync(join(shiftDir, "MORNING.md"), morning, "utf8");
+  writeFileSync(join(shiftDir, "LOG.md"), log, "utf8");
+  return morning;
 }

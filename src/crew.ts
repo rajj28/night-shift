@@ -94,6 +94,10 @@ export interface CrewOptions {
   prHeadTimeoutMs?: number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Fixed end of the night; replaces the nightHours calculation. */
+  nightEnd?: Date;
+  /** What to do when the queue is empty after a scan and refresh: wait (default) or finish. */
+  whenEmpty?: "wait" | "finish";
 }
 
 type StepResult = Record<string, unknown> & { ok: boolean };
@@ -2062,6 +2066,11 @@ async function runLoop(
       await scanBaseIfNeeded(deps, runId);
       const added = await refreshQueueFromSonar(deps, runId);
       if (added > 0) continue;
+      if (options.whenEmpty === "finish") {
+        stopped = true;
+        stopReason = "queue empty";
+        break;
+      }
       const remaining = nightEnd - nightNow();
       if (remaining <= 0) break;
       const waitMs = Math.min(options.sonarPollMs ?? 60_000, remaining);
@@ -2132,7 +2141,7 @@ async function logCrewError(
 ): Promise<void> {
   const message = errorMessage(error);
   const sonarAfter = await safeSonarCount(deps);
-  const data: Record<string, unknown> = { error: message };
+  const data: Record<string, unknown> = { error: shortReason(message) };
   if (sonarAfter !== undefined) {
     data.sonarAfter = sonarAfter;
     data.sonarIssues = sonarAfter;
@@ -2176,7 +2185,9 @@ async function finishRun(
     needsYou: needsYou.length
   });
   writeReportIfPossible(deps.config, runId);
-  return { runId, merged, needsYou, stopped: loop.stopped };
+  const result: CrewResult = { runId, merged, needsYou, stopped: loop.stopped };
+  if (loop.stopReason !== undefined) result.stopReason = loop.stopReason;
+  return result;
 }
 
 async function runNight(
@@ -2196,13 +2207,16 @@ async function runNight(
       runId,
       agent: "dispatcher",
       kind: "crew.stopped",
-      data: { error: message }
+      data: { error: shortReason(message) }
     });
     throw error;
   }
   const shouldResume = resume || isInterrupted(deps.ledger.read());
   const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
-  const nightEnd = startedAt.getTime() + deps.config.limits.nightHours * 3_600_000;
+  const nightEnd =
+    options.nightEnd !== undefined
+      ? options.nightEnd.getTime()
+      : startedAt.getTime() + deps.config.limits.nightHours * 3_600_000;
   const realStart = Date.now();
   const injectedStart = now().getTime();
   const nightNow = (): number =>

@@ -22,5 +22,12 @@ describe("plug-test", () => {
     expect(output).toContain("worktrees excluded: true");
     expect(output).toContain("lessons for failed try: 1");
     expect(output).toContain("lessons for merged retry: 1");
+    expect(output).toContain("kill shift:");
+    expect(output).toContain("shift work repeated: 0");
+    expect(output).toContain("shift items lost: 0");
+    expect(output).toContain("shift duplicate PRs: 0");
+    expect(output).toContain("shift worktrees excluded: true");
+    expect(output).toContain("shift resumed: true");
+    expect(output).toContain("shift reports: true");
   }, 60_000);
 });

@@ -91,6 +91,84 @@ describe("loadConfig", () => {
     });
   });
 
+  it("defaults sonar.sources and sonar.exclusions and accepts custom values", () => {
+    const dir = tempDir();
+    const defaults = loadConfig(writeConfig(dir, validConfig()));
+    expect(defaults.sonar.sources).toBe("src");
+    expect(defaults.sonar.exclusions).toBe("src/test/**");
+
+    const custom = validConfig();
+    (custom.sonar as Record<string, unknown>).sources = "lib";
+    (custom.sonar as Record<string, unknown>).exclusions = "test/**";
+    const loaded = loadConfig(writeConfig(dir, custom));
+    expect(loaded.sonar.sources).toBe("lib");
+    expect(loaded.sonar.exclusions).toBe("test/**");
+
+    const bad = validConfig();
+    (bad.sonar as Record<string, unknown>).sources = "";
+    expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/sonar.sources/);
+  });
+
+  it("loads the knex and nodemailer target configs", () => {
+    const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
+    expect(knex.target).toEqual({
+      owner: "rajj28",
+      repo: "knex",
+      branch: "master",
+      upstream: "knex/knex"
+    });
+    expect(knex.sonar.projectKey).toBe("rajj28_knex");
+    expect(knex.sonar.sources).toBe("lib");
+    expect(knex.sonar.exclusions).toBe("test/**");
+    expect(knex.commands).toEqual({ test: "npm run test:unit-only", lint: "npm run lint" });
+    expect(knex.rules.allow).toEqual([
+      "javascript:S7772",
+      "javascript:S7781",
+      "javascript:S7773",
+      "javascript:S7718",
+      "javascript:S7786",
+      "javascript:S7755",
+      "javascript:S7746"
+    ]);
+    expect(knex.rules.include).toEqual(["lib/"]);
+    expect(knex.rules.exclude).toEqual(["test/"]);
+    expect(knex.rules.notes?.["javascript:S7781"]).toContain("replaceAll");
+    expect(knex.rules.notes?.["javascript:S7755"]).toContain(".at()");
+    expect(knex.rules.notes?.["javascript:S7718"]).toContain("parseInt");
+    expect(knex.rules.notes?.["javascript:S7772"]).toBeUndefined();
+    expect(knex.paths.stateDir).toBe("state/knex");
+    expect(knex.paths.targetDir).toBe("../knex-fork");
+
+    const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
+    expect(nodemailer.target).toEqual({
+      owner: "rajj28",
+      repo: "nodemailer",
+      branch: "master",
+      upstream: "nodemailer/nodemailer"
+    });
+    expect(nodemailer.sonar.projectKey).toBe("rajj28_nodemailer");
+    expect(nodemailer.sonar.sources).toBe("lib");
+    expect(nodemailer.sonar.exclusions).toBe("test/**");
+    expect(nodemailer.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(nodemailer.rules.allow).toEqual([
+      "javascript:S7772",
+      "javascript:S7781",
+      "javascript:S7758",
+      "javascript:S7755",
+      "javascript:S7718",
+      "javascript:S7773",
+      "javascript:S7776",
+      "javascript:S7763"
+    ]);
+    expect(nodemailer.rules.include).toEqual(["lib/"]);
+    expect(nodemailer.rules.exclude).toEqual(["test/"]);
+    expect(nodemailer.rules.notes?.["javascript:S7758"]).toContain("surrogate");
+    expect(nodemailer.rules.notes?.["javascript:S7763"]).toContain("includes");
+    expect(nodemailer.rules.notes?.["javascript:S7776"]).toBeUndefined();
+    expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
+    expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
+  });
+
   it("defaults sonar.scan to automatic and rejects unknown modes", () => {
     const dir = tempDir();
     const config = validConfig();

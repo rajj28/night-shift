@@ -12,6 +12,20 @@ import { createSonar } from "./sonar.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import { createTirionCoder } from "./coder.ts";
 import { createWorkspace } from "./worktree.ts";
+import {
+  checkShift,
+  currentShiftId,
+  DEFAULT_SHIFT_CONFIG,
+  reportShift,
+  runShift,
+  shiftStatus,
+  stopShift,
+  type CheckOptions,
+  type CheckSummary,
+  type ShiftPorts,
+  type ShiftResult,
+  type ShiftStatus
+} from "./shift.ts";
 import type {
   CoderPort,
   Config,
@@ -52,15 +66,27 @@ export interface CliResumeOptions {
 export interface CliStatusOptions {
   configPath?: string;
   runId?: string;
+  shiftConfigPath?: string;
 }
 
 export interface CliStopOptions {
   configPath?: string;
+  shiftConfigPath?: string;
 }
 
 export interface CliReportOptions {
   configPath?: string;
   runId?: string;
+  shiftConfigPath?: string;
+  shiftId?: string;
+}
+
+export interface CliShiftOptions {
+  shiftConfigPath?: string;
+  shiftId?: string;
+  now?: () => Date;
+  ports?: ShiftPorts | ((config: Config, configPath: string) => ShiftPorts);
+  crewOptions?: CrewOptions;
 }
 
 export interface StatusResult {
@@ -72,6 +98,7 @@ export interface StatusResult {
   queued: number;
   active: number;
   lastEvent?: LedgerEvent;
+  shift?: ShiftStatus;
 }
 
 interface CurrentRun {
@@ -82,6 +109,8 @@ interface CurrentRun {
 interface ParsedArgs {
   command: string | undefined;
   configPath: string | undefined;
+  shiftConfigPath: string | undefined;
+  shiftId: string | undefined;
   runId: string | undefined;
   maxItems: number | undefined;
   json: boolean;
@@ -246,11 +275,28 @@ export async function status(options: CliStatusOptions = {}): Promise<StatusResu
     const lastEvent = events[events.length - 1];
     if (lastEvent !== undefined) result.lastEvent = lastEvent;
   }
+  if (
+    options.shiftConfigPath !== undefined ||
+    (options.configPath === undefined && hasCurrentShift())
+  ) {
+    result.shift = shiftStatus({ shiftConfigPath: options.shiftConfigPath });
+  }
   return result;
 }
 
-/** Write the STOP file in the state directory. */
+function hasCurrentShift(): boolean {
+  try {
+    return currentShiftId() !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Write the STOP file in the state directory, or in every target of a shift. */
 export function stop(options: CliStopOptions = {}): string {
+  if (options.shiftConfigPath !== undefined) {
+    return stopShift({ shiftConfigPath: options.shiftConfigPath }).join("\n");
+  }
   const config = loadConfig(configPathOf(options));
   const stateDir = stateDirOf(config);
   mkdirSync(stateDir, { recursive: true });
@@ -259,17 +305,43 @@ export function stop(options: CliStopOptions = {}): string {
   return path;
 }
 
-/** Write and return the morning report for the current or named run. */
+/** Write and return the morning report for the current or named run or shift. */
 export function report(options: CliReportOptions = {}): string {
+  if (options.shiftConfigPath !== undefined || options.shiftId !== undefined) {
+    return reportShift({ shiftConfigPath: options.shiftConfigPath, shiftId: options.shiftId });
+  }
   const config = loadConfig(configPathOf(options));
   const runId = resolveRunIdForResume(config, options);
   return writeMorningReport(join(runsDirOf(config), runId));
+}
+
+/** Run a shift over every target in shift.json. */
+export async function shift(options: CliShiftOptions = {}): Promise<ShiftResult> {
+  return runShift({
+    shiftConfigPath:
+      options.shiftConfigPath ?? process.env.NIGHT_SHIFT_SHIFT_CONFIG ?? DEFAULT_SHIFT_CONFIG,
+    shiftId: options.shiftId,
+    now: options.now,
+    ports: options.ports,
+    crewOptions: options.crewOptions
+  });
+}
+
+/** Preflight every target of the shift. */
+export async function check(options: CheckOptions = {}): Promise<CheckSummary> {
+  return checkShift({
+    ...options,
+    shiftConfigPath:
+      options.shiftConfigPath ?? process.env.NIGHT_SHIFT_SHIFT_CONFIG ?? DEFAULT_SHIFT_CONFIG
+  });
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
   const parsed: ParsedArgs = {
     command: undefined,
     configPath: undefined,
+    shiftConfigPath: undefined,
+    shiftId: undefined,
     runId: undefined,
     maxItems: undefined,
     json: false,
@@ -287,12 +359,20 @@ function parseArgs(argv: string[]): ParsedArgs {
       parsed.json = true;
       continue;
     }
-    if (arg === "--config" || arg === "--run-id" || arg === "--max-items") {
+    if (
+      arg === "--config" ||
+      arg === "--run-id" ||
+      arg === "--max-items" ||
+      arg === "--shift-config" ||
+      arg === "--shift-id"
+    ) {
       const value = argv[index + 1];
       index += 1;
       if (value === undefined) throw new Error(`Missing value for ${arg}`);
       if (arg === "--config") parsed.configPath = value;
       else if (arg === "--run-id") parsed.runId = value;
+      else if (arg === "--shift-config") parsed.shiftConfigPath = value;
+      else if (arg === "--shift-id") parsed.shiftId = value;
       else parsed.maxItems = parseMaxItems(value);
       continue;
     }
@@ -306,6 +386,14 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
     if (arg.startsWith("--max-items=")) {
       parsed.maxItems = parseMaxItems(arg.slice("--max-items=".length));
+      continue;
+    }
+    if (arg.startsWith("--shift-config=")) {
+      parsed.shiftConfigPath = arg.slice("--shift-config=".length);
+      continue;
+    }
+    if (arg.startsWith("--shift-id=")) {
+      parsed.shiftId = arg.slice("--shift-id=".length);
       continue;
     }
     if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
@@ -331,12 +419,16 @@ function usage(): string {
     "Commands:",
     "  run [--max-items N] [--run-id ID]   Start a night or resume an interrupted one",
     "  resume [RUN_ID]                     Resume an interrupted run",
+    "  shift [--shift-id ID]               Run every target in shift.json in order",
+    "  check                               Preflight every target of the shift",
     "  status [RUN_ID]                     Show the current run and queue status",
     "  stop                                Write the STOP file in the state directory",
     "  report [RUN_ID]                     Write the morning report",
     "",
     "Options:",
     "  --config PATH                       Config file (default night-shift.config.json)",
+    "  --shift-config PATH                 Shift file (default shift.json)",
+    "  --shift-id ID                       Shift id to run, resume or report",
     "  --json                              Print JSON where supported"
   ].join("\n");
 }
@@ -357,6 +449,24 @@ function printStatus(result: StatusResult): void {
   console.log(`active: ${result.active}`);
   if (result.lastEvent !== undefined) {
     console.log(`last event: ${result.lastEvent.kind} ${result.lastEvent.ts}`);
+  }
+  if (result.shift !== undefined) {
+    console.log(`shift: ${result.shift.shiftId ?? "none"}${result.shift.finished ? " (finished)" : ""}`);
+    for (const target of result.shift.targets) {
+      console.log(
+        `  ${target.repo}: ${target.status} run ${target.runId || "none"} merged ${target.merged.length} needs you ${target.needsYou.length} queued ${target.queued} active ${target.active} stopped ${target.stopped} STOP ${target.stopFile}`
+      );
+    }
+  }
+}
+
+function printShiftResult(result: ShiftResult): void {
+  console.log(`shift ${result.shiftId}: finished ${result.finished}, stopped ${result.stopped}, night end ${result.nightEnd}`);
+  for (const target of result.targets) {
+    const detail = target.error === undefined ? "" : ` error: ${target.error}`;
+    console.log(
+      `  ${target.repo}: ${target.status} merged ${target.merged.length} needs you ${target.needsYou.length}${detail}`
+    );
   }
 }
 
@@ -394,20 +504,60 @@ export async function main(argv: string[]): Promise<number> {
         else printResult(result);
         return 0;
       }
+      case "shift": {
+        const result = await shift({
+          shiftConfigPath: parsed.shiftConfigPath,
+          shiftId: parsed.shiftId
+        });
+        if (parsed.json) console.log(JSON.stringify(result));
+        else printShiftResult(result);
+        return 0;
+      }
+      case "check": {
+        const summary = await check({ shiftConfigPath: parsed.shiftConfigPath });
+        for (const result of summary.results) {
+          console.log(`${result.ok ? "ok" : "FAIL"} ${result.target} ${result.check}: ${result.detail}`);
+        }
+        return summary.ok ? 0 : 1;
+      }
       case "status": {
-        const result = await status({ configPath: parsed.configPath, runId: parsed.runId });
+        const shiftConfigPath =
+          parsed.shiftConfigPath ??
+          (parsed.configPath === undefined && existsSync(join(process.cwd(), DEFAULT_SHIFT_CONFIG))
+            ? DEFAULT_SHIFT_CONFIG
+            : undefined);
+        const result = await status({
+          configPath: parsed.configPath,
+          runId: parsed.runId,
+          shiftConfigPath
+        });
         if (parsed.json) console.log(JSON.stringify(result));
         else printStatus(result);
         return 0;
       }
       case "stop": {
+        const useShift =
+          parsed.shiftConfigPath !== undefined ||
+          (parsed.configPath === undefined && existsSync(join(process.cwd(), DEFAULT_SHIFT_CONFIG)));
+        if (useShift) {
+          const paths = stopShift({ shiftConfigPath: parsed.shiftConfigPath });
+          if (parsed.json) console.log(JSON.stringify({ stopFiles: paths }));
+          else console.log(`STOP files written to ${paths.join(", ")}`);
+          return 0;
+        }
         const path = stop({ configPath: parsed.configPath });
         if (parsed.json) console.log(JSON.stringify({ stopFile: path }));
         else console.log(`STOP file written to ${path}`);
         return 0;
       }
       case "report": {
-        const markdown = report({ configPath: parsed.configPath, runId: parsed.runId });
+        const useShift =
+          parsed.shiftConfigPath !== undefined ||
+          parsed.shiftId !== undefined ||
+          (parsed.configPath === undefined && parsed.runId === undefined && hasCurrentShift());
+        const markdown = useShift
+          ? reportShift({ shiftConfigPath: parsed.shiftConfigPath, shiftId: parsed.shiftId })
+          : report({ configPath: parsed.configPath, runId: parsed.runId });
         console.log(markdown);
         return 0;
       }

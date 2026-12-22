@@ -254,6 +254,30 @@ describe("createScan", () => {
     );
   });
 
+  it("uses sonar.sources and sonar.exclusions from the config", async () => {
+    const f = setupFixture();
+    f.config.sonar.sources = "lib";
+    f.config.sonar.exclusions = "test/**";
+    process.env.SCAN_TEST_LOG = f.logFile;
+    const scan = createScan(f.config, {
+      token: "squ_secret_token",
+      scannerBin: f.scannerBin,
+      sleep: async () => {}
+    });
+
+    const result = await scan.scanPullRequest({
+      sha: f.prSha,
+      prNumber: 7,
+      branch: "b",
+      base: "master"
+    });
+
+    expect(result.ok).toBe(true);
+    const props = propertiesOf(readScannerCalls(f.logFile)[0]!);
+    expect(props["sonar.sources"]).toBe("lib");
+    expect(props["sonar.exclusions"]).toBe("test/**");
+  });
+
   it("redacts scanner output before returning it", async () => {
     const f = setupFixture();
     process.env.SCAN_TEST_LOG = f.logFile;

@@ -71,6 +71,8 @@ const SCAN_DIR_NAME = ".scan";
 const MAX_OUTPUT_CHARS = 4000;
 const DEFAULT_TASK_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_POLL_MS = 5000;
+const DEFAULT_SONAR_SOURCES = "src";
+const DEFAULT_SONAR_EXCLUSIONS = "src/test/**";
 
 const SERVICE_HTTP_STATUSES = new Set([401, 402, 403, 429]);
 const NETWORK_ERROR_CODES = new Set([
@@ -579,8 +581,8 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
         "sonar.pullrequest.branch": input.branch,
         "sonar.pullrequest.base": input.base,
         "sonar.scm.revision": input.sha,
-        "sonar.sources": "src",
-        "sonar.exclusions": "src/test/**"
+        "sonar.sources": config.sonar.sources ?? DEFAULT_SONAR_SOURCES,
+        "sonar.exclusions": config.sonar.exclusions ?? DEFAULT_SONAR_EXCLUSIONS
       };
       const exec = await runScanner(properties, token);
       const seconds = elapsedSeconds(started);
@@ -628,8 +630,8 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
         "sonar.projectKey": config.sonar.projectKey,
         "sonar.branch.name": input.base,
         "sonar.scm.revision": input.sha,
-        "sonar.sources": "src",
-        "sonar.exclusions": "src/test/**"
+        "sonar.sources": config.sonar.sources ?? DEFAULT_SONAR_SOURCES,
+        "sonar.exclusions": config.sonar.exclusions ?? DEFAULT_SONAR_EXCLUSIONS
       };
       const exec = await runScanner(properties, token);
       const output = redactScanOutput(exec.output, token);

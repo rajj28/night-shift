@@ -74,7 +74,12 @@ function parseSonar(value: unknown): SonarConfig {
     hostUrl: requireString(raw.hostUrl, "sonar.hostUrl"),
     organization: requireString(raw.organization, "sonar.organization"),
     projectKey: requireString(raw.projectKey, "sonar.projectKey"),
-    scan: parseScanMode(raw.scan)
+    scan: parseScanMode(raw.scan),
+    sources: raw.sources === undefined ? "src" : requireString(raw.sources, "sonar.sources"),
+    exclusions:
+      raw.exclusions === undefined
+        ? "src/test/**"
+        : requireString(raw.exclusions, "sonar.exclusions")
   };
 }
 

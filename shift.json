@@ -1,0 +1,4 @@
+{
+  "nightHours": 8,
+  "targets": ["night-shift.config.json"]
+}

@@ -83,6 +83,8 @@ export interface SonarConfig {
   organization: string;
   projectKey: string;
   scan: SonarScanMode;
+  sources?: string;
+  exclusions?: string;
 }
 
 export interface CommandsConfig {
@@ -400,6 +402,7 @@ export interface CrewResult {
   merged: string[];
   needsYou: string[];
   stopped: boolean;
+  stopReason?: string;
 }
 
 export interface Crew {

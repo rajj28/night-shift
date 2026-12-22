@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { writeMorningReport } from "../src/report.ts";
+import { writeMorningReport, writeShiftReport } from "../src/report.ts";
 import type { LedgerEvent } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -256,6 +256,139 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain(
       "## Service waits\n- github: 1 wait, 2.00 min\n- sonar: 2 waits, 1.50 min"
     );
+  });
+
+  it("writes a combined shift report and a readable timeline", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-1");
+    const momentDir = join(root, "shift-1-moment");
+    const knexDir = join(root, "shift-1-knex");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      [
+        {
+          ts: "2026-01-01T22:00:00.000Z",
+          kind: "shift.started",
+          shiftId: "shift-1",
+          data: {
+            nightEnd: "2026-01-02T06:00:00.000Z",
+            targets: [
+              { repo: "moment", runId: "shift-1-moment", runDir: momentDir },
+              { repo: "knex", runId: "shift-1-knex", runDir: knexDir }
+            ]
+          }
+        },
+        {
+          ts: "2026-01-01T22:00:01.000Z",
+          kind: "target.started",
+          shiftId: "shift-1",
+          target: "moment",
+          runId: "shift-1-moment"
+        },
+        {
+          ts: "2026-01-01T23:00:00.000Z",
+          kind: "target.finished",
+          shiftId: "shift-1",
+          target: "moment",
+          runId: "shift-1-moment",
+          data: { merged: 1, needsYou: 1 }
+        },
+        {
+          ts: "2026-01-01T23:00:01.000Z",
+          kind: "target.failed",
+          shiftId: "shift-1",
+          target: "knex",
+          runId: "shift-1-knex",
+          data: { error: "clone missing" }
+        },
+        {
+          ts: "2026-01-02T06:00:00.000Z",
+          kind: "shift.finished",
+          shiftId: "shift-1",
+          data: { reason: "night ended" }
+        }
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n"
+    );
+    writeLedger(momentDir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 10 } }),
+      event({ ts: "2026-01-01T22:01:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.started" }),
+      event({ ts: "2026-01-01T22:02:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.finished", data: { ok: true } }),
+      event({ ts: "2026-01-01T22:03:00.000Z", itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: false, error: "npm test exited 1" } }),
+      event({ ts: "2026-01-01T22:04:00.000Z", itemId: "item-1", attempt: 1, step: "code", kind: "step.finished", data: { ok: true, usage: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 300, costInr: 1.5 } } }),
+      event({ ts: "2026-01-01T22:05:00.000Z", itemId: "item-1", attempt: 1, step: "code", kind: "step.finished", data: { ok: true, usage: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 300, costInr: 1.5 } } }),
+      event({ ts: "2026-01-01T22:06:00.000Z", itemId: "item-1", kind: "item.merged", data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42", gateUrl: "https://sonarcloud.io/project/issues?id=rajj28_moment" } }),
+      event({ ts: "2026-01-01T22:07:00.000Z", itemId: "item-2", kind: "item.needs-you", data: { reason: "test failed", repro: "node src/cli.ts resume shift-1-moment" } }),
+      event({ ts: "2026-01-01T22:08:00.000Z", itemId: "item-2", attempt: 1, step: "gate", agent: "gatekeeper", kind: "service.waiting", data: { service: "sonarqube", reason: "HTTP 503", waitMs: 30000 } }),
+      event({ ts: "2026-01-01T22:09:00.000Z", itemId: "item-2", attempt: 1, step: "gate", agent: "gatekeeper", kind: "scan.started", data: { scanKind: "pull-request" } }),
+      event({ ts: "2026-01-01T22:10:00.000Z", itemId: "item-2", attempt: 1, step: "gate", agent: "gatekeeper", kind: "scan.finished", data: { scanKind: "pull-request", result: "success" } }),
+      event({ ts: "2026-01-01T22:11:00.000Z", agent: "dispatcher", kind: "handoff", to: "night-editor", data: { merged: 1, needsYou: 1 } }),
+      event({ ts: "2026-01-01T22:12:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 7 } })
+    ]);
+    writeLedger(knexDir, [
+      event({ ts: "2026-01-01T23:00:01.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 5 } }),
+      event({ ts: "2026-01-01T23:00:02.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 5 } })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    const lines = markdown.split("\n");
+    expect(lines[0]).toBe("# Morning report — shift-1");
+    expect(lines.slice(2, 5)).toEqual([
+      "Merged: 1.",
+      "Needs you: 1.",
+      "What went wrong: 2 failures."
+    ]);
+    expect(markdown).toContain("## Needs you");
+    expect(markdown).toContain("`moment/item-2` — reason: test failed; link: not recorded");
+    expect(markdown).toContain("## Repos");
+    expect(markdown).toContain("## moment\n- Sonar issues: before 10, after 7");
+    expect(markdown).toContain("## knex\n- Sonar issues: before 5, after 5");
+    expect(markdown).toContain("## Hours unattended\n- 1.00 h");
+    expect(markdown).toContain("## Crashes survived\n- 1");
+    expect(markdown).toContain("`moment/item-1` attempt 1 step `code`: 2 step.finished events");
+    expect(markdown).toContain("- Input tokens: 2000");
+    expect(markdown).toContain("- Cost: 3.00 INR");
+    expect(markdown).toContain("`knex` attempt not recorded step `target.failed`: clone missing");
+
+    const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
+    expect(log).toContain("| Local time | Repo | Agent | What happened | Link |");
+    expect(log).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}/);
+    expect(log).toContain("| moment | dispatcher | crew started | - |");
+    expect(log).toContain("| moment | gatekeeper | waiting on sonarqube for 30000 ms: HTTP 503 | - |");
+    expect(log).toContain("| moment | gatekeeper | started pull-request scan | - |");
+    expect(log).toContain("| moment | gatekeeper | failed test for item-1 attempt 1: npm test exited 1 | - |");
+    expect(log).toContain("| moment | dispatcher | crew resumed after a restart | - |");
+    expect(log).toContain("| moment | dispatcher | handed work from dispatcher to night-editor: merged 1, needsYou 1 | - |");
+    expect(log).toContain("| moment | gatekeeper | merged item-1 | https://github.com/rajj28/moment/pull/42 |");
+    expect(log).toContain("| knex | dispatcher | target knex failed: clone missing | - |");
+  });
+
+  it("shows not recorded in a shift report when ledgers are missing", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-empty");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-01-01T22:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-empty",
+        data: { targets: [{ repo: "moment", runId: "shift-empty-moment", runDir: join(root, "missing") }] }
+      })}\n`
+    );
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("Merged: not recorded.");
+    expect(markdown).toContain("Needs you: not recorded.");
+    expect(markdown).toContain("## moment\n- Sonar issues: before not recorded, after not recorded");
+    expect(markdown).toContain("## Hours unattended\n- not recorded");
+    expect(markdown).toContain("## Crashes survived\n- not recorded");
+    expect(markdown).toContain("## Work repeated\nnot recorded");
+    expect(markdown).toContain("- Input tokens: not recorded");
+    expect(markdown).toContain("- Cost: not recorded");
   });
 
   it("sums tokens but reports cost as not recorded when any usage lacks a cost", () => {
