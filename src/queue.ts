@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { readJson, writeJsonAtomic } from "./store.ts";
-import type { Config, Item, Queue, RulesConfig, SonarIssue } from "./types.ts";
+import type { Config, HeldFindingConfig, Item, Queue, RulesConfig, SonarIssue } from "./types.ts";
 
 /** Queue with the extra operations the crew needs beyond the shared Queue port. */
 export interface DurableQueue extends Queue {
@@ -60,6 +60,11 @@ function isIncluded(file: string, rules: RulesConfig): boolean {
   return true;
 }
 
+function isHeld(rule: string, file: string, rules: RulesConfig): boolean {
+  const held = rules.held ?? [];
+  return held.some((entry) => entry.rule === rule && normalizeFile(entry.file) === file);
+}
+
 /** Convert Sonar issues into queued items, ordered by rules.allow and filtered by include/exclude. */
 export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
   const items: Item[] = [];
@@ -72,6 +77,7 @@ export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
       if (issue.rule !== rule) continue;
       const file = normalizeFile(issue.file);
       if (!isIncluded(file, config.rules)) continue;
+      if (isHeld(rule, file, config.rules)) continue;
       const group = byFile.get(file);
       if (group === undefined) byFile.set(file, [issue]);
       else group.push(issue);
@@ -94,6 +100,27 @@ export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
   const proofItems = items.filter((item) => proofRules.has(item.rule));
   const rest = items.filter((item) => !proofRules.has(item.rule));
   return [...proofItems, ...rest];
+}
+
+export interface HeldFinding {
+  rule: string;
+  file: string;
+  reason: string;
+  count: number;
+}
+
+/** Return the held entries that match at least one issue, with the number of matching issues. */
+export function heldFindings(issues: SonarIssue[], config: Config): HeldFinding[] {
+  const held: HeldFindingConfig[] = config.rules.held ?? [];
+  const result: HeldFinding[] = [];
+  for (const entry of held) {
+    const file = normalizeFile(entry.file);
+    const count = issues.filter(
+      (issue) => issue.rule === entry.rule && normalizeFile(issue.file) === file
+    ).length;
+    if (count > 0) result.push({ rule: entry.rule, file, reason: entry.reason, count });
+  }
+  return result;
 }
 
 /** Open the durable queue file in the state directory. */

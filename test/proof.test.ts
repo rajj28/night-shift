@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../src/config.ts";
 import {
   checkProof,
   lastLines,
@@ -16,6 +21,50 @@ import type {
   Workspace,
   WorkspacePort
 } from "../src/types.ts";
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function splitCommand(command: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let hasToken = false;
+  for (const char of command) {
+    if (char === '"') {
+      inQuotes = !inQuotes;
+      hasToken = true;
+      continue;
+    }
+    if (!inQuotes && /\s/.test(char)) {
+      if (hasToken) {
+        parts.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += char;
+    hasToken = true;
+  }
+  if (hasToken) parts.push(current);
+  return parts;
+}
+
+function runMomentProof(script: string, file = "src/test/moment/slow.js") {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-proof-"));
+  dirs.push(dir);
+  mkdirSync(join(dir, "scripts"));
+  writeFileSync(join(dir, "scripts", "test.js"), script);
+  const config = loadConfig(join(process.cwd(), "night-shift.config.json"));
+  const command = proofCommandFor(config.proof!, file);
+  const [program, ...args] = splitCommand(command);
+  const result = spawnSync(program ?? "node", args, { cwd: dir, encoding: "utf8" });
+  return { dir, status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
 
 function makeConfig(proofRules = ["javascript:S1481"]): Config {
   return {
@@ -415,6 +464,73 @@ describe("checkProof", () => {
 
     expect(result).toEqual({ ok: true, findings: [] });
     expect(workspace.calls).toEqual([]);
+  });
+});
+
+describe("moment proof command", () => {
+  it("reports a QUnit assertion failure as a failed test, not a crash", async () => {
+    const script = [
+      'process.stderr.write("\\nx > slow\\n    at Object.<anonymous> (a.js:1:1)\\n");',
+      'process.stdout.write("\\nGlobal summary:\\n1 tests, 2 assertions, 1 failed tests, 1 failed assertions, 4984ms\\n");',
+      "process.exit(1);"
+    ].join("\n");
+    const run = runMomentProof(script);
+    expect(run.status).toBe(1);
+    const output = `${run.stdout}\n${run.stderr}`;
+    expect(output).not.toContain("Error:");
+
+    const workspace = new FakeProofWorkspace();
+    workspace.oldResult = {
+      exitCode: run.status ?? 1,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      timedOut: false
+    };
+    const result = await checkProof({
+      config: makeConfig(),
+      item: makeItem(),
+      workspace,
+      timeoutMs: 5000
+    });
+    expect(result.ok).toBe(true);
+    expect(result.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
+  });
+
+  it("does not count a thrown TypeError as a proof", async () => {
+    const run = runMomentProof('throw new TypeError("Cannot read properties of null");\n');
+    expect(run.status).not.toBe(0);
+
+    const workspace = new FakeProofWorkspace();
+    workspace.oldResult = {
+      exitCode: run.status ?? 1,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      timedOut: false
+    };
+    const result = await checkProof({
+      config: makeConfig(),
+      item: makeItem(),
+      workspace,
+      timeoutMs: 5000
+    });
+    expect(result.ok).toBe(false);
+    expect(result.proof).toMatchObject({ failedOnOld: false, passedOnNew: false });
+  });
+
+  it("exits 1 when the test process is killed by a signal", () => {
+    const run = runMomentProof('process.kill(process.pid, "SIGKILL");\n');
+    expect(run.status).toBe(1);
+  });
+
+  it("exits 0 and passes --only=moment/<name> for a passing test", () => {
+    const script = [
+      'require("node:fs").writeFileSync("argv.json", JSON.stringify(process.argv.slice(2)));',
+      "process.exit(0);"
+    ].join("\n");
+    const run = runMomentProof(script, "src/test/moment/slow.js");
+    expect(run.status).toBe(0);
+    const argv = JSON.parse(readFileSync(join(run.dir, "argv.json"), "utf8")) as string[];
+    expect(argv).toEqual(["--only=moment/slow"]);
   });
 });
 

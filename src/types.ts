@@ -92,11 +92,18 @@ export interface CommandsConfig {
   lint: string;
 }
 
+export interface HeldFindingConfig {
+  rule: string;
+  file: string;
+  reason: string;
+}
+
 export interface RulesConfig {
   allow: string[];
   include: string[];
   exclude: string[];
   notes?: Record<string, string>;
+  held?: HeldFindingConfig[];
 }
 
 export interface LimitsConfig {

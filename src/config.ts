@@ -3,6 +3,7 @@ import type {
   CommandsConfig,
   Config,
   GitHubConfig,
+  HeldFindingConfig,
   LimitsConfig,
   PathsConfig,
   PricingConfig,
@@ -102,6 +103,23 @@ function parseNotes(value: unknown): Record<string, string> | undefined {
   return notes;
 }
 
+function parseHeld(value: unknown, allow: string[]): HeldFindingConfig[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) fail("rules.held must be an array");
+  const held: HeldFindingConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = requireRecord(value[index], `rules.held[${index}]`);
+    const rule = requireString(raw.rule, `rules.held[${index}].rule`);
+    const file = requireString(raw.file, `rules.held[${index}].file`);
+    const reason = requireString(raw.reason, `rules.held[${index}].reason`);
+    if (!allow.includes(rule)) {
+      fail(`rules.held entry "${rule}" must be in rules.allow`);
+    }
+    held.push({ rule, file, reason });
+  }
+  return held;
+}
+
 function parseRules(value: unknown): RulesConfig {
   const raw = requireRecord(value, "rules");
   const rules: RulesConfig = {
@@ -111,6 +129,8 @@ function parseRules(value: unknown): RulesConfig {
   };
   const notes = parseNotes(raw.notes);
   if (notes !== undefined) rules.notes = notes;
+  const held = parseHeld(raw.held, rules.allow);
+  if (held !== undefined) rules.held = held;
   return rules;
 }
 

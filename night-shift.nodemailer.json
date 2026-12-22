@@ -40,7 +40,14 @@
       "typescript:S2310": "Moving the counter change out of the loop body can change how many times the loop runs.",
       "typescript:S6324": "Use an escape for the same control character; a different character changes what the regular expression matches.",
       "typescript:S6861": "Only change var or let to const when the binding is never reassigned anywhere, including through exported setters."
-    }
+    },
+    "held": [
+      {
+        "rule": "typescript:S8786",
+        "file": "src/smtp-connection/index.ts",
+        "reason": "held for human review"
+      }
+    ]
   },
   "limits": {
     "retries": 2,
@@ -67,7 +74,7 @@
     "rules": ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
     "file": "test/night-shift/{id}-test.ts",
     "command": "node --import tsx --test {file}",
-    "hint": "node:test with tsx: import { describe, it } from 'node:test'; import assert from 'node:assert/strict'; import the module from '../../src/.../index.js'; use describe/it and assert.*"
+    "hint": "node:test with tsx: import { describe, it } from 'node:test'; import assert from 'node:assert/strict'; import the module from '../../src/.../index.js'; use describe/it and assert.* For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. The test is type-checked with tsc, so give parameters types and cast where needed. Restore any process.env value you change and close anything you open."
   },
   "paths": {
     "stateDir": "state/nodemailer",

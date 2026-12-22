@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { issuesToItems, openQueue } from "../src/queue.ts";
+import { heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
 import type { Config, Item, SonarIssue } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -242,6 +242,52 @@ describe("issuesToItems", () => {
       cfg
     );
     expect(items.map((entry) => entry.file)).toEqual(["src/lib/a.js"]);
+  });
+
+  it("skips held findings by exact rule and file, keeping other rules and files", () => {
+    const cfg = config({
+      rules: {
+        allow: ["javascript:S7773", "javascript:S8786"],
+        include: ["src/"],
+        exclude: [],
+        held: [{ rule: "javascript:S8786", file: "src/lib/a.js", reason: "held for human review" }]
+      }
+    });
+    const items = issuesToItems(
+      [
+        issue("k1", "javascript:S8786", "src/lib/a.js"),
+        issue("k2", "javascript:S8786", "./src/lib/a.js", 4),
+        issue("k3", "javascript:S8786", "src/lib/a.jsx"),
+        issue("k4", "javascript:S7773", "src/lib/a.js")
+      ],
+      cfg
+    );
+    expect(items.map((entry) => entry.id)).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s8786-src-lib-a-jsx"
+    ]);
+  });
+
+  it("reports held findings that match at least one issue with counts", () => {
+    const cfg = config({
+      rules: {
+        allow: ["javascript:S7773", "javascript:S8786"],
+        include: ["src/"],
+        exclude: [],
+        held: [
+          { rule: "javascript:S8786", file: "src/lib/a.js", reason: "held for human review" },
+          { rule: "javascript:S8786", file: "src/lib/missing.js", reason: "held for human review" }
+        ]
+      }
+    });
+    const issues = [
+      issue("k1", "javascript:S8786", "src/lib/a.js"),
+      issue("k2", "javascript:S8786", "./src/lib/a.js"),
+      issue("k3", "javascript:S7773", "src/lib/a.js")
+    ];
+    expect(heldFindings(issues, cfg)).toEqual([
+      { rule: "javascript:S8786", file: "src/lib/a.js", reason: "held for human review", count: 2 }
+    ]);
   });
 
   it("puts items whose rule is in proof.rules first and keeps today's order for the rest", () => {

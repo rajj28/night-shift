@@ -515,6 +515,21 @@ describe("loadShiftConfig", () => {
     );
     expect(() => loadShiftConfig(duplicateStateDirShift)).toThrow(/duplicate stateDir/);
   });
+
+  it("loads the repository shift.json with the three targets in order", () => {
+    const loaded = loadShiftConfig(join(process.cwd(), "shift.json"));
+    expect(loaded.config.nightHours).toBe(8);
+    expect(loaded.config.targets).toEqual([
+      "night-shift.nodemailer.json",
+      "night-shift.knex.json",
+      "night-shift.config.json"
+    ]);
+    expect(loaded.targets.map((target) => target.config.target.repo)).toEqual([
+      "nodemailer",
+      "knex",
+      "moment"
+    ]);
+  });
 });
 
 describe("runShift", () => {

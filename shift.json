@@ -1,4 +1,8 @@
 {
   "nightHours": 8,
-  "targets": ["night-shift.config.json"]
+  "targets": [
+    "night-shift.nodemailer.json",
+    "night-shift.knex.json",
+    "night-shift.config.json"
+  ]
 }
