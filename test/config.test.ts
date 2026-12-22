@@ -69,7 +69,15 @@ describe("loadConfig", () => {
     expect(config.sonar.scan).toBe("crew");
     expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
     expect(config.limits.retries).toBe(2);
-    expect(config.rules.allow).toEqual(["javascript:S7773", "javascript:S6861", "javascript:S7767"]);
+    expect(config.rules.allow).toEqual([
+      "javascript:S7773",
+      "javascript:S6861",
+      "javascript:S7767",
+      "javascript:S3923",
+      "javascript:S5850",
+      "javascript:S2259",
+      "javascript:S8786"
+    ]);
     expect(config.rules.include).toEqual(["src/lib/", "src/locale/"]);
     expect(config.rules.exclude).toEqual(["src/test/"]);
     expect(config.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
