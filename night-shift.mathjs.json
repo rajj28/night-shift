@@ -61,11 +61,62 @@
     }
   },
   "proof": {
-    "rules": ["javascript:S5850", "javascript:S8786"],
+    "rules": ["night-shift:reported-bug", "javascript:S5850", "javascript:S8786"],
     "file": "test/unit-tests/night-shift/{id}.test.js",
     "command": "npx mocha --exit -t 60000 {file}",
     "hint": "Mocha tests with assert: import assert from 'assert'; import math from '../../../src/defaultInstance.js'; use describe('...', function () { it('...', function () { assert.strictEqual(...); }); }); The package is ESM, so use import, not require. For S5850, assert the boolean result for inputs that exercise the condition. For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. Do not read files, start processes or depend on the test's folder or how it was started."
   },
+  "reports": [
+    {
+      "number": 3829,
+      "project": "mathjs",
+      "title": "isPrime calls some large composite numbers prime",
+      "file": "src/function/utils/isPrime.js",
+      "symptom": "math.isPrime(math.bignumber('83663917427990661188781511')) returns true, but that number is 6467763037867 * 12935526075733. It happens for BigNumbers from about 3.3e24. Known primes such as 2^89 - 1 must stay true."
+    },
+    {
+      "number": 3854,
+      "project": "mathjs",
+      "title": "mode gives the wrong answer for words like constructor",
+      "file": "src/function/statistics/mode.js",
+      "symptom": "math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']. The same happens for 'toString', 'valueOf', 'hasOwnProperty' and '__proto__'. Ordinary strings, numbers and mixed values must keep working."
+    },
+    {
+      "number": 3765,
+      "project": "mathjs",
+      "title": "combinations returns Infinity or NaN for results that fit in a number",
+      "file": "src/plain/number/combinations.js",
+      "symptom": "math.combinations(280, 139) returns Infinity (correct: about 9.189269586344626e82), math.combinations(300, 150) returns Infinity (about 9.375970277282745e88), math.combinations(1000, 500) returns NaN (about 2.7028824094543655e299). Compare large results with a relative tolerance of 1e-10. Small results that are exact today must stay exact."
+    },
+    {
+      "number": 3777,
+      "project": "mathjs",
+      "title": "gamma and factorial return Infinity for a BigNumber that is not a number",
+      "file": "src/function/probability/gamma.js",
+      "symptom": "math.gamma(math.bignumber(NaN)) and math.factorial(math.bignumber(NaN)) return Infinity; both must be NaN, as they are for plain numbers. Infinity must stay Infinity and -Infinity must stay NaN."
+    },
+    {
+      "number": 3888,
+      "project": "mathjs",
+      "title": "3 nm becomes 0 m when the value is a Fraction",
+      "file": "src/type/unit/Unit.js",
+      "symptom": "math.unit(math.fraction(3), 'nm').toNumeric('m') returns Fraction 0 (correct: 3/1000000000); math.unit(math.fraction(3), 'm').toNumeric('nm') throws 'Division by Zero' (correct: 3000000000); 1 nm equals 2 nm. Larger prefixes such as 'um' work, and number and BigNumber values work."
+    },
+    {
+      "number": 3813,
+      "project": "mathjs",
+      "title": "brackets around a nested comparison are dropped, which changes the meaning",
+      "file": "src/expression/node/OperatorNode.js",
+      "symptom": "math.parse('(x < 2) == y').toString({ parenthesis: 'auto' }) and math.simplify('(x < 2) == y').toString() give 'x < 2 == y', which mathjs reads as the chained comparison 'x < 2 and 2 == y'. With x = 1 and y = true the original is true and the printed text evaluates to false. The brackets must stay; brackets that are not needed elsewhere must still be dropped."
+    },
+    {
+      "number": 3787,
+      "project": "mathjs",
+      "title": "mod returns a negative remainder for positive numbers",
+      "file": "src/plain/number/arithmetic.js",
+      "symptom": "math.mod(1999999999999, 1000000000000) returns -1 (correct: 999999999999) and math.mod(1e17, 7) returns 0 (correct: 5). Both inputs are exact integers. The sign rule for negative numbers and the results for fractions such as mod(8.2, 3) must not change."
+    }
+  ],
   "investigator": {
     "baseUrl": "https://api.sarvam.ai/v2"
   },

@@ -83,10 +83,14 @@ function startNote(view: NightView, options: NoteOptions): Note {
   return { id, kind: "start", text: withRef(id, lines) };
 }
 
+function ruleText(job: JobView): string {
+  return job.reportLabel ?? shortRule(job.rule);
+}
+
 function mergedNote(view: NightView, job: JobView, options: NoteOptions): Note {
   const id = `${view.id}/merged/${job.key}`;
   const lines = [
-    `:white_check_mark: *Merged* ${prLink(job)}: ${shortRule(job.rule)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
+    `:white_check_mark: *Merged* ${prLink(job)}: ${ruleText(job)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
   ];
   if (job.says !== null && job.says !== "") lines.push(`Says: ${slackText(job.says, 200)}`);
   if (job.proof === "proven") lines.push("Proof: a test failed on the old code and passes now");
@@ -100,7 +104,7 @@ function mergedNote(view: NightView, job: JobView, options: NoteOptions): Note {
 function needsYouNote(view: NightView, job: JobView, options: NoteOptions): Note {
   const id = `${view.id}/needs/${job.key}`;
   const lines = [
-    `:raising_hand: *Needs you*: ${slackText(job.repo, 80)}, ${shortRule(job.rule)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
+    `:raising_hand: *Needs you*: ${slackText(job.repo, 80)}, ${ruleText(job)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
   ];
   if (job.reason !== null && job.reason !== "") lines.push(`Why: ${slackText(job.reason, 300)}`);
   if (job.failedStep !== null) {
@@ -200,14 +204,16 @@ export function buildTickets(view: NightView): Ticket[] {
     const repo = view.repos.find((entry) => entry.runId === job.runId);
     const label = findingLabel(job.repo, job.rule, job.file);
     const summary = cleanText(
-      `[night-shift] ${job.repo}: ${shortRule(job.rule)} in ${job.file} needs you`,
+      `[night-shift] ${job.repo}: ${ruleText(job)} in ${job.file} needs you`,
       240
     );
     const lines = [
       `Why: ${cleanText(job.reason ?? "needs a person", 300)}`,
       `File: ${job.file}${lineSuffix(job)}`
     ];
-    if (job.says !== null && job.says !== "") lines.push(`Sonar message: ${cleanText(job.says, 300)}`);
+    if (job.says !== null && job.says !== "") {
+      lines.push(`${job.reportLabel !== null ? "Report" : "Sonar message"}: ${cleanText(job.says, 300)}`);
+    }
     if (job.pr !== null) lines.push(`PR: ${job.pr.url}`);
     if (repo !== undefined && repo.sonarHost !== null && repo.sonarProject !== null && job.issueKey !== null) {
       const base = repo.sonarHost.replace(/\/$/, "");

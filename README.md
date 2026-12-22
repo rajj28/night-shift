@@ -18,6 +18,8 @@ The default shift in `shift.json` covers four forks, in this order: nodemailer (
 
 Tirion makes every code change to the target repository. No other agent writes code.
 
+A config can also list hand-picked bug reports from real users in `reports`. Each report becomes an item with rule `night-shift:reported-bug` and id `reported-bug-<number>`, queued before SonarQube items. A reported bug always needs a proof test: `NO-PROOF` is refused, and the commit and pull request say `Fix reported bug <number>: <title>` without linking to the other project's issue.
+
 ## How a change gets merged
 
 Steps run in this order for each item:

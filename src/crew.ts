@@ -31,8 +31,15 @@ import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
-import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
-import { issuesToItems, type DurableQueue } from "./queue.ts";
+import { checkProof, proofFileFor, proofFromLedger, type ProofRecord } from "./proof.ts";
+import {
+  issuesToItems,
+  REPORTED_BUG_RULE,
+  reportForItem,
+  reportLabelForItem,
+  reportsToItems,
+  type DurableQueue
+} from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
@@ -51,6 +58,7 @@ import type {
   LessonsPort,
   PullRequest,
   PullRequestFindings,
+  ReportConfig,
   Queue,
   ScanResult,
   SonarIssue,
@@ -1080,6 +1088,7 @@ function claimNext(queue: Queue, proofRules: string[]): Item | null {
   if (active !== undefined) return active;
   const proof = new Set(proofRules);
   const queued =
+    items.find((item) => item.status === "queued" && item.rule === REPORTED_BUG_RULE) ??
     items.find((item) => item.status === "queued" && proof.has(item.rule)) ??
     items.find((item) => item.status === "queued");
   if (queued === undefined) return null;
@@ -1237,22 +1246,36 @@ async function prepareTarget(deps: CrewDeps): Promise<void> {
 }
 
 async function refreshQueueFromSonar(deps: CrewDeps, runId: string): Promise<number> {
+  const before = new Set(deps.queue.list().map((item) => item.id));
+  const reportItems = reportsToItems(deps.config);
+  if (reportItems.length > 0) {
+    const existing = deps.queue.list();
+    const known = new Set(existing.map((item) => item.id));
+    const missing = reportItems.filter((item) => !known.has(item.id));
+    if (missing.length > 0) {
+      const reportIds = new Set(reportItems.map((item) => item.id));
+      const orderedReports = reportItems
+        .map((item) => existing.find((entry) => entry.id === item.id) ?? item)
+        .filter((item): item is Item => item !== undefined);
+      const others = existing.filter((item) => !reportIds.has(item.id));
+      deps.queue.replaceAll([...orderedReports, ...others]);
+    }
+  }
+  let added = reportItems.filter((item) => !before.has(item.id)).length;
   try {
     const issues = await deps.sonar.listIssues();
     const items = issuesToItems(issues, deps.config);
-    const before = new Set(deps.queue.list().map((item) => item.id));
     addItems(deps.queue, items);
-    const added = items.filter((item) => !before.has(item.id)).length;
-    if (added > 0) {
-      logHandoff(deps, runId, "dispatcher", "investigator", undefined, undefined, { added });
-    }
-    return added;
+    added += items.filter((item) => !before.has(item.id)).length;
   } catch (error) {
     logHandoff(deps, runId, "dispatcher", "dispatcher", undefined, undefined, {
       error: errorMessage(error)
     });
-    return 0;
   }
+  if (added > 0) {
+    logHandoff(deps, runId, "dispatcher", "investigator", undefined, undefined, { added });
+  }
+  return added;
 }
 
 async function sleepWithStop(
@@ -1554,17 +1577,19 @@ function handleWorkflowEvent(
   }
 }
 
-function buildPrBody(item: Item, proof: ProofRecord | null): string {
-  const lines = [
-    `Night-shift item: \`${item.id}\``,
-    "",
-    `Rule: \`${item.rule}\``,
-    `File: \`${item.file}\``,
-    "",
-    "SonarQube findings:"
-  ];
-  for (const message of item.messages) {
-    lines.push(`- Line ${message.line}: ${message.message}`);
+function buildPrBody(item: Item, proof: ProofRecord | null, report?: ReportConfig): string {
+  const lines = [`Night-shift item: \`${item.id}\``, ""];
+  if (report !== undefined) {
+    lines.push(
+      `File: \`${item.file}\``,
+      "",
+      `Reported by a user of ${report.project}, report number ${report.number}`
+    );
+  } else {
+    lines.push(`Rule: \`${item.rule}\``, `File: \`${item.file}\``, "", "SonarQube findings:");
+    for (const message of item.messages) {
+      lines.push(`- Line ${message.line}: ${message.message}`);
+    }
   }
   if (proof !== null) {
     lines.push("", "## Proof", "");
@@ -1589,12 +1614,35 @@ function buildPrBody(item: Item, proof: ProofRecord | null): string {
 
 async function investigateStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
-  if (item.file.trim() === "" || !deps.config.rules.allow.includes(item.rule)) {
+  const isReportedBug = item.rule === REPORTED_BUG_RULE;
+  if (item.file.trim() === "" || (!isReportedBug && !deps.config.rules.allow.includes(item.rule))) {
     return {
       ok: false,
       findings: ["item is not fixable: file or rule is not allowed"],
       reason: "not fixable"
     };
+  }
+  if (isReportedBug) {
+    const proof = deps.config.proof;
+    if (proof !== undefined) {
+      await deps.workspace.prepare(item);
+      if (await deps.workspace.proofFileExists(item, proofFileFor(proof, item.id))) {
+        return {
+          ok: false,
+          findings: ["already fixed on an earlier night"],
+          reason: "already fixed on an earlier night"
+        };
+      }
+    }
+    const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
+    const result: StepResult = { ok: true, issueKeys: [], lessons };
+    if (deps.investigator !== undefined) {
+      const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+      if (outcome.brief !== undefined) result.brief = outcome.brief;
+      if (outcome.usage !== undefined) result.usage = outcome.usage;
+      result.investigator = outcome.meta;
+    }
+    return result;
   }
   const openKeys: string[] = [];
   let lastError = "";
@@ -1774,7 +1822,12 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
 async function pushStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
   try {
-    const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
+    const report = reportForItem(deps.config, item);
+    const message =
+      report !== undefined
+        ? `Fix reported bug ${report.number}: ${report.title}`
+        : `Fix ${item.rule} in ${item.file}`;
+    const commit = await deps.workspace.commit(item, message);
     const result = await deps.workspace.push(item);
     return {
       ok: true,
@@ -1805,11 +1858,16 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
     const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
+    const report = reportForItem(deps.config, item);
+    const title =
+      report !== undefined
+        ? `Fix reported bug ${report.number}: ${report.title}`
+        : `Fix ${item.rule} in ${item.file}`;
     pr = await deps.forge.createPullRequest({
       branch,
       base,
-      title: `Fix ${item.rule} in ${item.file}`,
-      body: buildPrBody(item, proof)
+      title,
+      body: buildPrBody(item, proof, report)
     });
   }
   const result: StepResult = {
@@ -2254,6 +2312,8 @@ async function markMerged(
   if (typeof content.headSha === "string") data.sha = content.headSha;
   data.issueKeys = [...item.issueKeys];
   data.messages = item.messages;
+  const reportLabel = reportLabelForItem(deps.config, item);
+  if (reportLabel !== undefined) data.reportLabel = reportLabel;
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2281,6 +2341,13 @@ async function markNeedsYou(
   agentName: AgentName = "gatekeeper"
 ): Promise<ItemOutcome> {
   const now = nowOf(deps)();
+  const reportLabel = reportLabelForItem(deps.config, item);
+  const data: Record<string, unknown> = {
+    reason,
+    repro: `node src/cli.ts resume ${runId}`,
+    messages: item.messages
+  };
+  if (reportLabel !== undefined) data.reportLabel = reportLabel;
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2288,7 +2355,7 @@ async function markNeedsYou(
     attempt: item.attempts,
     agent: agentName,
     kind: "item.needs-you",
-    data: { reason, repro: `node src/cli.ts resume ${runId}`, messages: item.messages }
+    data
   });
   updateItem(deps.queue, item.id, { status: "needs-you", reason });
   logHandoff(deps, runId, agentName, "dispatcher", item.id, item.attempts, {
@@ -2505,10 +2572,12 @@ async function processItem(
   const terminal = await reconcileTerminalItem(deps, item);
   if (terminal !== null) return terminal;
   let current = activateItem(deps, item);
+  const reportLabel = reportLabelForItem(deps.config, current);
   logHandoff(deps, runId, "dispatcher", "investigator", current.id, current.attempts, {
     rule: current.rule,
     file: current.file,
-    messages: current.messages
+    messages: current.messages,
+    ...(reportLabel !== undefined ? { reportLabel } : {})
   });
   while (true) {
     const attempt = current.attempts;

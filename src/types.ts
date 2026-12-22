@@ -156,6 +156,14 @@ export interface PathsConfig {
   targetDir: string;
 }
 
+export interface ReportConfig {
+  number: number;
+  project: string;
+  title: string;
+  file: string;
+  symptom: string;
+}
+
 export interface Config {
   target: TargetConfig;
   github: GitHubConfig;
@@ -165,6 +173,7 @@ export interface Config {
   limits: LimitsConfig;
   tirion: TirionConfig;
   proof?: ProofConfig;
+  reports?: ReportConfig[];
   investigator?: InvestigatorConfig;
   paths: PathsConfig;
 }

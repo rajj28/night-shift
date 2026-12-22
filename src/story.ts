@@ -671,6 +671,7 @@ function latestProofKind(events: LedgerEvent[], itemId: string): ProofKind | nul
 interface MergedEntry {
   item: MergedItem;
   file: string;
+  reportLabel: string | null;
   messages: string[];
   proofKind: ProofKind | null;
 }
@@ -690,6 +691,7 @@ function mergedEntryFor(events: LedgerEvent[], item: MergedItem): MergedEntry {
   return {
     item,
     file: firstString(data, ["file"]) ?? item.itemId,
+    reportLabel: firstString(data, ["reportLabel"]),
     messages: messagesFromData(data),
     proofKind: latestProofKind(events, item.itemId)
   };
@@ -700,7 +702,11 @@ function mergedPrLine(entry: MergedEntry, repo?: string): string {
   const filePart = repo === undefined ? `\`${entry.file}\`` : `${repo}: \`${entry.file}\``;
   let line = `PR ${formatPr(entry.item)} — ${filePart} (${gate}).`;
   const said = formatMessageCounts(entry.messages);
-  if (said !== "") line += ` SonarQube said: ${ensureSentenceEnd(said)}`;
+  if (said !== "") {
+    line += entry.reportLabel !== null
+      ? ` Report: ${ensureSentenceEnd(said)}`
+      : ` SonarQube said: ${ensureSentenceEnd(said)}`;
+  }
   if (entry.proofKind === "proven") line += " Bug proven by a test.";
   else if (entry.proofKind === "no-proof") line += " No proof of a real bug; see below.";
   return line;
@@ -713,6 +719,18 @@ export function renderMergedEntriesFor(sources: MergedSource[]): string[] {
     for (const item of extractMerged(source.events)) {
       const entry = mergedEntryFor(source.events, item);
       const data = handoffDataFor(source.events, item.itemId);
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) {
+        const key = `report:${reportLabel}`;
+        let block = byKey.get(key);
+        if (block === undefined) {
+          block = { header: `**${reportLabel}**`, entries: [] };
+          byKey.set(key, block);
+          blocks.push(block);
+        }
+        block.entries.push({ entry, repo: source.repo });
+        continue;
+      }
       const rule = firstString(data, ["rule"]);
       if (rule === null) {
         blocks.push({ header: null, entries: [{ entry, repo: source.repo }] });
@@ -949,6 +967,7 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
     const data = handoffDataFor(events, item.itemId);
     const file = firstString(data, ["file"]) ?? item.itemId;
     const rule = firstString(data, ["rule"]) ?? NOT_RECORDED;
+    const reportLabel = firstString(data, ["reportLabel"]);
     const reason = endWithPeriod(shortenDetail(cleanTranscript(item.reason)));
     const prLink = prLinkForItem(events, item.itemId);
     const gateLink = gateLinkForItem(events, item.itemId);
@@ -961,10 +980,18 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
       line += ` ${linkParts.join(", ")}.`;
     } else {
       const said = formatMessageCounts(messagesFromData(data));
-      if (said !== "") line += ` SonarQube said: ${ensureSentenceEnd(said)}`;
+      if (said !== "") {
+        line += reportLabel !== null
+          ? ` Report: ${ensureSentenceEnd(said)}`
+          : ` SonarQube said: ${ensureSentenceEnd(said)}`;
+      }
     }
     entries.push(line);
-    entries.push(`  - Rule ${rule}, left for a human. The crew will not pick it up again in this run.`);
+    entries.push(
+      reportLabel !== null
+        ? `  - ${reportLabel}, left for a human. The crew will not pick it up again in this run.`
+        : `  - Rule ${rule}, left for a human. The crew will not pick it up again in this run.`
+    );
   }
   for (const item of unfinishedItems(events)) {
     const filePart = item.file === null ? "" : ` — \`${item.file}\``;

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { findUnquotedShellOperator } from "./command.ts";
+import { REPORTED_BUG_RULE } from "./queue.ts";
 import type {
   CommandsConfig,
   Config,
@@ -10,6 +11,7 @@ import type {
   PathsConfig,
   PricingConfig,
   ProofConfig,
+  ReportConfig,
   RulesConfig,
   SonarConfig,
   SonarScanMode,
@@ -280,7 +282,7 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
   const raw = requireRecord(value, "proof");
   const proofRules = requireStringArray(raw.rules, "proof.rules");
   for (const rule of proofRules) {
-    if (!rules.allow.includes(rule)) {
+    if (rule !== REPORTED_BUG_RULE && !rules.allow.includes(rule)) {
       fail(`proof.rules entry "${rule}" must be in rules.allow`);
     }
   }
@@ -295,6 +297,55 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
       ? DEFAULT_PROOF_TIMEOUT_MS
       : requireNumber(raw.timeoutMs, "proof.timeoutMs", 1);
   return { rules: proofRules, file, command, hint, timeoutMs };
+}
+
+function normalizeReportFile(file: string): string {
+  let value = file.trim().replace(/\\/g, "/");
+  while (value.startsWith("./")) value = value.slice(2);
+  return value;
+}
+
+function reportFileAllowed(file: string, rules: RulesConfig): boolean {
+  const normalized = normalizeReportFile(file);
+  const matches = (prefixes: string[]): boolean =>
+    prefixes.some((prefix) => normalized.startsWith(normalizeReportFile(prefix)));
+  if (rules.include.length > 0 && !matches(rules.include)) return false;
+  if (rules.exclude.length > 0 && matches(rules.exclude)) return false;
+  return true;
+}
+
+function parseReports(
+  value: unknown,
+  rules: RulesConfig,
+  proof: ProofConfig | undefined
+): ReportConfig[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) fail("reports must be an array");
+  const reports: ReportConfig[] = [];
+  const seen = new Set<number>();
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = requireRecord(value[index], `reports[${index}]`);
+    const number = requireNumber(raw.number, `reports[${index}].number`, 1);
+    if (!Number.isInteger(number)) fail(`reports[${index}].number must be a positive integer`);
+    if (seen.has(number)) fail(`reports[${index}].number must be unique`);
+    seen.add(number);
+    const project = requireString(raw.project, `reports[${index}].project`);
+    const title = requireString(raw.title, `reports[${index}].title`);
+    const file = requireString(raw.file, `reports[${index}].file`);
+    if (!isSafeRelativePath(file)) fail(`reports[${index}].file must be a relative path without ..`);
+    if (!reportFileAllowed(file, rules)) {
+      fail(`reports[${index}].file must be allowed by rules.include and rules.exclude`);
+    }
+    const symptom = requireString(raw.symptom, `reports[${index}].symptom`);
+    reports.push({ number, project, title, file, symptom });
+  }
+  if (reports.length > 0) {
+    if (proof === undefined) fail("reports require proof to be set");
+    if (!proof.rules.includes(REPORTED_BUG_RULE)) {
+      fail(`proof.rules must include "${REPORTED_BUG_RULE}" when reports are set`);
+    }
+  }
+  return reports;
 }
 
 function parsePaths(value: unknown): PathsConfig {
@@ -322,6 +373,7 @@ export function loadConfig(path: string): Config {
   const raw = requireRecord(parsed, "config");
   const rules = parseRules(raw.rules);
   const proof = raw.proof === undefined ? undefined : parseProof(raw.proof, rules);
+  const reports = parseReports(raw.reports, rules, proof);
   const investigator =
     raw.investigator === undefined ? undefined : parseInvestigator(raw.investigator);
   return {
@@ -333,6 +385,7 @@ export function loadConfig(path: string): Config {
     limits: parseLimits(raw.limits),
     tirion: parseTirion(raw.tirion),
     ...(proof !== undefined ? { proof } : {}),
+    ...(reports !== undefined ? { reports } : {}),
     ...(investigator !== undefined ? { investigator } : {}),
     paths: parsePaths(raw.paths)
   };

@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { sanitizeLesson } from "./lessons.ts";
+import { REPORTED_BUG_RULE } from "./queue.ts";
 import type {
   CommandResult,
   Config,
@@ -241,6 +242,9 @@ export async function checkProof(input: CheckProofInput): Promise<ProofCheckResu
   const file = proofFileFor(proof, item.id);
   const exists = await workspace.proofFileExists(item, file);
   if (!exists) {
+    if (item.rule === REPORTED_BUG_RULE) {
+      return { ok: false, findings: ["a reported bug needs a proof test"] };
+    }
     const reason = parseNoProof(codeSummary ?? "");
     if (reason !== null) {
       return { ok: true, findings: [], proof: { noProof: reason } };
@@ -347,6 +351,7 @@ export function proofFromLedger(
 interface ItemDetails {
   file: string;
   rule: string;
+  reportLabel: string | null;
   messages: string[];
   prNumber: number | null;
   prUrl: string | null;
@@ -371,6 +376,7 @@ function messagesFromData(data: Record<string, unknown>): string[] {
 function itemDetails(events: LedgerEvent[], itemId: string): ItemDetails {
   let file = "";
   let rule = "";
+  let reportLabel: string | null = null;
   const messages: string[] = [];
   let prNumber: number | null = null;
   let prUrl: string | null = null;
@@ -379,11 +385,14 @@ function itemDetails(events: LedgerEvent[], itemId: string): ItemDetails {
     const data = isRecord(event.data) ? event.data : {};
     if (file === "" && typeof data.file === "string" && data.file.trim() !== "") file = data.file;
     if (rule === "" && typeof data.rule === "string" && data.rule.trim() !== "") rule = data.rule;
+    if (reportLabel === null && typeof data.reportLabel === "string" && data.reportLabel.trim() !== "") {
+      reportLabel = data.reportLabel.trim();
+    }
     if (messages.length === 0) messages.push(...messagesFromData(data));
     if (typeof data.prNumber === "number" && Number.isFinite(data.prNumber)) prNumber = data.prNumber;
     if (typeof data.prUrl === "string" && data.prUrl.trim() !== "") prUrl = data.prUrl;
   }
-  return { file, rule, messages, prNumber, prUrl };
+  return { file, rule, reportLabel, messages, prNumber, prUrl };
 }
 
 function repoFromEvents(events: LedgerEvent[]): string {
@@ -415,6 +424,7 @@ interface LatestProof {
 }
 
 function describeIssue(details: ItemDetails): string {
+  if (details.reportLabel !== null) return details.reportLabel;
   const messages = [...new Set(details.messages)];
   if (messages.length === 0) return details.rule !== "" ? details.rule : "not recorded";
   const text = messages.join("; ");

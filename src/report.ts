@@ -582,7 +582,9 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const findings = Array.isArray(data.findings)
         ? data.findings.filter((entry): entry is string => typeof entry === "string").join("; ")
         : "";
+      const reportLabel = firstString(data, ["reportLabel"]);
       let detail = status ?? reason ?? findings;
+      if (detail === "" && reportLabel !== null) detail = reportLabel;
       if (detail === "" && Object.keys(data).length > 0) {
         detail = Object.entries(data)
           .map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`)

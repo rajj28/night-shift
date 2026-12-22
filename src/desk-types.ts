@@ -17,6 +17,7 @@ export interface JobView {
   itemId: string;
   repo: string;
   rule: string;
+  reportLabel: string | null;
   file: string;
   line: number | null;
   /** SonarQube's first message, untrusted text. */

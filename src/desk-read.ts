@@ -459,6 +459,8 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   const events = run.events;
   let startedAt: string | null = null;
   let handoffRule: string | null = null;
+  let handoffReportLabel: string | null = null;
+  let terminalReportLabel: string | null = null;
   let handoffFile: string | null = null;
   let handoffMessages: { line: number; message: string }[] = [];
   let lessonRule: string | null = null;
@@ -485,6 +487,8 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     if (event.kind === "handoff" && event.to === "investigator") {
       const rule = firstString(data, ["rule"]);
       if (rule !== null) handoffRule = rule;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) handoffReportLabel = reportLabel;
       const file = firstString(data, ["file"]);
       if (file !== null) handoffFile = file;
       const messages = parseMessages(data.messages);
@@ -522,12 +526,16 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
       if (url !== null) prUrl = url;
       const messages = parseMessages(data.messages);
       if (messages.length > 0) terminalMessages = messages;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) terminalReportLabel = reportLabel;
       status = "merged";
       endedAt = event.ts;
       reason = typeof data.reason === "string" ? data.reason : null;
     } else if (event.kind === "item.needs-you") {
       const messages = parseMessages(data.messages);
       if (messages.length > 0) terminalMessages = messages;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) terminalReportLabel = reportLabel;
       status = "needs-you";
       endedAt = event.ts;
       reason = typeof data.reason === "string" ? data.reason : null;
@@ -545,6 +553,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     itemId,
     repo: repoName,
     rule,
+    reportLabel: handoffReportLabel ?? terminalReportLabel,
     file,
     line: firstMessage !== undefined && firstMessage.line > 0 ? firstMessage.line : null,
     says: firstMessage !== undefined ? firstMessage.message : null,
