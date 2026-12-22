@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
+import { REPORTED_BUG_RULE } from "../src/queue.ts";
 import {
   checkProof,
   lastLines,
@@ -530,6 +531,30 @@ describe("checkProof", () => {
 
     expect(result.ok).toBe(false);
     expect(result.findings[0]).toContain("missing");
+    expect(result.proof).toBeUndefined();
+  });
+
+  it("refuses NO-PROOF for a reported bug", async () => {
+    const config = makeConfig([REPORTED_BUG_RULE]);
+    const item = makeItem({
+      id: "reported-bug-3829",
+      rule: REPORTED_BUG_RULE,
+      issueKeys: [],
+      messages: [{ line: 0, message: "isPrime returns true for a composite." }]
+    });
+    const workspace = new FakeProofWorkspace();
+    workspace.exists = false;
+
+    const result = await checkProof({
+      config,
+      item,
+      workspace,
+      codeSummary: "fixed\nNO-PROOF: cannot observe from outside",
+      timeoutMs: 5000
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.findings).toEqual(["a reported bug needs a proof test"]);
     expect(result.proof).toBeUndefined();
   });
 

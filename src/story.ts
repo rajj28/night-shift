@@ -538,7 +538,14 @@ function handoffDataFor(events: LedgerEvent[], itemId: string): Record<string, u
     if (event.agent === "dispatcher") return data;
     if (fallback === null) fallback = data;
   }
-  return fallback ?? {};
+  if (fallback !== null) return fallback;
+  for (const event of events) {
+    if (event.itemId !== itemId) continue;
+    if (event.kind !== "item.merged" && event.kind !== "item.needs-you") continue;
+    const data = eventData(event);
+    if (Object.keys(data).length > 0) return data;
+  }
+  return {};
 }
 
 function prNumberForItem(events: LedgerEvent[], itemId: string): number | null {

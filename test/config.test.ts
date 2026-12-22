@@ -308,15 +308,26 @@ describe("loadConfig", () => {
       expect(mathjs.rules.allow).toContain(rule);
     }
     expect(mathjs.proof).toEqual({
-      rules: ["javascript:S5850", "javascript:S8786"],
+      rules: ["night-shift:reported-bug", "javascript:S5850", "javascript:S8786"],
       file: "test/unit-tests/night-shift/{id}.test.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
       timeoutMs: 120000
     });
     for (const rule of mathjs.proof?.rules ?? []) {
+      if (rule === "night-shift:reported-bug") continue;
       expect(mathjs.rules.allow).toContain(rule);
     }
+    expect(mathjs.reports?.map((report) => report.number)).toEqual([
+      3829, 3854, 3765, 3777, 3888, 3813, 3787
+    ]);
+    expect(mathjs.reports?.[0]).toEqual({
+      number: 3829,
+      project: "mathjs",
+      title: "isPrime calls some large composite numbers prime",
+      file: "src/function/utils/isPrime.js",
+      symptom: expect.stringContaining("math.isPrime")
+    });
     expect(mathjs.investigator).toEqual({
       baseUrl: "https://api.sarvam.ai/v2",
       maxModelCalls: 6,
@@ -562,6 +573,79 @@ describe("loadConfig", () => {
       command: "node --test {file}"
     };
     expect(() => loadConfig(writeConfig(dir, noHint))).toThrow(/proof.hint/);
+  });
+
+  it("parses reports and rejects invalid report settings", () => {
+    const dir = tempDir();
+    const report = {
+      number: 3829,
+      project: "mathjs",
+      title: "isPrime calls some large composite numbers prime",
+      file: "src/lib/a.js",
+      symptom: "math.isPrime returns true for a composite."
+    };
+    const proof = {
+      rules: ["night-shift:reported-bug", "javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    const withReport = (mutate: (config: Record<string, unknown>) => void): Record<string, unknown> => {
+      const config = validConfig();
+      config.proof = { ...proof, rules: [...proof.rules] };
+      config.reports = [{ ...report }];
+      mutate(config);
+      return config;
+    };
+
+    const loaded = loadConfig(writeConfig(dir, withReport(() => undefined)));
+    expect(loaded.reports).toEqual([report]);
+
+    const badNumber = [0, -1, 1.5, "3829"];
+    for (const number of badNumber) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]!.number = number;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/reports\[0\]\.number/);
+    }
+
+    const duplicate = withReport((entry) => {
+      entry.reports = [{ ...report }, { ...report }];
+    });
+    expect(() => loadConfig(writeConfig(dir, duplicate))).toThrow(/reports\[1\]\.number must be unique/);
+
+    for (const field of ["project", "title", "file", "symptom"]) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]![field] = "  ";
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(
+        new RegExp(`reports\\[0\\]\\.${field}`)
+      );
+    }
+
+    for (const file of ["/tmp/a.js", "../a.js", "src/test/a.js", "other/a.js"]) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]!.file = file;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/reports\[0\]\.file/);
+    }
+
+    const noProof = withReport((entry) => {
+      delete entry.proof;
+    });
+    expect(() => loadConfig(writeConfig(dir, noProof))).toThrow(/reports require proof/);
+
+    const proofWithoutRule = withReport((entry) => {
+      (entry.proof as Record<string, unknown>).rules = ["javascript:S1481"];
+    });
+    expect(() => loadConfig(writeConfig(dir, proofWithoutRule))).toThrow(
+      /proof\.rules must include "night-shift:reported-bug"/
+    );
+
+    const notArray = withReport((entry) => {
+      entry.reports = { number: 3829 };
+    });
+    expect(() => loadConfig(writeConfig(dir, notArray))).toThrow(/reports must be an array/);
   });
 
   it("loads the optional investigator section with defaults", () => {

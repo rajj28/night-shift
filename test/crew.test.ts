@@ -8,7 +8,7 @@ import { itemBranch, nightTag } from "../src/night-tag.ts";
 import { RefusedError } from "../src/worktree.ts";
 import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
-import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
+import { issuesToItems, openQueue, REPORTED_BUG_RULE, type DurableQueue } from "../src/queue.ts";
 import { writeMorningReport } from "../src/report.ts";
 import type {
   CheckRun,
@@ -246,6 +246,7 @@ class FakeWorkspace implements WorkspacePort {
   runEnvs: { itemId: string; command: string; env?: Record<string, string> }[] = [];
   onRun?: (item: Item, command: string, env?: Record<string, string>) => void;
   commitCalls: string[] = [];
+  commitMessages: { itemId: string; message: string }[] = [];
   pushCalls: string[] = [];
   cleanupCalls: string[] = [];
   proofExists: (item: Item, path: string) => boolean = () => false;
@@ -295,8 +296,9 @@ class FakeWorkspace implements WorkspacePort {
     return { ...this.runResult };
   }
 
-  async commit(item: Item): Promise<CommitResult> {
+  async commit(item: Item, message = ""): Promise<CommitResult> {
     this.commitCalls.push(item.id);
+    this.commitMessages.push({ itemId: item.id, message });
     return { sha: `sha-${item.id}`, committed: true };
   }
 
@@ -3182,5 +3184,270 @@ describe("createCrew", () => {
     expect(String(gateEvent?.data?.gateUrl)).toBe(
       "https://sonarcloud.io/project/issues?id=rajj28_express"
     );
+  });
+
+  it("queues reported bugs first in config order and does not add them again after a restart", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      },
+      {
+        number: 3854,
+        project: "mathjs",
+        title: "mode gives the wrong answer for words like constructor",
+        file: "src/lib/b.js",
+        symptom: "math.mode returns the wrong word."
+      }
+    ];
+    const proofReady = new Set<string>();
+    h.workspace.proofExists = (item) => proofReady.has(item.id);
+    h.coder.onFix = (request) => {
+      proofReady.add(request.item.id);
+    };
+    const expectedIds = [
+      "reported-bug-3829",
+      "reported-bug-3854",
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s6861-src-lib-b-js"
+    ];
+
+    const first = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(first.merged).toEqual(["reported-bug-3829"]);
+    expect(h.queue.list().map((item) => item.id)).toEqual(expectedIds);
+
+    h.sonar.listIssues = async () => {
+      throw new Error("sonar down");
+    };
+    const resumed = await createCrew(h.deps, crewOptions(h, 2)).resume(h.runId);
+    expect(resumed.merged).toEqual(["reported-bug-3829", "reported-bug-3854"]);
+    expect(h.queue.list().map((item) => item.id)).toEqual(expectedIds);
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) =>
+            event.kind === "handoff" &&
+            event.to === "dispatcher" &&
+            typeof event.data?.error === "string"
+        )
+    ).toBe(true);
+  });
+
+  it("adds reported bugs even when SonarQube cannot be read", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      }
+    ];
+    const proofReady = new Set<string>();
+    h.workspace.proofExists = (item) => proofReady.has(item.id);
+    h.coder.onFix = (request) => {
+      proofReady.add(request.item.id);
+    };
+    h.sonar.listIssues = async () => {
+      throw new Error("sonar down");
+    };
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual(["reported-bug-3829"]);
+    expect(h.queue.list()[0]?.id).toBe("reported-bug-3829");
+  });
+
+  it("merges a reported bug with a proof and writes no issue links", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      }
+    ];
+    const proofReady = new Set<string>();
+    h.workspace.proofExists = (item) => proofReady.has(item.id);
+    h.coder.onFix = (request) => {
+      proofReady.add(request.item.id);
+    };
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const itemId = "reported-bug-3829";
+    const title = "Fix reported bug 3829: isPrime calls some large composite numbers prime";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.sonar.getIssueCalls).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.item.rule).toBe(REPORTED_BUG_RULE);
+    expect(h.coder.calls[0]?.item.messages).toEqual([
+      {
+        line: 0,
+        message:
+          "isPrime calls some large composite numbers prime. math.isPrime returns true for a composite."
+      }
+    ]);
+    expect(h.workspace.commitMessages).toEqual([{ itemId, message: title }]);
+    const created = h.forge.createCalls[0];
+    expect(created?.title).toBe(title);
+    expect(created?.branch).not.toContain("#");
+    expect(created?.body).toContain("Reported by a user of mathjs, report number 3829");
+    expect(created?.body).toContain("## Proof");
+    expect(created?.body).toContain("Test file: `test/proof/reported-bug-3829.test.js`");
+    expect(created?.body).not.toContain("SonarQube findings");
+    for (const text of [title, created?.branch ?? "", created?.body ?? ""]) {
+      expect(text).not.toContain("#3829");
+      expect(text).not.toContain("mathjs/mathjs#3829");
+      expect(text).not.toMatch(/github\.com\/[^\s)]+\/issues\/3829/);
+    }
+    const merged = h.ledger.read().find((event) => event.kind === "item.merged");
+    expect(merged?.data?.issueKeys).toEqual([]);
+    expect(merged?.data?.reportLabel).toBe(
+      "Reported bug 3829: isPrime calls some large composite numbers prime"
+    );
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("Reported bug 3829: isPrime calls some large composite numbers prime");
+    expect(report).not.toContain("SonarQube said");
+    expect(report).not.toContain("undefined");
+  });
+
+  it("refuses NO-PROOF for a reported bug", async () => {
+    const h = setupHarness({ issues: defaultIssues(), retries: 0 });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      }
+    ];
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const itemId = "reported-bug-3829";
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.forge.createCalls).toEqual([]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test");
+    expect(testFinished?.data?.ok).toBe(false);
+    expect(testFinished?.data?.findings).toEqual(["a reported bug needs a proof test"]);
+    expect(h.queue.get(itemId)?.reason).toBe("a reported bug needs a proof test");
+  });
+
+  it("marks a reported bug already fixed on an earlier night as needs-you", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      }
+    ];
+    h.workspace.proofExists = () => true;
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const itemId = "reported-bug-3829";
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(0);
+    expect(h.sonar.getIssueCalls).toEqual([]);
+    expect(h.forge.createCalls).toEqual([]);
+    expect(h.queue.get(itemId)?.reason).toBe("already fixed on an earlier night");
+  });
+
+  it("carries on after a crash in the middle of a reported bug without repeating a finished step", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3829,
+        project: "mathjs",
+        title: "isPrime calls some large composite numbers prime",
+        file: "src/lib/a.js",
+        symptom: "math.isPrime returns true for a composite."
+      }
+    ];
+    const proofReady = new Set<string>();
+    h.workspace.proofExists = (item) => proofReady.has(item.id);
+    h.coder.onFix = (request) => {
+      proofReady.add(request.item.id);
+      mkdirSync(join(h.root, "state"), { recursive: true });
+      writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+    };
+
+    const first = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    const finishedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished")
+      .map((event) => event.step);
+    expect(finishedBefore).toContain("investigate");
+    expect(finishedBefore).toContain("code");
+    expect(finishedBefore).not.toContain("guard");
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    expect(resumed.merged).toEqual(["reported-bug-3829"]);
+    expect(h.coder.calls).toHaveLength(1);
+    const finished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished");
+    const keys = finished.map((event) => `${event.itemId}:${event.attempt}:${event.step}`);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(h.queue.list().filter((item) => item.id === "reported-bug-3829")).toHaveLength(1);
   });
 });

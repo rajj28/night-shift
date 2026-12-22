@@ -325,8 +325,10 @@ function parseReports(
   const seen = new Set<number>();
   for (let index = 0; index < value.length; index += 1) {
     const raw = requireRecord(value[index], `reports[${index}]`);
-    const number = requireNumber(raw.number, `reports[${index}].number`, 1);
-    if (!Number.isInteger(number)) fail(`reports[${index}].number must be a positive integer`);
+    const number = requireNumber(raw.number, `reports[${index}].number`);
+    if (!Number.isInteger(number) || number < 1) {
+      fail(`reports[${index}].number must be a positive integer`);
+    }
     if (seen.has(number)) fail(`reports[${index}].number must be unique`);
     seen.add(number);
     const project = requireString(raw.project, `reports[${index}].project`);

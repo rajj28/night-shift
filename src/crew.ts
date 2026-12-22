@@ -1250,15 +1250,19 @@ async function refreshQueueFromSonar(deps: CrewDeps, runId: string): Promise<num
   const reportItems = reportsToItems(deps.config);
   if (reportItems.length > 0) {
     const existing = deps.queue.list();
-    const known = new Set(existing.map((item) => item.id));
-    const missing = reportItems.filter((item) => !known.has(item.id));
-    if (missing.length > 0) {
-      const reportIds = new Set(reportItems.map((item) => item.id));
-      const orderedReports = reportItems
-        .map((item) => existing.find((entry) => entry.id === item.id) ?? item)
-        .filter((item): item is Item => item !== undefined);
-      const others = existing.filter((item) => !reportIds.has(item.id));
-      deps.queue.replaceAll([...orderedReports, ...others]);
+    const reportIds = new Set(reportItems.map((item) => item.id));
+    const orderedReports = reportItems.map(
+      (item) => existing.find((entry) => entry.id === item.id) ?? item
+    );
+    const others = existing.filter((item) => !reportIds.has(item.id));
+    const next = [...orderedReports, ...others];
+    const currentIds = existing.map((item) => item.id);
+    const nextIds = next.map((item) => item.id);
+    if (
+      nextIds.length !== currentIds.length ||
+      nextIds.some((id, index) => id !== currentIds[index])
+    ) {
+      deps.queue.replaceAll(next);
     }
   }
   let added = reportItems.filter((item) => !before.has(item.id)).length;
