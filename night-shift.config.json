@@ -19,24 +19,11 @@
   },
   "rules": {
     "allow": [
-      "javascript:S100",
-      "javascript:S1110",
-      "javascript:S1125",
-      "javascript:S1226",
       "javascript:S1481",
       "javascript:S1854",
-      "javascript:S2589",
-      "javascript:S3358",
+      "javascript:S1125",
+      "javascript:S1110",
       "javascript:S3504",
-      "javascript:S3699",
-      "javascript:S3923",
-      "javascript:S4043",
-      "javascript:S4325",
-      "javascript:S4328",
-      "javascript:S4624",
-      "javascript:S6479",
-      "javascript:S6582",
-      "javascript:S6606",
       "javascript:S7755",
       "javascript:S7781"
     ]
