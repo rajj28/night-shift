@@ -16,11 +16,12 @@ import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import { createTirionCoder } from "./coder.ts";
-import { createWorkspace } from "./worktree.ts";
+import { createWorkspace, runBaselineCheck, type BaselineCommandResult } from "./worktree.ts";
 import {
   checkShift,
   currentShiftId,
   DEFAULT_SHIFT_CONFIG,
+  loadShiftConfig,
   reportShift,
   runShift,
   shiftStatus,
@@ -128,6 +129,7 @@ interface ParsedArgs {
   continueOnly: boolean;
   afterExit: number | undefined;
   json: boolean;
+  tests: boolean;
   help: boolean;
 }
 
@@ -407,13 +409,58 @@ export async function shift(options: CliShiftOptions = {}): Promise<ShiftResult>
   });
 }
 
+export interface CliCheckOptions extends CheckOptions {
+  tests?: boolean;
+}
+
+function baselineDetail(result: BaselineCommandResult): string {
+  const duration = `${result.durationMs}ms`;
+  if (result.ok) return duration;
+  return `${result.lines.join(" | ")} (${duration})`;
+}
+
+async function runBaselineChecks(
+  summary: CheckSummary,
+  shiftConfigPath: string
+): Promise<CheckSummary> {
+  const loaded = loadShiftConfig(shiftConfigPath);
+  const results = [...summary.results];
+  for (const target of loaded.targets) {
+    const repo = target.config.target.repo;
+    const targetResults = summary.results.filter((result) => result.target === repo);
+    if (targetResults.length === 0 || !targetResults.every((result) => result.ok)) continue;
+    try {
+      const baseline = await runBaselineCheck(target.config, {
+        repoDir: resolve(process.cwd(), target.config.paths.targetDir)
+      });
+      for (const command of baseline.results) {
+        results.push({
+          target: repo,
+          check: `baseline-${command.name}`,
+          ok: command.ok,
+          detail: baselineDetail(command)
+        });
+      }
+    } catch (error) {
+      results.push({
+        target: repo,
+        check: "baseline",
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+  return { results, ok: results.every((result) => result.ok) };
+}
+
 /** Preflight every target of the shift. */
-export async function check(options: CheckOptions = {}): Promise<CheckSummary> {
-  return checkShift({
-    ...options,
-    shiftConfigPath:
-      options.shiftConfigPath ?? process.env.NIGHT_SHIFT_SHIFT_CONFIG ?? DEFAULT_SHIFT_CONFIG
-  });
+export async function check(options: CliCheckOptions = {}): Promise<CheckSummary> {
+  const shiftConfigPath =
+    options.shiftConfigPath ?? process.env.NIGHT_SHIFT_SHIFT_CONFIG ?? DEFAULT_SHIFT_CONFIG;
+  const { tests, ...checkOptions } = options;
+  const summary = await checkShift({ ...checkOptions, shiftConfigPath });
+  if (tests !== true) return summary;
+  return runBaselineChecks(summary, shiftConfigPath);
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -431,6 +478,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     continueOnly: false,
     afterExit: undefined,
     json: false,
+    tests: false,
     help: false
   };
   const positional: string[] = [];
@@ -443,6 +491,10 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
     if (arg === "--json") {
       parsed.json = true;
+      continue;
+    }
+    if (arg === "--tests") {
+      parsed.tests = true;
       continue;
     }
     if (arg === "--dry-run") {
@@ -546,7 +598,7 @@ function usage(): string {
     "  shift [--shift-id ID]               Run every target in shift.json in order",
     "  night [--shift-id ID] [--shift-config PATH] [--continue] [--after-exit N]",
     "                                      Supervise a night and restart the crew when it dies",
-    "  check                               Preflight every target of the shift",
+    "  check [--tests]                     Preflight every target of the shift",
     "  status [RUN_ID]                     Show the current run and queue status",
     "  stop                                Write the STOP file in the state directory",
     "  report [RUN_ID]                     Write the morning report",
@@ -563,7 +615,8 @@ function usage(): string {
     "  --once                              Run a single pass and exit",
     "  --continue                          Continue only an unfinished night",
     "  --after-exit N                      Exit code of the previous session (started by script)",
-    "  --json                              Print JSON where supported"
+    "  --json                              Print JSON where supported",
+    "  --tests                             Also run test and lint on the base commit"
   ].join("\n");
 }
 
@@ -657,7 +710,7 @@ export async function main(argv: string[]): Promise<number> {
         });
       }
       case "check": {
-        const summary = await check({ shiftConfigPath: parsed.shiftConfigPath });
+        const summary = await check({ shiftConfigPath: parsed.shiftConfigPath, tests: parsed.tests });
         for (const result of summary.results) {
           console.log(`${result.ok ? "ok" : "FAIL"} ${result.target} ${result.check}: ${result.detail}`);
         }

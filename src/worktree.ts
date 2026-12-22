@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { defineHarness } from "@future-agi/omega-sdk";
 import { runTracked, type TrackedResult } from "./children.ts";
+import { tokenize } from "./command.ts";
 import { readSecret } from "./config.ts";
 import { clearStaleGitLocks } from "./git-recovery.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
@@ -390,34 +391,6 @@ async function snapshot(
   }
 }
 
-function tokenize(command: string): string[] {
-  const tokens: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  let hasToken = false;
-  for (const char of command) {
-    if (quote !== null) {
-      if (char === quote) quote = null;
-      else current += char;
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      hasToken = true;
-    } else if (/\s/.test(char)) {
-      if (hasToken) {
-        tokens.push(current);
-        current = "";
-        hasToken = false;
-      }
-    } else {
-      current += char;
-      hasToken = true;
-    }
-  }
-  if (quote !== null) throw new Error(`Unterminated quote in command: ${command}`);
-  if (hasToken) tokens.push(current);
-  return tokens;
-}
-
 function withTrailer(message: string, itemId: string): string {
   const trailer = `Night-Shift-Item: ${itemId}`;
   if (message.includes(trailer)) return message;
@@ -775,6 +748,100 @@ async function copyProofFile(
 async function cleanupProof(config: Config, repoRoot: string, item: Item): Promise<void> {
   const workspace = proofWorkspaceFor(config, repoRoot, item);
   await removeWorktree(repoRoot, workspace.path);
+}
+
+export interface BaselineCommandResult {
+  name: "test" | "lint";
+  command: string;
+  ok: boolean;
+  durationMs: number;
+  lines: string[];
+}
+
+export interface BaselineResult {
+  ok: boolean;
+  results: BaselineCommandResult[];
+}
+
+const BASELINE_WORKTREE = "baseline-check";
+
+function baselineWorkspacePath(config: Config, repoRoot: string): string {
+  return resolve(repoRoot, config.paths.worktreesDir, BASELINE_WORKTREE);
+}
+
+function baselineItem(): Item {
+  return {
+    id: BASELINE_WORKTREE,
+    rule: "",
+    file: "",
+    issueKeys: [],
+    messages: [],
+    status: "queued",
+    attempts: 0
+  };
+}
+
+function baselineErrorLines(result: CommandResult): string[] {
+  const text = `${result.stdout}\n${result.stderr}`.replace(/\r\n/g, "\n");
+  const lines = text.split("\n").filter((line) => line.trim() !== "");
+  const tail = lines.slice(-5);
+  if (result.timedOut) tail.push("timed out");
+  if (tail.length === 0) tail.push(`exit code ${result.exitCode}`);
+  return tail.slice(-5);
+}
+
+async function prepareBaseline(config: Config, repoRoot: string): Promise<string> {
+  const path = baselineWorkspacePath(config, repoRoot);
+  await fetchOrigin(repoRoot, config.target.branch);
+  const baseRef = await resolveBaseRef(repoRoot, config.target.branch);
+  const base = (await git(repoRoot, ["rev-parse", `${baseRef}^{commit}`])).trim();
+  await git(repoRoot, ["worktree", "prune"]);
+  await removeWorktree(repoRoot, path);
+  mkdirSync(dirname(path), { recursive: true });
+  await git(repoRoot, ["worktree", "add", "--detach", path, base]);
+  return path;
+}
+
+/** Run the configured test and lint commands on the unchanged base commit. */
+export async function runBaselineCheck(
+  config: Config,
+  options: WorkspaceOptions = {}
+): Promise<BaselineResult> {
+  const repoRoot = options.repoDir === undefined ? process.cwd() : resolve(options.repoDir);
+  const path = baselineWorkspacePath(config, repoRoot);
+  const item = baselineItem();
+  const allCommands: { name: "test" | "lint"; command: string }[] = [
+    { name: "test", command: config.commands.test },
+    { name: "lint", command: config.commands.lint }
+  ];
+  const commands = allCommands.filter((entry) => entry.command.trim() !== "");
+  const results: BaselineCommandResult[] = [];
+  try {
+    await prepareBaseline(config, repoRoot);
+    for (const entry of commands) {
+      const started = Date.now();
+      const result = await runInWorkspace(
+        config,
+        repoRoot,
+        item,
+        path,
+        entry.command,
+        config.limits.itemTimeoutMs
+      );
+      const durationMs = Date.now() - started;
+      const ok = !result.timedOut && result.exitCode === 0;
+      results.push({
+        name: entry.name,
+        command: entry.command,
+        ok,
+        durationMs,
+        lines: ok ? [] : baselineErrorLines(result)
+      });
+    }
+  } finally {
+    await removeWorktree(repoRoot, path);
+  }
+  return { ok: results.every((result) => result.ok), results };
 }
 
 async function proofFileExists(

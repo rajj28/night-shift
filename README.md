@@ -197,9 +197,10 @@ The integrations file can also set `slack.baseUrl` (http on loopback only), `jir
   ```bash
   node src/cli.ts shift [--shift-id ID] [--shift-config FILE]
   node src/cli.ts check [--shift-config FILE]
+  node src/cli.ts check --tests [--shift-config FILE]
   ```
 
-  `shift` resumes an interrupted shift when run again. Each target keeps its own ledger under run id `<shift id>-<repo>`, and the shift writes `runs/<shift id>/shift.jsonl`, `MORNING.md` and `LOG.md`. `check` is a preflight for every target: clone and origin, clean clone, Node engines and devEngines, `node_modules`, GitHub push access, Sonar token and project, and the `tirion` binary. It prints one line per check and exits 1 if any fails.
+  `shift` resumes an interrupted shift when run again. Each target keeps its own ledger under run id `<shift id>-<repo>`, and the shift writes `runs/<shift id>/shift.jsonl`, `MORNING.md` and `LOG.md`. `check` is a preflight for every target: clone and origin, clean clone, Node engines and devEngines, `node_modules`, GitHub push access, Sonar token and project, and the `tirion` binary. It prints one line per check and exits 1 if any fails. `check --tests` also runs `commands.test` and `commands.lint` on the unchanged base commit in a temporary worktree, so run it once before a night to prove the baseline is green.
 
 ## The unattended run
 

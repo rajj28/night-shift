@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { findUnquotedShellOperator } from "./command.ts";
 import type {
   CommandsConfig,
   Config,
@@ -118,11 +119,20 @@ function parseSonar(value: unknown): SonarConfig {
   };
 }
 
+function requireShellCommand(value: unknown, path: string): string {
+  const command = requireString(value, path);
+  const operator = findUnquotedShellOperator(command);
+  if (operator !== null) {
+    fail(`${path} must not contain an unquoted shell operator (${operator}); wrap it in bash -c '...'`);
+  }
+  return command;
+}
+
 function parseCommands(value: unknown): CommandsConfig {
   const raw = requireRecord(value, "commands");
   return {
-    test: requireString(raw.test, "commands.test"),
-    lint: requireString(raw.lint, "commands.lint")
+    test: requireShellCommand(raw.test, "commands.test"),
+    lint: requireShellCommand(raw.lint, "commands.lint")
   };
 }
 
@@ -253,7 +263,7 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
   const file = requireString(raw.file, "proof.file");
   if (!file.includes("{id}")) fail("proof.file must contain {id}");
   if (!isSafeRelativePath(file)) fail("proof.file must be a relative path without ..");
-  const command = requireString(raw.command, "proof.command");
+  const command = requireShellCommand(raw.command, "proof.command");
   if (!command.includes("{file}")) fail("proof.command must contain {file}");
   const hint = requireString(raw.hint, "proof.hint");
   const timeoutMs =

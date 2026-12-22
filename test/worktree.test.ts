@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { childEnv, createWorkspace, RefusedError } from "../src/worktree.ts";
+import { childEnv, createWorkspace, RefusedError, runBaselineCheck } from "../src/worktree.ts";
 import type { Config, Item } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -754,5 +754,58 @@ describe("createWorkspace", () => {
     const diff = await workspace.diff(item);
     expect(diff.trim()).toBe("");
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("runs the baseline on the base commit, links node_modules and removes only its worktree", async () => {
+    const { root, repo } = setupRepo();
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "marker.txt"), "ok\n");
+    config.commands = {
+      test: "node -e \"const fs=require('fs');process.exit(fs.existsSync('node_modules/marker.txt')&&fs.readFileSync('file.txt','utf8').startsWith('base')?0:1)\"",
+      lint: "node -e \"process.exit(0)\""
+    };
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    const baselinePath = join(root, "worktrees", "baseline-check");
+    mkdirSync(dirname(baselinePath), { recursive: true });
+    gitSync(repo, ["worktree", "add", "--detach", baselinePath, "master"]);
+    expect(existsSync(baselinePath)).toBe(true);
+
+    const result = await runBaselineCheck(config, { repoDir: repo });
+
+    expect(result.ok).toBe(true);
+    expect(result.results.map((entry) => entry.name)).toEqual(["test", "lint"]);
+    expect(result.results.every((entry) => entry.ok)).toBe(true);
+    expect(result.results.every((entry) => entry.lines.length === 0)).toBe(true);
+    expect(existsSync(baselinePath)).toBe(false);
+    expect(gitSync(repo, ["worktree", "list", "--porcelain"])).not.toContain("baseline-check");
+    expect(existsSync(ws.path)).toBe(true);
+    expect(readFileSync(join(ws.path, "file.txt"), "utf8")).toBe("changed\n");
+  });
+
+  it("reports a failing baseline command and still removes its worktree", async () => {
+    const { root, repo } = setupRepo();
+    const config = makeConfig(root);
+    config.commands = {
+      test: "node -e \"for (let i = 1; i <= 8; i += 1) console.error('line ' + i); process.exit(2)\"",
+      lint: "node -e \"process.exit(0)\""
+    };
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const ws = await workspace.prepare(makeItem());
+    const baselinePath = join(root, "worktrees", "baseline-check");
+
+    const result = await runBaselineCheck(config, { repoDir: repo });
+
+    expect(result.ok).toBe(false);
+    const testResult = result.results.find((entry) => entry.name === "test");
+    expect(testResult?.ok).toBe(false);
+    expect(testResult?.lines).toEqual(["line 4", "line 5", "line 6", "line 7", "line 8"]);
+    expect(result.results.find((entry) => entry.name === "lint")?.ok).toBe(true);
+    expect(existsSync(baselinePath)).toBe(false);
+    expect(existsSync(ws.path)).toBe(true);
   });
 });
