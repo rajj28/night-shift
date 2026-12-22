@@ -624,12 +624,33 @@ describe("cli", () => {
     expect(investigate?.data?.investigator).toBeUndefined();
   });
 
-  it("keeps the same run id after a failed start check", async () => {
+  it("retries a single network error at start and finishes the run", async () => {
     const h = setupCliHarness();
     h.forge.failGetRepoOnce = new Error("network down");
+    const result = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(result.merged).toHaveLength(1);
+    const current = JSON.parse(
+      readFileSync(join(h.root, "state", "current-run.json"), "utf8")
+    ) as { runId: string };
+    expect(result.runId).toBe(current.runId);
+    const events = openLedger(join(h.root, "runs", current.runId)).read();
+    expect(events.some((event) => event.kind === "service.waiting")).toBe(true);
+    expect(events.some((event) => event.kind === "service.recovered")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(false);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+  });
+
+  it("keeps the same run id after a failed start check", async () => {
+    const h = setupCliHarness();
+    h.forge.failGetRepoOnce = Object.assign(new Error("bad request"), { status: 400 });
     await expect(
       run({ configPath: h.configPath, ports: h.ports, maxItems: 1, crewOptions: FAST_CREW })
-    ).rejects.toThrow(/network down/);
+    ).rejects.toThrow(/bad request/);
     const current = JSON.parse(
       readFileSync(join(h.root, "state", "current-run.json"), "utf8")
     ) as { runId: string };
