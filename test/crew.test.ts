@@ -1,0 +1,2748 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { RefusedError } from "../src/worktree.ts";
+import { createLessons } from "../src/lessons.ts";
+import { openLedger } from "../src/ledger.ts";
+import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
+import { writeMorningReport } from "../src/report.ts";
+import type {
+  CheckRun,
+  CoderPort,
+  CoderRequest,
+  CoderResult,
+  CommandResult,
+  CommitResult,
+  Config,
+  CreatePullRequestInput,
+  CrewDeps,
+  ForgePort,
+  InvestigationBrief,
+  InvestigatorPort,
+  InvestigatorRequest,
+  InvestigatorResult,
+  Item,
+  Ledger,
+  LessonsPort,
+  MergeResult,
+  PullRequest,
+  PullRequestFindings,
+  PushResult,
+  RepoInfo,
+  ScanBranchInput,
+  ScanPort,
+  ScanPullRequestInput,
+  ScanResult,
+  SonarIssue,
+  SonarPort,
+  Workspace,
+  WorkspacePort
+} from "../src/types.ts";
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-crew-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function defaultIssues(): SonarIssue[] {
+  return [
+    {
+      key: "k1",
+      rule: "javascript:S7773",
+      file: "src/lib/a.js",
+      line: 1,
+      message: "use Number",
+      status: "OPEN"
+    },
+    {
+      key: "k2",
+      rule: "javascript:S6861",
+      file: "src/lib/b.js",
+      line: 2,
+      message: "use const",
+      status: "OPEN"
+    }
+  ];
+}
+
+function validDiff(file: string): string {
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+function badDiff(): string {
+  return [
+    "diff --git a/other.js b/other.js",
+    "--- a/other.js",
+    "+++ b/other.js",
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+interface Shared {
+  headSha: string;
+}
+
+class FakeSonar implements SonarPort {
+  issues: SonarIssue[];
+  listCalls = 0;
+  getIssueCalls: string[] = [];
+  onList?: () => void;
+  getIssueError?: (key: string) => unknown;
+  countIssues?: (options?: { allRules?: boolean }) => Promise<number>;
+  pullRequestFindingsCalls: number[] = [];
+  pullRequestFindingsResult?: PullRequestFindings;
+  pullRequestFindingsError?: unknown;
+  pullRequestFindingsFor?: (prNumber: number) => PullRequestFindings | undefined;
+
+  constructor(issues: SonarIssue[]) {
+    this.issues = issues;
+  }
+
+  async listIssues(): Promise<SonarIssue[]> {
+    this.listCalls += 1;
+    this.onList?.();
+    return this.issues.map((issue) => ({ ...issue }));
+  }
+
+  async getIssue(key: string): Promise<SonarIssue> {
+    this.getIssueCalls.push(key);
+    const error = this.getIssueError?.(key);
+    if (error !== undefined) throw error;
+    const issue = this.issues.find((entry) => entry.key === key);
+    if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
+    return { ...issue };
+  }
+
+  async pullRequestFindings(prNumber: number): Promise<PullRequestFindings> {
+    this.pullRequestFindingsCalls.push(prNumber);
+    if (this.pullRequestFindingsError !== undefined) throw this.pullRequestFindingsError;
+    const custom = this.pullRequestFindingsFor?.(prNumber);
+    if (custom !== undefined) return custom;
+    return this.pullRequestFindingsResult ?? { issues: [], conditions: [] };
+  }
+}
+
+class FakeForge implements ForgePort {
+  repo: RepoInfo = {
+    owner: "rajj28",
+    name: "express",
+    fork: true,
+    parent: { owner: "expressjs", name: "express" },
+    defaultBranch: "master"
+  };
+  prs: PullRequest[] = [];
+  createCalls: CreatePullRequestInput[] = [];
+  mergeCalls: { number: number; sha: string }[] = [];
+  listCheckRunsCalls: string[] = [];
+  getPullRequestCalls = 0;
+  createHeadSha?: string;
+  headShaForGet?: (pr: PullRequest, call: number) => string | undefined;
+  checkStatus: CheckRun["status"] = "completed";
+  checkConclusion: string | null = "success";
+  checkRunsFor?: (sha: string) => CheckRun[];
+  onMerge?: () => void;
+  shared: Shared;
+
+  constructor(shared: Shared) {
+    this.shared = shared;
+  }
+
+  async getRepo(): Promise<RepoInfo> {
+    return { ...this.repo };
+  }
+
+  async findPullRequest(branch: string): Promise<PullRequest | null> {
+    const pr = this.prs.find((entry) => entry.branch === branch);
+    return pr === undefined ? null : { ...pr };
+  }
+
+  async createPullRequest(input: CreatePullRequestInput): Promise<PullRequest> {
+    this.createCalls.push(input);
+    const existing = this.prs.find((entry) => entry.branch === input.branch);
+    if (existing !== undefined) return { ...existing };
+    const number = this.prs.length + 1;
+    const pr: PullRequest = {
+      number,
+      url: `https://github.com/rajj28/express/pull/${number}`,
+      branch: input.branch,
+      baseBranch: input.base,
+      headSha: this.createHeadSha ?? this.shared.headSha,
+      state: "open",
+      merged: false
+    };
+    this.prs.push(pr);
+    return { ...pr };
+  }
+
+  async getPullRequest(number: number): Promise<PullRequest> {
+    this.getPullRequestCalls += 1;
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+    const nextSha = this.headShaForGet?.(pr, this.getPullRequestCalls);
+    if (nextSha !== undefined) pr.headSha = nextSha;
+    return { ...pr };
+  }
+
+  async listCheckRuns(sha: string): Promise<CheckRun[]> {
+    this.listCheckRunsCalls.push(sha);
+    if (this.checkRunsFor !== undefined) return this.checkRunsFor(sha);
+    return [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: this.checkStatus,
+        conclusion: this.checkConclusion,
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+  }
+
+  async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
+    this.mergeCalls.push({ number, sha });
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) return { merged: false, message: "pull request not found" };
+    if (pr.merged) return { merged: true, sha: pr.headSha, message: "already merged" };
+    if (pr.headSha !== sha) return { merged: false, message: "head sha mismatch" };
+    pr.merged = true;
+    pr.state = "closed";
+    this.onMerge?.();
+    return { merged: true, sha };
+  }
+}
+
+class FakeWorkspace implements WorkspacePort {
+  repo: string;
+  shared: Shared;
+  diffText: (item: Item) => string = (item) => validDiff(item.file);
+  runResult: CommandResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+  prepareCalls: string[] = [];
+  diffCalls: string[] = [];
+  runCalls: { itemId: string; command: string }[] = [];
+  commitCalls: string[] = [];
+  pushCalls: string[] = [];
+  cleanupCalls: string[] = [];
+  proofExists: (item: Item, path: string) => boolean = () => false;
+  proofRunResult: (item: Item, command: string) => CommandResult = () => ({
+    exitCode: 1,
+    stdout: "AssertionError: expected 1 to equal 2\n1 failing",
+    stderr: "",
+    timedOut: false
+  });
+  prepareProofCalls: string[] = [];
+  copyProofCalls: { itemId: string; path: string }[] = [];
+  runProofCalls: { itemId: string; command: string }[] = [];
+  proofTimeouts: number[] = [];
+  cleanupProofCalls: string[] = [];
+  callOrder: string[] = [];
+
+  constructor(repo: string, shared: Shared) {
+    this.repo = repo;
+    this.shared = shared;
+  }
+
+  async prepare(item: Item): Promise<Workspace> {
+    this.prepareCalls.push(item.id);
+    return {
+      itemId: item.id,
+      branch: `night-shift/${item.id}`,
+      path: join(this.repo, ".worktrees", item.id),
+      baseBranch: "master"
+    };
+  }
+
+  async diff(item: Item): Promise<string> {
+    this.diffCalls.push(item.id);
+    return this.diffText(item);
+  }
+
+  async run(item: Item, command: string): Promise<CommandResult> {
+    this.runCalls.push({ itemId: item.id, command });
+    this.callOrder.push(`run:${command}`);
+    return { ...this.runResult };
+  }
+
+  async commit(item: Item): Promise<CommitResult> {
+    this.commitCalls.push(item.id);
+    return { sha: `sha-${item.id}`, committed: true };
+  }
+
+  async push(item: Item): Promise<PushResult> {
+    this.pushCalls.push(item.id);
+    const sha = `sha-${item.id}`;
+    this.shared.headSha = sha;
+    return { branch: `night-shift/${item.id}`, sha, pushed: true };
+  }
+
+  async cleanup(item: Item): Promise<void> {
+    this.cleanupCalls.push(item.id);
+  }
+
+  async prepareProof(item: Item): Promise<Workspace> {
+    this.prepareProofCalls.push(item.id);
+    this.callOrder.push("prepareProof");
+    return {
+      itemId: `${item.id}-proof`,
+      branch: `proof/${item.id}`,
+      path: join(this.repo, ".worktrees", `${item.id}-proof`),
+      baseBranch: "master"
+    };
+  }
+
+  async copyProofFile(item: Item, relativePath: string): Promise<void> {
+    this.copyProofCalls.push({ itemId: item.id, path: relativePath });
+    this.callOrder.push("copyProofFile");
+  }
+
+  async runProof(item: Item, command: string, timeoutMs?: number): Promise<CommandResult> {
+    this.runProofCalls.push({ itemId: item.id, command });
+    if (timeoutMs !== undefined) this.proofTimeouts.push(timeoutMs);
+    this.callOrder.push(`runProof:${command}`);
+    return { ...this.proofRunResult(item, command) };
+  }
+
+  async cleanupProof(item: Item): Promise<void> {
+    this.cleanupProofCalls.push(item.id);
+    this.callOrder.push("cleanupProof");
+  }
+
+  async proofFileExists(item: Item, relativePath: string): Promise<boolean> {
+    return this.proofExists(item, relativePath);
+  }
+}
+
+class FakeScan implements ScanPort {
+  resolveCalls: string[] = [];
+  prCalls: ScanPullRequestInput[] = [];
+  branchCalls: ScanBranchInput[] = [];
+  baseSha = "base-sha";
+  prResult: ScanResult = { ok: true, sha: "", seconds: 1, result: "success" };
+  branchResult: ScanResult = { ok: true, sha: "", seconds: 1, result: "success" };
+  prResultFor?: (input: ScanPullRequestInput) => ScanResult | undefined;
+  branchResultFor?: (input: ScanBranchInput) => ScanResult | undefined;
+  resolveError?: unknown;
+  onPrScan?: (input: ScanPullRequestInput) => void;
+  onBranchScan?: (input: ScanBranchInput) => void;
+
+  async resolveBaseSha(base: string): Promise<string> {
+    this.resolveCalls.push(base);
+    if (this.resolveError !== undefined) throw this.resolveError;
+    return this.baseSha;
+  }
+
+  async scanPullRequest(input: ScanPullRequestInput): Promise<ScanResult> {
+    this.prCalls.push(input);
+    this.onPrScan?.(input);
+    const custom = this.prResultFor?.(input);
+    return { ...(custom ?? this.prResult), sha: input.sha };
+  }
+
+  async scanBranch(input: ScanBranchInput): Promise<ScanResult> {
+    this.branchCalls.push(input);
+    this.onBranchScan?.(input);
+    const custom = this.branchResultFor?.(input);
+    return { ...(custom ?? this.branchResult), sha: input.sha };
+  }
+}
+
+class FakeCoder implements CoderPort {
+  calls: CoderRequest[] = [];
+  result: CoderResult = {
+    ok: true,
+    summary: "fixed",
+    changedFiles: [],
+    usage: { inputTokens: 10, cachedInputTokens: 1, outputTokens: 2, costInr: 0.01 }
+  };
+  onFix?: (request: CoderRequest) => void;
+  resultFor?: (request: CoderRequest) => CoderResult | undefined;
+
+  async fix(request: CoderRequest): Promise<CoderResult> {
+    this.calls.push(request);
+    this.onFix?.(request);
+    const custom = this.resultFor?.(request);
+    if (custom !== undefined) return custom;
+    return {
+      ...this.result,
+      changedFiles:
+        this.result.changedFiles.length > 0 ? this.result.changedFiles : [request.item.file]
+    };
+  }
+}
+
+const DEFAULT_BRIEF: InvestigationBrief = {
+  wrong: "The variable is unused.",
+  cause: "It was left behind after a refactor.",
+  mustNotChange: ["public API"],
+  tests: ["test/foo.test.js"],
+  risk: "low",
+  riskReason: "Only removes an unused local."
+};
+
+class FakeInvestigator implements InvestigatorPort {
+  calls: InvestigatorRequest[] = [];
+  result: InvestigatorResult = {
+    ok: true,
+    brief: { ...DEFAULT_BRIEF },
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5,
+    usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+  };
+  onInvestigate?: (request: InvestigatorRequest) => void;
+  resultFor?: (request: InvestigatorRequest) => InvestigatorResult | undefined;
+  error?: unknown;
+
+  async investigate(request: InvestigatorRequest): Promise<InvestigatorResult> {
+    this.calls.push(request);
+    this.onInvestigate?.(request);
+    if (this.error !== undefined) throw this.error;
+    const custom = this.resultFor?.(request);
+    if (custom !== undefined) return custom;
+    return { ...this.result };
+  }
+}
+
+interface Harness {
+  root: string;
+  repo: string;
+  config: Config;
+  ledger: Ledger;
+  queue: DurableQueue;
+  sonar: FakeSonar;
+  forge: FakeForge;
+  workspace: FakeWorkspace;
+  coder: FakeCoder;
+  investigator: FakeInvestigator;
+  scan: FakeScan;
+  deps: CrewDeps;
+  now: () => Date;
+  sleep: (ms: number) => Promise<void>;
+  shared: Shared;
+  runId: string;
+  runDir: string;
+}
+
+function testConfig(root: string, overrides: Partial<Config> = {}): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: {
+      hostUrl: "https://sonarcloud.io",
+      organization: "rajj28",
+      projectKey: "rajj28_express",
+      scan: "automatic"
+    },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: {
+      allow: ["javascript:S7773", "javascript:S6861"],
+      include: ["src/lib/"],
+      exclude: []
+    },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 1 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: {
+            currency: "INR",
+            inputPerMillion: 14,
+            cachedInputPerMillion: 0.25,
+            outputPerMillion: 55
+          }
+        }
+      }
+    },
+    paths: {
+      stateDir: join(root, "state"),
+      runsDir: join(root, "runs"),
+      worktreesDir: ".worktrees",
+      targetDir: join(root, "repo")
+    },
+    ...overrides
+  };
+}
+
+function setupHarness(
+  options: {
+    issues?: SonarIssue[];
+    retries?: number;
+    nightHours?: number;
+    maxItems?: number;
+    investigator?: boolean;
+  } = {}
+): Harness {
+  const root = tempDir();
+  const repo = join(root, "repo");
+  mkdirSync(join(repo, "src", "lib"), { recursive: true });
+  writeFileSync(join(repo, "src", "lib", "a.js"), "const value = 1;\n");
+  writeFileSync(join(repo, "src", "lib", "b.js"), "const value = 1;\n");
+  git(repo, ["init", "-q", "-b", "master"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "initial"]);
+  git(repo, ["remote", "add", "origin", "https://github.com/rajj28/express.git"]);
+  const config = testConfig(root, {
+    limits: {
+      retries: options.retries ?? 2,
+      maxChangedLines: 200,
+      itemTimeoutMs: 5000,
+      nightHours: options.nightHours ?? 1
+    }
+  });
+  const runId = "run-1";
+  const runDir = join(root, "runs", runId);
+  const ledger = openLedger(runDir);
+  const queue = openQueue(join(root, "state"));
+  const shared: Shared = { headSha: "" };
+  const sonar = new FakeSonar(options.issues ?? defaultIssues());
+  const forge = new FakeForge(shared);
+  const workspace = new FakeWorkspace(repo, shared);
+  const coder = new FakeCoder();
+  const investigator = new FakeInvestigator();
+  const scan = new FakeScan();
+  let current = new Date("2026-01-01T00:00:00.000Z");
+  const now = (): Date => new Date(current);
+  const sleep = async (ms: number): Promise<void> => {
+    current = new Date(current.getTime() + ms);
+  };
+  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan, now };
+  if (options.investigator === true) deps.investigator = investigator;
+  return {
+    root,
+    repo,
+    config,
+    ledger,
+    queue,
+    sonar,
+    forge,
+    workspace,
+    coder,
+    investigator,
+    scan,
+    deps,
+    now,
+    sleep,
+    shared,
+    runId,
+    runDir
+  };
+}
+
+function crewOptions(h: Harness, maxItems?: number) {
+  return {
+    sleep: h.sleep,
+    sonarPollMs: 1000,
+    gateTimeoutMs: 1000,
+    gatePollMs: 10,
+    ...(maxItems !== undefined ? { maxItems } : {})
+  };
+}
+
+describe("createCrewTeam", () => {
+  it("defines the five crew agents and their handoffs with defineTeam", () => {
+    const team = createCrewTeam();
+    const agentNodes = team.nodes.filter((node) => node.kind === "agent");
+    expect(agentNodes).toHaveLength(5);
+    expect(agentNodes.map((node) => node.id)).toEqual([
+      "agent_1_dispatcher",
+      "agent_2_investigator",
+      "agent_3_coder",
+      "agent_4_gatekeeper",
+      "agent_5_night-editor"
+    ]);
+    expect(CREW_AGENT_IDS).toEqual([
+      "dispatcher",
+      "investigator",
+      "coder",
+      "gatekeeper",
+      "night-editor"
+    ]);
+    expect(team.edges.length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("createCrew", () => {
+  it("runs a full night, merges both items and logs every step and handoff", async () => {
+    const h = setupHarness();
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.runId).toBe(h.runId);
+    expect(result.merged).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s6861-src-lib-b-js"
+    ]);
+    expect(result.needsYou).toEqual([]);
+    expect(result.stopped).toBe(true);
+    expect(h.queue.list().every((item) => item.status === "merged")).toBe(true);
+    expect(h.forge.prs).toHaveLength(2);
+    expect(h.forge.mergeCalls).toHaveLength(2);
+    for (const call of h.forge.mergeCalls) {
+      const pr = h.forge.prs.find((entry) => entry.number === call.number);
+      expect(pr?.headSha).toBe(call.sha);
+    }
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+    expect(events.filter((event) => event.kind === "step.finished")).toHaveLength(16);
+    expect(events.some((event) => event.kind === "handoff" && event.to === "night-editor")).toBe(
+      true
+    );
+    expect(events.filter((event) => event.kind === "item.merged")).toHaveLength(2);
+    expect(readFileSync(join(h.repo, ".git", "info", "exclude"), "utf8")).toContain(".worktrees/");
+    expect(existsSync(join(h.runDir, "checkpoints.jsonl"))).toBe(true);
+    expect(existsSync(join(h.runDir, "MORNING.md"))).toBe(true);
+  });
+
+  it("stops when the night length is over", async () => {
+    const h = setupHarness({ nightHours: 0 });
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.stopped).toBe(false);
+    expect(h.coder.calls).toHaveLength(0);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+  });
+
+  it("uses nightEnd instead of nightHours", async () => {
+    const h = setupHarness({ nightHours: 0 });
+    const future = new Date(h.now().getTime() + 3_600_000);
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), nightEnd: future });
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+
+    const h2 = setupHarness({ nightHours: 1 });
+    const past = new Date(h2.now().getTime() - 1);
+    const crew2 = createCrew(h2.deps, { ...crewOptions(h2), nightEnd: past });
+    const result2 = await crew2.run(h2.runId);
+    expect(result2.merged).toEqual([]);
+    expect(h2.coder.calls).toHaveLength(0);
+  });
+
+  it("finishes normally with a clear reason when the queue is empty and whenEmpty is finish", async () => {
+    const h = setupHarness({ issues: [] });
+    const crew = createCrew(h.deps, { ...crewOptions(h), whenEmpty: "finish" });
+    const result = await crew.run(h.runId);
+    expect(result.stopped).toBe(true);
+    expect(result.stopReason).toBe("queue empty");
+    expect(h.coder.calls).toHaveLength(0);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ reason: "queue empty" });
+  });
+
+  it("checks Sonar again at intervals while the queue is empty", async () => {
+    const h = setupHarness({ nightHours: 0.001 });
+    let calls = 0;
+    h.sonar.onList = () => {
+      calls += 1;
+      if (calls === 1) h.sonar.issues = [];
+      else h.sonar.issues = defaultIssues();
+    };
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toHaveLength(2);
+    expect(h.sonar.listCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("stops cleanly when a STOP file exists", async () => {
+    const h = setupHarness();
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.stopped).toBe(true);
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(0);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ reason: "STOP file found" });
+  });
+
+  it("stops after the current step on STOP and resumes without repeating finished steps", async () => {
+    const h = setupHarness();
+    h.coder.onFix = () => {
+      mkdirSync(join(h.root, "state"), { recursive: true });
+      writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const first = await crew.run(h.runId);
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    const item = h.queue.list()[0];
+    expect(item?.status).toBe("active");
+    expect(item?.attempts).toBe(1);
+    const finishedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished")
+      .map((event) => event.step);
+    expect(finishedBefore).toContain("investigate");
+    expect(finishedBefore).toContain("code");
+    expect(finishedBefore).not.toContain("guard");
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.resumed")).toBe(true);
+    const finished = events.filter((event) => event.kind === "step.finished");
+    const keys = finished.map((event) => `${event.itemId}:${event.attempt}:${event.step}`);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("retries code with guard findings and then marks the item needs-you", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.diffText = () => badDiff();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("file outside item");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.status).toBe("needs-you");
+  });
+
+  it("marks an item needs-you when the fix produces no diff", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.diffText = () => "";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    const item = h.queue.get("javascript-s7773-src-lib-a-js");
+    expect(item?.status).toBe("needs-you");
+    expect(item?.reason).toBe("no diff produced");
+  });
+
+  it("never merges when the gate check is not green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.forge.checkConclusion = "failure";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("treats a timed out gate check as not green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.forge.checkStatus = "in_progress";
+    h.forge.checkConclusion = null;
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+  });
+
+  it("passes SonarQube gate findings to the next coder attempt", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsResult = {
+      issues: [
+        {
+          key: "k9",
+          rule: "javascript:S1234",
+          file: "src/lib/a.js",
+          line: 7,
+          message: "Fix this",
+          status: "OPEN"
+        }
+      ],
+      totalIssues: 1,
+      conditions: [
+        { metric: "new_coverage", actual: "72.5", threshold: "80", comparator: "LT" }
+      ]
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(2);
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings[0]).toBe("SonarQube check concluded failure");
+    expect(findings).toContain("Quality gate: new_coverage is 72.5, must not be below 80");
+    expect(findings).toContain("New issue javascript:S1234 at src/lib/a.js:7: Fix this");
+    expect(h.sonar.pullRequestFindingsCalls).toEqual([1, 1]);
+    const gateEvent = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "gate");
+    expect(gateEvent?.data?.error).toBe("SonarQube check concluded failure");
+    expect(gateEvent?.data?.findings).toEqual(findings);
+  });
+
+  it("caps gate findings and reports how many more new issues there are", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    const conditions = Array.from({ length: 7 }, (_, index) => ({
+      metric: `metric_${index + 1}`,
+      actual: String(index + 1),
+      threshold: "10",
+      comparator: "GT"
+    }));
+    const issues = Array.from({ length: 12 }, (_, index) => ({
+      key: `k${index + 1}`,
+      rule: `javascript:S${index + 1}`,
+      file: "src/lib/a.js",
+      line: index + 1,
+      message: `message ${index + 1}`,
+      status: "OPEN"
+    }));
+    h.sonar.pullRequestFindingsResult = { issues, totalIssues: 25, conditions };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings).toHaveLength(17);
+    expect(findings[0]).toBe("SonarQube check concluded failure");
+    expect(findings[1]).toBe("Quality gate: metric_1 is 1, must not be above 10");
+    expect(findings[5]).toBe("Quality gate: metric_5 is 5, must not be above 10");
+    expect(findings[6]).toBe("New issue javascript:S1 at src/lib/a.js:1: message 1");
+    expect(findings[15]).toBe("New issue javascript:S10 at src/lib/a.js:10: message 10");
+    expect(findings[16]).toBe("and 15 more new issues");
+    expect(findings.join("\n")).not.toContain("metric_6");
+    expect(findings.join("\n")).not.toContain("javascript:S11");
+  });
+
+  it("sanitizes gate issue messages to one line without secrets", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    const token = `ghp_${"a".repeat(36)}`;
+    h.sonar.pullRequestFindingsResult = {
+      issues: [
+        {
+          key: "k1",
+          rule: "javascript:S1",
+          file: "src/lib/a.js",
+          line: 3,
+          message: `first line\nsecond line\twith   spaces ${token}`,
+          status: "OPEN"
+        }
+      ],
+      totalIssues: 1,
+      conditions: []
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings).toHaveLength(2);
+    expect(findings[1]).toBe(
+      "New issue javascript:S1 at src/lib/a.js:3: first line second line with spaces [redacted]"
+    );
+    expect(findings[1]).not.toContain(token);
+  });
+
+  it("keeps today's gate findings when the findings call throws", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsError = new Error("boom");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("keeps today's gate findings when the port has no findings method", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    (h.sonar as unknown as { pullRequestFindings?: unknown }).pullRequestFindings = undefined;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+  });
+
+  it("keeps today's gate findings when nothing comes back", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsResult = { issues: [], conditions: [] };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+  });
+
+  it("does not fetch findings on a passing gate, a missing check or a timeout", async () => {
+    const passing = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    await createCrew(passing.deps, crewOptions(passing, 1)).run(passing.runId);
+    expect(passing.sonar.pullRequestFindingsCalls).toEqual([]);
+
+    const missing = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    missing.forge.checkRunsFor = () => [];
+    await createCrew(missing.deps, {
+      ...crewOptions(missing, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    }).run(missing.runId);
+    expect(missing.sonar.pullRequestFindingsCalls).toEqual([]);
+
+    const timeout = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    timeout.forge.checkStatus = "in_progress";
+    timeout.forge.checkConclusion = null;
+    await createCrew(timeout.deps, {
+      ...crewOptions(timeout, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    }).run(timeout.runId);
+    expect(timeout.sonar.pullRequestFindingsCalls).toEqual([]);
+  });
+
+  it("marks an item needs-you when the issue no longer exists", async () => {
+    const h = setupHarness({ issues: [] });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual([item.id]);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("keeps going when one item fails", async () => {
+    const h = setupHarness({ retries: 0 });
+    h.workspace.diffText = (item) =>
+      item.file === "src/lib/a.js" ? badDiff() : validDiff(item.file);
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.merged).toEqual(["javascript-s6861-src-lib-b-js"]);
+  });
+
+  it("does not repeat a step that already has step.finished in the ledger", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:01.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "investigator",
+      kind: "step.finished",
+      step: "investigate",
+      data: { ok: true }
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:02.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "coder",
+      kind: "step.finished",
+      step: "code",
+      data: { ok: true, summary: "cached", changedFiles: [item.file] }
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([item.id]);
+    expect(h.coder.calls).toHaveLength(0);
+    const finished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.step === "code");
+    expect(finished).toHaveLength(1);
+  });
+
+  it("resumes an interrupted run when run is called again", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const events = h.ledger.read();
+    expect(events.filter((event) => event.kind === "crew.started")).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "crew.resumed")).toHaveLength(1);
+  });
+
+  it("stops after maxItems items", async () => {
+    const h = setupHarness();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toHaveLength(1);
+    expect(result.stopped).toBe(true);
+    const items = h.queue.list();
+    expect(items.filter((item) => item.status === "merged")).toHaveLength(1);
+    expect(items.filter((item) => item.status === "queued")).toHaveLength(1);
+  });
+
+  it("refuses to start when the clone origin is not the configured owner/repo", async () => {
+    const h = setupHarness();
+    git(h.repo, ["remote", "set-url", "origin", "https://github.com/other/express.git"]);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/not rajj28\/express/);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("refuses to start when the GitHub repository is not a fork", async () => {
+    const h = setupHarness();
+    h.forge.repo.fork = false;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/not a fork/);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("saves a failed-try lesson, recalls it for the next item, and saves what worked after a retry", async () => {
+    const issues: SonarIssue[] = [
+      {
+        key: "k1",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k2",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        line: 2,
+        message: "use Number",
+        status: "OPEN"
+      }
+    ];
+    const h = setupHarness({ issues });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-lib-b-js"
+    ]);
+    expect(h.coder.calls).toHaveLength(3);
+    const recalled = h.coder.calls[2]?.lessons ?? [];
+    expect(
+      recalled.some(
+        (lesson) => lesson.includes("javascript:S7773") && lesson.includes("src/lib/a.js")
+      )
+    ).toBe(true);
+
+    const lessons = createLessons(h.config, {
+      filePath: join(h.root, "state", "lessons.json")
+    });
+    const listed = await lessons.list();
+    expect(
+      listed.filter(
+        (lesson) =>
+          lesson.itemId === "javascript-s7773-src-lib-a-js" &&
+          lesson.attempt === 1 &&
+          lesson.step === "guard"
+      )
+    ).toHaveLength(1);
+    expect(
+      listed.filter(
+        (lesson) =>
+          lesson.itemId === "javascript-s7773-src-lib-a-js" &&
+          lesson.attempt === 2 &&
+          lesson.step === "merge"
+      )
+    ).toHaveLength(1);
+    const savedEvents = h.ledger.read().filter((event) => event.kind === "lesson.saved");
+    expect(savedEvents.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("puts the receipt status from workspace.run in the ledger", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.runResult = {
+      exitCode: 0,
+      stdout: "ok",
+      stderr: "",
+      timedOut: false,
+      receiptStatus: "passed"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const testFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "test" && event.data?.ok === true
+      );
+    const commands = testFinished?.data?.commands;
+    expect(Array.isArray(commands)).toBe(true);
+    const first = Array.isArray(commands) ? (commands[0] as Record<string, unknown>) : {};
+    expect(first.receiptStatus).toBe("passed");
+  });
+
+  it("waits and retries the same step on a Sonar outage without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    h.sonar.getIssueError = () => {
+      failures += 1;
+      if (failures <= 2) {
+        return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+      }
+      return undefined;
+    };
+    const delays: number[] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      delays.push(ms);
+      await h.sleep(ms);
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const events = h.ledger.read();
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(2);
+    expect(waits.map((event) => event.data?.service)).toEqual(["sonar", "sonar"]);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([30000, 60000]);
+    expect(waits.every((event) => typeof event.data?.reason === "string" && event.data.reason !== "")).toBe(true);
+    expect(events.filter((event) => event.kind === "step.finished" && event.step === "investigate")).toHaveLength(1);
+    expect(delays.filter((ms) => ms >= 1000).reduce((total, ms) => total + ms, 0)).toBe(90000);
+  });
+
+  it("treats a 404 Sonar issue as gone, not a service problem", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 404 for Sonar issue"), { status: 404 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("never logs tokens in a service.waiting event", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failed = false;
+    h.sonar.getIssueError = () => {
+      if (failed) return undefined;
+      failed = true;
+      return Object.assign(
+        new Error("HTTP 503 Authorization: Bearer ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        { status: 503 }
+      );
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const wait = h.ledger.read().find((event) => event.kind === "service.waiting");
+    expect(wait).toBeDefined();
+    const reason = String(wait?.data?.reason ?? "");
+    expect(reason).not.toContain("ghp_");
+    expect(reason).toContain("[redacted]");
+  });
+
+  it("waits and retries a step when a GitHub call throws a service error", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    const originalFind = h.forge.findPullRequest.bind(h.forge);
+    h.forge.findPullRequest = async (branch: string) => {
+      failures += 1;
+      if (failures === 1) {
+        throw Object.assign(new Error("HTTP 429 rate limited"), { status: 429 });
+      }
+      return originalFind(branch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("github");
+    expect(waits[0]?.step).toBe("pr");
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "pr")).toHaveLength(1);
+  });
+
+  it("waits and retries code when Tirion fails before doing any work", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.coder.resultFor = () => {
+      if (h.coder.calls.length === 1) {
+        return {
+          ok: false,
+          summary: "HTTP 401 Unauthorized",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 401 Unauthorized"
+        };
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("tirion");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "code")).toHaveLength(1);
+  });
+
+  it("logs one service.waiting and one service.recovered for a long outage", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let refusals = 0;
+    h.coder.resultFor = () => {
+      if (refusals < 8) {
+        refusals += 1;
+        return {
+          ok: false,
+          summary: "provider request failed: HTTP 402",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "provider request failed: HTTP 402"
+        };
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const events = h.ledger.read();
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(8);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([
+      30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000
+    ]);
+    const recovered = events.filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({
+      service: "tirion",
+      waits: 8,
+      waitedMs: 30000 + 60000 + 120000 + 240000 + 480000 + 600000 * 3
+    });
+    const logLines = readFileSync(join(h.runDir, "night.log"), "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "");
+    expect(logLines.filter((line) => line.includes("service.waiting"))).toHaveLength(1);
+    expect(logLines.filter((line) => line.includes("service.recovered"))).toHaveLength(1);
+  });
+
+  it("stops waiting on STOP and resumes the same step without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failed = false;
+    h.sonar.getIssueError = () => {
+      if (failed) return undefined;
+      failed = true;
+      return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    };
+    let stopWritten = false;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (!stopWritten) {
+        stopWritten = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    const first = await crew.run(h.runId);
+
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "investigate")).toHaveLength(1);
+  });
+
+  it("stops waiting at the end of the night without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], nightHours: 0.0001 });
+    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.stopped).toBe(false);
+    expect(result.merged).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
+  });
+
+  it("carries the pushed sha through pr to gate and waits for the PR head to match", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.createHeadSha = "old-sha";
+    h.forge.headShaForGet = (_pr, call) => (call === 1 ? "old-sha" : h.shared.headSha);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.getPullRequestCalls).toBeGreaterThanOrEqual(2);
+    expect(h.forge.listCheckRunsCalls).toEqual(["sha-javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
+  });
+
+  it("gives up as a service problem when the PR head never reaches the pushed sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.createHeadSha = "old-sha";
+    h.forge.headShaForGet = (_pr, call) => (call <= 6 ? "old-sha" : h.shared.headSha);
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gatePollMs: 60_000,
+      prHeadTimeoutMs: 300_000
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("github");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
+  });
+
+  it("logs a lessons store failure and carries on", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const failing: LessonsPort = {
+      async saveFailure() {
+        throw new Error("lessons down");
+      },
+      async saveSuccess() {
+        throw new Error("lessons down");
+      },
+      async recall() {
+        throw new Error("lessons down");
+      },
+      async list() {
+        throw new Error("lessons down");
+      }
+    };
+    h.deps.lessons = failing;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const errors = h.ledger
+      .read()
+      .filter((event) => event.kind === "handoff" && typeof event.data?.lessonsError === "string");
+    expect(errors.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("scans the pull request in crew mode and merges only after the check is green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length > 0
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toEqual([
+      {
+        sha: "sha-javascript-s7773-src-lib-a-js",
+        prNumber: 1,
+        branch: "night-shift/javascript-s7773-src-lib-a-js",
+        base: "master"
+      }
+    ]);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
+    const events = h.ledger.read();
+    const prStarted = events.filter(
+      (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+    );
+    expect(prStarted).toHaveLength(1);
+    expect(prStarted[0]?.data).toMatchObject({
+      sha: "sha-javascript-s7773-src-lib-a-js",
+      scanKind: "pull-request",
+      prNumber: 1,
+      branch: "night-shift/javascript-s7773-src-lib-a-js",
+      base: "master"
+    });
+    const prFinished = events.filter(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+    );
+    expect(prFinished).toHaveLength(1);
+    expect(prFinished[0]?.data).toMatchObject({
+      sha: "sha-javascript-s7773-src-lib-a-js",
+      seconds: 1,
+      result: "success",
+      scanKind: "pull-request"
+    });
+    expect(h.scan.branchCalls).toEqual([
+      { base: "master", sha: "base-sha" },
+      { base: "master", sha: "base-sha" }
+    ]);
+    const branchFinished = events.filter(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "branch"
+    );
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished[1]?.data).toMatchObject({
+      sha: "base-sha",
+      seconds: 1,
+      result: "success",
+      scanKind: "branch",
+      base: "master"
+    });
+  });
+
+  it("does not scan again when a SonarQube check already exists for the sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.forge.listCheckRunsCalls).toContain("sha-javascript-s7773-src-lib-a-js");
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+        )
+    ).toBe(false);
+  });
+
+  it("does not scan again when an in-progress check already exists for the sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    let calls = 0;
+    h.forge.checkRunsFor = (sha) => {
+      calls += 1;
+      return [
+        {
+          id: 1,
+          name: "SonarQube Cloud",
+          status: calls === 1 ? "in_progress" : "completed",
+          conclusion: calls === 1 ? null : "success",
+          headSha: sha,
+          appSlug: "sonarqubecloud"
+        }
+      ];
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.forge.listCheckRunsCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("treats a scan that exits 0 without a check as a service problem and never merges", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = () => [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.status).toBe("needs-you");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.reason).toBe("SonarQube never reported");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.scan.prCalls).toHaveLength(3);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    const events = h.ledger.read();
+    expect(
+      events.filter(
+        (event) => event.kind === "service.waiting" && event.data?.missingCheck === true
+      )
+    ).toHaveLength(2);
+    expect(
+      events.filter(
+        (event) => event.kind === "scan.started" && event.data?.scanKind === "pull-request"
+      )
+    ).toHaveLength(3);
+    expect(
+      events.filter(
+        (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+      )
+    ).toHaveLength(3);
+    expect(events.find((event) => event.kind === "item.needs-you")?.data?.reason).toBe(
+      "SonarQube never reported"
+    );
+  });
+
+  it("marks one item needs-you after three missing checks and carries on with the next item", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      sha === "sha-javascript-s7773-src-lib-a-js"
+        ? []
+        : [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 2),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.merged).toEqual(["javascript-s6861-src-lib-b-js"]);
+    expect(h.scan.prCalls).toHaveLength(3);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.reason).toBe("SonarQube never reported");
+    expect(h.queue.get("javascript-s6861-src-lib-b-js")?.status).toBe("merged");
+    expect(h.scan.branchCalls).toHaveLength(2);
+  });
+
+  it("keeps a completed non-success check as a bad fix in crew mode", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length > 0
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "failure",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+    expect(h.ledger.read().find((event) => event.kind === "item.needs-you")?.data?.reason).toContain(
+      "SonarQube check concluded failure"
+    );
+  });
+
+  it("treats a scan service problem as a service wait without using a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) =>
+      h.scan.prCalls.length >= 2
+        ? [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              headSha: sha,
+              appSlug: "sonarqubecloud"
+            }
+          ]
+        : [];
+    h.scan.prResultFor = (input) =>
+      h.scan.prCalls.length === 1
+        ? {
+            ok: false,
+            sha: input.sha,
+            seconds: 1,
+            result: "service-problem",
+            serviceProblem: true,
+            service: "sonarqube",
+            reason: "HTTP 503 from SonarQube"
+          }
+        : { ok: true, sha: input.sha, seconds: 1, result: "success" };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(2);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("sonarqube");
+    const finished = h.ledger
+      .read()
+      .filter(
+        (event) => event.kind === "scan.finished" && event.data?.scanKind === "pull-request"
+      );
+    expect(finished.map((event) => event.data?.result)).toEqual(["service-problem", "success"]);
+  });
+
+  it("treats a scan failure that is not a service problem as a bad fix", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = () => [];
+    h.scan.prResult = {
+      ok: false,
+      sha: "",
+      seconds: 1,
+      result: "failed",
+      reason: "Invalid value for sonar.projectKey"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("scans the base branch after the last merge before refreshing SonarQube", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const order: string[] = [];
+    h.scan.onBranchScan = () => order.push("branch-scan");
+    h.sonar.onList = () => order.push("sonar-list");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toEqual([
+      { base: "master", sha: "base-sha" },
+      { base: "master", sha: "base-sha" }
+    ]);
+    expect(order.filter((entry) => entry === "branch-scan")).toHaveLength(2);
+    expect(order.lastIndexOf("branch-scan")).toBeLessThan(order.lastIndexOf("sonar-list"));
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished[1]?.data).toMatchObject({
+      sha: "base-sha",
+      seconds: 1,
+      result: "success",
+      scanKind: "branch",
+      base: "master",
+      settleMs: 5000
+    });
+  });
+
+  it("scans the base branch at the start even when no item merged", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "failure",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.scan.resolveCalls).toEqual(["master"]);
+    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
+  });
+
+  it("does not scan in automatic mode", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.prCalls).toHaveLength(0);
+    expect(h.scan.branchCalls).toHaveLength(0);
+  });
+
+  it("logs a base branch scan service problem without blocking the merge", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    h.scan.resolveError = Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toHaveLength(0);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished.every((event) => event.data?.result === "service-problem")).toBe(true);
+  });
+
+  it("logs a base branch scan service problem from the scan port", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    h.forge.checkRunsFor = (sha) => [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+    h.scan.branchResult = {
+      ok: false,
+      sha: "",
+      seconds: 1,
+      result: "service-problem",
+      serviceProblem: true,
+      service: "sonarqube",
+      reason: "HTTP 503 from SonarQube"
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.scan.branchCalls).toHaveLength(2);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished.every((event) => event.data?.result === "service-problem")).toBe(true);
+  });
+
+  it("waits for two Sonar counts 5 seconds apart after a base scan and logs how long it took", async () => {
+    const h = setupHarness({ issues: [] });
+    h.config.sonar.scan = "crew";
+    const sequence = [434, 434, 432, 432, 432, 432, 432, 432, 432, 432];
+    let countCalls = 0;
+    h.sonar.countIssues = async () => {
+      const value = sequence[Math.min(countCalls, sequence.length - 1)] ?? 0;
+      countCalls += 1;
+      return value;
+    };
+    const sleeps: number[] = [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 0),
+      whenEmpty: "finish",
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await h.sleep(ms);
+      }
+    });
+    await crew.run(h.runId);
+
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data).toMatchObject({
+      settleMs: 10000,
+      settleSeconds: 10,
+      settled: true,
+      sonarIssues: 432,
+      sonarIssuesAll: 432
+    });
+    expect(sleeps.filter((ms) => ms === 5000)).toHaveLength(2);
+    const started = h.ledger.read().find((event) => event.kind === "crew.started");
+    expect(started?.data).toMatchObject({ sonarBefore: 432, sonarBeforeAll: 432 });
+  });
+
+  it("does not settle on two failed Sonar reads and records settled false", async () => {
+    const h = setupHarness({ issues: [] });
+    h.config.sonar.scan = "crew";
+    h.sonar.countIssues = async () => {
+      throw new Error("sonar down");
+    };
+    const sleeps: number[] = [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 0),
+      whenEmpty: "finish",
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await h.sleep(ms);
+      }
+    });
+    await crew.run(h.runId);
+
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data).toMatchObject({ settled: false, settleMs: 60000 });
+    expect(branchFinished[0]?.data?.sonarIssues).toBeUndefined();
+    expect(sleeps.filter((ms) => ms === 5000)).toHaveLength(12);
+    const log = readFileSync(join(h.runDir, "night.log"), "utf8");
+    expect(log).toContain('"settled":false');
+  });
+
+  it("does not settle when only one of the two Sonar counts was read", async () => {
+    const h = setupHarness({ issues: [] });
+    h.config.sonar.scan = "crew";
+    h.sonar.countIssues = async (options) => {
+      if (options?.allRules === true) throw new Error("all rules down");
+      return 5;
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 0), whenEmpty: "finish" });
+    await crew.run(h.runId);
+
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(1);
+    expect(branchFinished[0]?.data).toMatchObject({ settled: false, settleMs: 60000, sonarIssues: 5 });
+    expect(branchFinished[0]?.data?.sonarIssuesAll).toBeUndefined();
+  });
+
+  it("scans the base branch before the before count and queue fill, and keeps the original before count on resume", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    const order: string[] = [];
+    h.scan.onBranchScan = () => order.push("branch-scan");
+    h.sonar.onList = () => order.push("sonar-list");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(order[0]).toBe("branch-scan");
+    const events = h.ledger.read();
+    const branchIndex = events.findIndex(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "branch"
+    );
+    const startedIndex = events.findIndex((event) => event.kind === "crew.started");
+    const handoffIndex = events.findIndex(
+      (event) => event.kind === "handoff" && event.data?.added !== undefined
+    );
+    expect(branchIndex).toBeGreaterThanOrEqual(0);
+    expect(branchIndex).toBeLessThan(startedIndex);
+    expect(startedIndex).toBeLessThan(handoffIndex);
+
+    const h2 = setupHarness({ issues: [] });
+    h2.config.sonar.scan = "crew";
+    h2.ledger.append({
+      ts: h2.now().toISOString(),
+      runId: h2.runId,
+      agent: "dispatcher",
+      kind: "crew.started",
+      data: { sonarBefore: 10, sonarBeforeAll: 20, sonarSources: "src" }
+    });
+    h2.ledger.append({
+      ts: h2.now().toISOString(),
+      runId: h2.runId,
+      agent: "dispatcher",
+      kind: "scan.finished",
+      data: { scanKind: "branch", result: "success", sha: "base-sha", seconds: 1, base: "master" }
+    });
+    const crew2 = createCrew(h2.deps, { ...crewOptions(h2, 0), whenEmpty: "finish" });
+    await crew2.resume(h2.runId);
+
+    const startedEvents = h2.ledger.read().filter((event) => event.kind === "crew.started");
+    expect(startedEvents).toHaveLength(1);
+    expect(startedEvents[0]?.data).toMatchObject({ sonarBefore: 10, sonarBeforeAll: 20 });
+    expect(h2.scan.branchCalls).toHaveLength(0);
+  });
+
+  it("counts issues closed by merged fixes from merged item issue keys", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.forge.onMerge = () => {
+      if (h.forge.mergeCalls.length >= 2) {
+        for (const issue of h.sonar.issues) issue.status = "CLOSED";
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toHaveLength(2);
+    const mergedEvents = h.ledger.read().filter((event) => event.kind === "item.merged");
+    expect(mergedEvents[0]?.data?.issueKeys).toEqual(["k1"]);
+    expect(mergedEvents[1]?.data?.issueKeys).toEqual(["k2"]);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ sonarClosedByMergedFixes: 2 });
+  });
+
+  it("retries a failed issue lookup once when counting closed fixes", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    let failNext = false;
+    h.forge.onMerge = () => {
+      if (h.forge.mergeCalls.length >= 2) {
+        for (const issue of h.sonar.issues) issue.status = "CLOSED";
+        failNext = true;
+      }
+    };
+    h.sonar.getIssueError = (key) => {
+      if (failNext && key === "k1") {
+        failNext = false;
+        return new Error("temporary lookup failure");
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    await crew.run(h.runId);
+
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ sonarClosedByMergedFixes: 2 });
+  });
+
+  it("reports closed fixes as not recorded when an issue lookup still fails after one retry", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    let failKey: string | null = null;
+    let failedLookups = 0;
+    h.forge.onMerge = () => {
+      if (h.forge.mergeCalls.length >= 2) {
+        for (const issue of h.sonar.issues) issue.status = "CLOSED";
+        failKey = "k1";
+      }
+    };
+    h.sonar.getIssueError = (key) => {
+      if (key === failKey) {
+        failedLookups += 1;
+        return new Error("still down");
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    await crew.run(h.runId);
+
+    expect(failedLookups).toBe(2);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data?.sonarClosedByMergedFixes).toBeUndefined();
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("- Issues closed by merged fixes: not recorded");
+    expect(report).not.toContain("- Issues closed by merged fixes: 1");
+  });
+
+  it("runs && command chains one command at a time", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.commands.test = "npm run test:unit-only && npm run test:sqlite";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const commands = h.workspace.runCalls.map((call) => call.command);
+    expect(commands).toContain("npm run test:unit-only");
+    expect(commands).toContain("npm run test:sqlite");
+    expect(commands).not.toContain("npm run test:unit-only && npm run test:sqlite");
+  });
+
+  it("stops a && command chain when the first command fails", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.commands.test = "first && second";
+    h.workspace.runResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const commands = h.workspace.runCalls.map((call) => call.command);
+    expect(commands).toContain("first");
+    expect(commands).not.toContain("second");
+  });
+
+  it("runs the proof check before normal tests and records the proof in the ledger and PR body", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    h.workspace.proofRunResult = () => ({
+      exitCode: 1,
+      stdout: "AssertionError: expected 1 to equal 2\n1 failing",
+      stderr: "",
+      timedOut: false
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const proofFile = `test/proof/${itemId}.test.js`;
+
+    expect(result.merged).toEqual([itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toEqual({
+      file: proofFile,
+      failedOnOld: true,
+      passedOnNew: true,
+      oldOutput: "AssertionError: expected 1 to equal 2\n1 failing"
+    });
+    expect(h.workspace.runProofCalls).toEqual([
+      { itemId, command: `node --test ${proofFile}` },
+      { itemId, command: `node --test ${proofFile}` }
+    ]);
+    expect(h.workspace.runCalls).toEqual([
+      { itemId, command: `node --test ${proofFile}` },
+      { itemId, command: "npm test" },
+      { itemId, command: "npm run lint" }
+    ]);
+    expect(h.workspace.callOrder).toEqual([
+      "prepareProof",
+      "copyProofFile",
+      `runProof:node --test ${proofFile}`,
+      `run:node --test ${proofFile}`,
+      `runProof:node --test ${proofFile}`,
+      "cleanupProof",
+      "run:npm test",
+      "run:npm run lint"
+    ]);
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("## Proof");
+    expect(body).toContain(`Test file: \`${proofFile}\``);
+    expect(body).toContain("fails on the old code:");
+    expect(body).toContain("AssertionError: expected 1 to equal 2");
+    expect(body).toContain("passes on the fix.");
+    const handoff = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === itemId &&
+          event.to === "investigator"
+      );
+    expect(handoff?.data?.messages).toEqual([{ line: 1, message: "use Number" }]);
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("## Bugs proven");
+    expect(report).toContain(
+      "- express: `src/lib/a.js` — use Number (javascript:S7773) — PR [#1](https://github.com/rajj28/express/pull/1)"
+    );
+  });
+
+  it("uses proof.timeoutMs for the proof command instead of the item timeout", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+    expect(h.workspace.proofTimeouts).toEqual([120000, 120000]);
+
+    const h2 = setupHarness({ issues: [defaultIssues()[0]!] });
+    h2.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test.",
+      timeoutMs: 1234
+    };
+    h2.workspace.proofExists = () => true;
+    const crew2 = createCrew(h2.deps, crewOptions(h2, 1));
+    await crew2.run(h2.runId);
+    expect(h2.workspace.proofTimeouts).toEqual([1234, 1234]);
+  });
+
+  it("carries on with a NO-PROOF reason when the test file is missing", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toEqual({ noProof: "cannot observe from outside" });
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual(["npm test", "npm run lint"]);
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("NO-PROOF: cannot observe from outside");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("- express: `src/lib/a.js` — no proof: cannot observe from outside");
+  });
+
+  it("fails the try when the proof test passes on the old code and retries with the finding", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    h.workspace.proofRunResult = () => ({ exitCode: 0, stdout: "old passed", stderr: "", timedOut: false });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("proof test passed on the old code");
+    expect(h.workspace.runCalls).toEqual([]);
+    expect(h.workspace.cleanupProofCalls).toEqual([itemId, itemId]);
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) =>
+            event.kind === "lesson.saved" && event.data?.reason === "proof test passed on the old code"
+        )
+    ).toBe(true);
+  });
+
+  it("takes proof items first from an old queue file, then keeps the stored order", async () => {
+    const issues: SonarIssue[] = [
+      {
+        key: "k1",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k2",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k3",
+        rule: "javascript:S8786",
+        file: "src/lib/c.js",
+        line: 1,
+        message: "use ??=",
+        status: "OPEN"
+      }
+    ];
+    const h = setupHarness({ issues });
+    writeFileSync(join(h.repo, "src", "lib", "c.js"), "const value = 1;\n");
+    h.config.rules.allow = ["javascript:S7773", "javascript:S8786"];
+    h.config.proof = {
+      rules: ["javascript:S8786"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+    const oldItems: Item[] = [
+      {
+        id: "javascript-s7773-src-lib-a-js",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        issueKeys: ["k1"],
+        messages: [{ line: 1, message: "use Number" }],
+        status: "queued",
+        attempts: 0
+      },
+      {
+        id: "javascript-s7773-src-lib-b-js",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        issueKeys: ["k2"],
+        messages: [{ line: 1, message: "use Number" }],
+        status: "queued",
+        attempts: 0
+      },
+      {
+        id: "javascript-s8786-src-lib-c-js",
+        rule: "javascript:S8786",
+        file: "src/lib/c.js",
+        issueKeys: ["k3"],
+        messages: [{ line: 1, message: "use ??=" }],
+        status: "queued",
+        attempts: 0
+      }
+    ];
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(join(h.root, "state", "queue.json"), JSON.stringify({ items: oldItems }));
+    h.deps.queue = openQueue(join(h.root, "state"));
+
+    const crew = createCrew(h.deps, crewOptions(h, 3));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([
+      "javascript-s8786-src-lib-c-js",
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-lib-b-js"
+    ]);
+  });
+
+  it("resumes after a kill between the old-code check and the new-code check", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => true;
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const proofFile = `test/proof/${itemId}.test.js`;
+    const proofCommand = `node --test ${proofFile}`;
+    let killed = false;
+    const originalRun = h.workspace.run.bind(h.workspace);
+    h.workspace.run = async (item, command) => {
+      if (!killed && command === proofCommand) {
+        killed = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+        throw Object.assign(new Error("HTTP 503 simulated kill"), { status: 503 });
+      }
+      return originalRun(item, command);
+    };
+
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const first = await crew.run(h.runId);
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.workspace.runProofCalls).toEqual([{ itemId, command: proofCommand }]);
+    expect(
+      h.ledger
+        .read()
+        .some((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId)
+    ).toBe(false);
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.workspace.prepareProofCalls).toEqual([itemId, itemId]);
+    expect(h.workspace.runProofCalls).toEqual([
+      { itemId, command: proofCommand },
+      { itemId, command: proofCommand },
+      { itemId, command: proofCommand }
+    ]);
+    expect(h.workspace.runCalls).toEqual([
+      { itemId, command: proofCommand },
+      { itemId, command: "npm test" },
+      { itemId, command: "npm run lint" }
+    ]);
+    expect(h.workspace.cleanupProofCalls).toEqual([itemId, itemId]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
+    expect(testFinished?.data?.proof).toMatchObject({ failedOnOld: true, passedOnNew: true });
+  });
+
+  it("marks an item needs-you without a PR when commit is refused", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.commit = async () => {
+      throw new RefusedError("refusing to commit: files changed after the guard: src/lib/a.js");
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.status).toBe("needs-you");
+    expect(h.queue.get(itemId)?.reason).toContain("files changed after the guard");
+    expect(h.forge.createCalls).toEqual([]);
+    expect(h.workspace.pushCalls).toEqual([]);
+  });
+
+  it("passes the investigator brief to the coder on attempt 1 and on a retry", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1, investigator: true });
+    let guardCalls = 0;
+    h.workspace.diffText = (item) => {
+      guardCalls += 1;
+      return guardCalls === 1 ? badDiff() : validDiff(item.file);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.investigator.calls).toHaveLength(1);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[0]?.brief).toEqual(DEFAULT_BRIEF);
+    expect(h.coder.calls[1]?.brief).toEqual(DEFAULT_BRIEF);
+    const investigateFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(investigateFinished?.data?.investigator).toMatchObject({
+      mode: "agent",
+      modelCalls: 2,
+      toolCalls: 1,
+      durationMs: 5
+    });
+  });
+
+  it("falls back to plain investigation when the agent returns ok false", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    h.investigator.result = {
+      ok: false,
+      reason: "model unavailable\nsecond line",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 7,
+      usage: { inputTokens: 50, cachedInputTokens: 5, outputTokens: 10, costInr: 0.005 }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(finished?.data?.ok).toBe(true);
+    expect(finished?.data?.brief).toBeUndefined();
+    expect(finished?.data?.investigator).toMatchObject({
+      mode: "plain",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 7,
+      reason: "model unavailable second line"
+    });
+    expect(finished?.data?.usage).toEqual({
+      inputTokens: 50,
+      cachedInputTokens: 5,
+      outputTokens: 10,
+      costInr: 0.005
+    });
+  });
+
+  it("falls back to plain investigation when the agent throws and redacts the reason", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const token = `ghp_${"a".repeat(36)}`;
+    h.investigator.error = new Error(`boom ${token}\nnext line`);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    const investigator = finished?.data?.investigator as Record<string, unknown>;
+    expect(investigator.mode).toBe("plain");
+    expect(String(investigator.reason)).toContain("boom");
+    expect(String(investigator.reason)).toContain("[redacted]");
+    expect(String(investigator.reason)).not.toContain(token);
+    expect(String(investigator.reason)).not.toContain("\n");
+  });
+
+  it("falls back to plain investigation when workspace.prepare throws during investigate", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const originalPrepare = h.workspace.prepare.bind(h.workspace);
+    let prepareCalls = 0;
+    h.workspace.prepare = async (item) => {
+      prepareCalls += 1;
+      if (prepareCalls === 1) throw new Error("worktree prepare failed");
+      return originalPrepare(item);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.investigator.calls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toBeUndefined();
+    const finished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(finished?.data?.investigator).toMatchObject({
+      mode: "plain",
+      modelCalls: 0,
+      toolCalls: 0,
+      reason: "worktree prepare failed"
+    });
+  });
+
+  it("reuses a finished investigate brief on resume without calling the investigator again", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:01.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "investigator",
+      kind: "step.finished",
+      step: "investigate",
+      data: {
+        ok: true,
+        issueKeys: item.issueKeys,
+        lessons: [],
+        brief: DEFAULT_BRIEF,
+        investigator: { mode: "agent", modelCalls: 2, toolCalls: 1, durationMs: 5 }
+      }
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([item.id]);
+    expect(h.investigator.calls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief).toEqual(DEFAULT_BRIEF);
+    const investigateFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.step === "investigate");
+    expect(investigateFinished).toHaveLength(1);
+  });
+
+  it("does not let a brief naming other files change what the guard allows", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0, investigator: true });
+    h.investigator.result = {
+      ...h.investigator.result,
+      brief: {
+        wrong: "Change src/lib/b.js too",
+        cause: "shared helper",
+        mustNotChange: ["package.json"],
+        tests: ["test/other.test.js"],
+        risk: "high",
+        riskReason: "touches other files"
+      }
+    };
+    h.workspace.diffText = () => badDiff();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.coder.calls[0]?.brief?.mustNotChange).toEqual(["package.json"]);
+    const guardFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "guard");
+    expect(guardFinished?.data?.ok).toBe(false);
+    expect((guardFinished?.data?.findings as string[]).join(" ")).toContain("file outside item");
+  });
+
+  it("counts the investigate usage in the morning report totals", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], investigator: true });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("- Input tokens: 110");
+    expect(markdown).toContain("- Cached input tokens: 11");
+    expect(markdown).toContain("- Output tokens: 22");
+    expect(markdown).toContain("- Cost: 0.02 INR");
+  });
+
+  it("logs crew.start-failed instead of crew.stopped when the start check fails and resumes the same run", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    const originalAppend = h.ledger.append.bind(h.ledger);
+    let killed = false;
+    h.ledger.append = (event) => {
+      if (!killed && event.kind === "crew.stopped") {
+        killed = true;
+        throw new Error("killed before stop");
+      }
+      originalAppend(event);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before stop/);
+    expect(h.ledger.read().some((event) => event.kind === "crew.stopped")).toBe(false);
+    expect(existsSync(join(h.runDir, "checkpoints.jsonl"))).toBe(true);
+    h.ledger.append = originalAppend;
+
+    h.forge.getRepo = async () => {
+      throw new Error("network down");
+    };
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew2.run(h.runId)).rejects.toThrow(/network down/);
+    const afterFail = h.ledger.read();
+    expect(afterFail.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(afterFail.some((event) => event.kind === "crew.stopped")).toBe(false);
+
+    h.forge.getRepo = async () => ({
+      owner: "rajj28",
+      name: "express",
+      fork: true,
+      parent: { owner: "expressjs", name: "express" },
+      defaultBranch: "master"
+    });
+    const crew3 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew3.run(h.runId);
+    expect(result.runId).toBe(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "crew.resumed")).toBe(true);
+  });
+
+  it("waits for the network at the start and then runs the night", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    const originalGetRepo = h.forge.getRepo.bind(h.forge);
+    h.forge.getRepo = async () => {
+      failures += 1;
+      if (failures <= 2) {
+        throw Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+      }
+      return originalGetRepo();
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const events = h.ledger.read();
+    expect(events.filter((event) => event.kind === "crew.started")).toHaveLength(1);
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(false);
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(2);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([30000, 60000]);
+    expect(waits.every((event) => event.itemId === undefined && event.agent === "dispatcher")).toBe(true);
+    expect(waits.map((event) => event.data?.service)).toEqual(["github", "github"]);
+    const recovered = events.filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({ service: "github", waits: 2, waitedMs: 90000 });
+  });
+
+  it("fails the start when STOP appears during the network wait", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.getRepo = async () => {
+      throw Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+    };
+    let stopWritten = false;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (!stopWritten) {
+        stopWritten = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    await expect(crew.run(h.runId)).rejects.toThrow(/fetch failed/);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.started")).toBe(false);
+    expect(events.filter((event) => event.kind === "service.waiting")).toHaveLength(1);
+  });
+
+  it("logs crew.started with the before count when resuming after a kill during the opening scan", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    const originalAppend = h.ledger.append.bind(h.ledger);
+    let killed = false;
+    h.ledger.append = (event) => {
+      if (!killed && event.kind === "scan.finished") {
+        killed = true;
+        throw new Error("killed during scan");
+      }
+      originalAppend(event);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed during scan/);
+    const before = h.ledger.read();
+    expect(before.some((event) => event.kind === "crew.started")).toBe(false);
+    expect(before.some((event) => event.kind === "scan.started")).toBe(true);
+    h.ledger.append = originalAppend;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const started = h.ledger.read().find((event) => event.kind === "crew.started");
+    expect(started?.data).toMatchObject({ sonarBefore: 1, sonarBeforeAll: 1 });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).not.toContain("before not recorded");
+  });
+
+  it("reconciles a merged item in the queue before the item limit stops the loop", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.status === "merged") {
+        killed = true;
+        throw new Error("killed before queue update");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before queue update/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.queue.get(itemId)?.status).toBe("active");
+    expect(
+      h.ledger.read().some((event) => event.kind === "item.merged" && event.itemId === itemId)
+    ).toBe(true);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const resumed = await crew2.resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.status).toBe("merged");
+    expect(h.forge.mergeCalls).toHaveLength(1);
+
+    const crew3 = createCrew(h.deps, crewOptions(h, 2));
+    const next = await crew3.resume(h.runId);
+    expect(next.merged).toEqual([itemId, "javascript-s6861-src-lib-b-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(2);
+    expect(
+      h.ledger
+        .read()
+        .filter((event) => event.kind === "item.merged" && event.itemId === itemId)
+    ).toHaveLength(1);
+  });
+
+  it("keeps the retry findings and logs one handoff when killed between the handoff and the attempt bump", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.diffText = () => badDiff();
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    const handoffsBefore = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === itemId &&
+          event.to === "coder" &&
+          event.attempt === 2
+      );
+    expect(handoffsBefore).toHaveLength(1);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("file outside item");
+    const handoffsAfter = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "handoff" &&
+          event.itemId === itemId &&
+          event.to === "coder" &&
+          event.attempt === 2
+      );
+    expect(handoffsAfter).toHaveLength(1);
+  });
+
+  it("strips trailing slashes from the Sonar host in the gate link", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.hostUrl = "https://sonarcloud.io///";
+    await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const gateEvent = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "gate");
+    expect(String(gateEvent?.data?.gateUrl)).toBe(
+      "https://sonarcloud.io/project/issues?id=rajj28_express"
+    );
+  });
+});

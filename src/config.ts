@@ -1,0 +1,311 @@
+import { readFileSync } from "node:fs";
+import type {
+  CommandsConfig,
+  Config,
+  GitHubConfig,
+  HeldFindingConfig,
+  InvestigatorConfig,
+  LimitsConfig,
+  PathsConfig,
+  PricingConfig,
+  ProofConfig,
+  RulesConfig,
+  SonarConfig,
+  SonarScanMode,
+  TargetConfig,
+  TirionConfig,
+  TirionProfile
+} from "./types.ts";
+
+export interface ConfigValidators {
+  fail: (message: string) => never;
+  isRecord: (value: unknown) => value is Record<string, unknown>;
+  requireRecord: (value: unknown, path: string) => Record<string, unknown>;
+  requireString: (value: unknown, path: string) => string;
+  requireNumber: (value: unknown, path: string, min?: number) => number;
+  requireStringArray: (value: unknown, path: string) => string[];
+}
+
+export function createValidators(prefix: string): ConfigValidators {
+  function fail(message: string): never {
+    throw new Error(`${prefix}${message}`);
+  }
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  function requireRecord(value: unknown, path: string): Record<string, unknown> {
+    if (!isRecord(value)) fail(`${path} must be an object`);
+    return value;
+  }
+
+  function requireString(value: unknown, path: string): string {
+    if (typeof value !== "string" || value.trim() === "") fail(`${path} must be a non-empty string`);
+    return value;
+  }
+
+  function requireNumber(value: unknown, path: string, min?: number): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) fail(`${path} must be a finite number`);
+    if (min !== undefined && value < min) fail(`${path} must be >= ${min}`);
+    return value;
+  }
+
+  function requireStringArray(value: unknown, path: string): string[] {
+    if (!Array.isArray(value)) fail(`${path} must be an array of strings`);
+    for (const entry of value) {
+      if (typeof entry !== "string" || entry.trim() === "") fail(`${path} must contain only non-empty strings`);
+    }
+    return value as string[];
+  }
+
+  return { fail, isRecord, requireRecord, requireString, requireNumber, requireStringArray };
+}
+
+const validators = createValidators("Invalid config: ");
+const fail: (message: string) => never = (message) => validators.fail(message);
+const isRecord: (value: unknown) => value is Record<string, unknown> = (value) =>
+  validators.isRecord(value);
+const requireRecord: (value: unknown, path: string) => Record<string, unknown> = (value, path) =>
+  validators.requireRecord(value, path);
+const requireString: (value: unknown, path: string) => string = (value, path) =>
+  validators.requireString(value, path);
+const requireNumber: (value: unknown, path: string, min?: number) => number = (value, path, min) =>
+  validators.requireNumber(value, path, min);
+const requireStringArray: (value: unknown, path: string) => string[] = (value, path) =>
+  validators.requireStringArray(value, path);
+
+function parseTarget(value: unknown): TargetConfig {
+  const raw = requireRecord(value, "target");
+  const target: TargetConfig = {
+    owner: requireString(raw.owner, "target.owner"),
+    repo: requireString(raw.repo, "target.repo"),
+    branch: requireString(raw.branch, "target.branch")
+  };
+  if (raw.upstream !== undefined) target.upstream = requireString(raw.upstream, "target.upstream");
+  return target;
+}
+
+function parseGithub(value: unknown): GitHubConfig {
+  const raw = requireRecord(value, "github");
+  return { apiUrl: requireString(raw.apiUrl, "github.apiUrl") };
+}
+
+function parseScanMode(value: unknown): SonarScanMode {
+  if (value === undefined) return "automatic";
+  if (value === "crew" || value === "automatic") return value;
+  fail('sonar.scan must be "crew" or "automatic"');
+}
+
+function parseSonar(value: unknown): SonarConfig {
+  const raw = requireRecord(value, "sonar");
+  return {
+    hostUrl: requireString(raw.hostUrl, "sonar.hostUrl"),
+    organization: requireString(raw.organization, "sonar.organization"),
+    projectKey: requireString(raw.projectKey, "sonar.projectKey"),
+    scan: parseScanMode(raw.scan),
+    sources: raw.sources === undefined ? "src" : requireString(raw.sources, "sonar.sources"),
+    exclusions:
+      raw.exclusions === undefined
+        ? "src/test/**"
+        : requireString(raw.exclusions, "sonar.exclusions")
+  };
+}
+
+function parseCommands(value: unknown): CommandsConfig {
+  const raw = requireRecord(value, "commands");
+  return {
+    test: requireString(raw.test, "commands.test"),
+    lint: requireString(raw.lint, "commands.lint")
+  };
+}
+
+function parseNotes(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  const raw = requireRecord(value, "rules.notes");
+  const notes: Record<string, string> = {};
+  for (const [rule, note] of Object.entries(raw)) {
+    notes[rule] = requireString(note, `rules.notes.${rule}`);
+  }
+  return notes;
+}
+
+function parseHeld(value: unknown, allow: string[]): HeldFindingConfig[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) fail("rules.held must be an array");
+  const held: HeldFindingConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = requireRecord(value[index], `rules.held[${index}]`);
+    const rule = requireString(raw.rule, `rules.held[${index}].rule`);
+    const file = requireString(raw.file, `rules.held[${index}].file`);
+    const reason = requireString(raw.reason, `rules.held[${index}].reason`);
+    if (!allow.includes(rule)) {
+      fail(`rules.held entry "${rule}" must be in rules.allow`);
+    }
+    held.push({ rule, file, reason });
+  }
+  return held;
+}
+
+function parseRules(value: unknown): RulesConfig {
+  const raw = requireRecord(value, "rules");
+  const rules: RulesConfig = {
+    allow: requireStringArray(raw.allow, "rules.allow"),
+    include: requireStringArray(raw.include, "rules.include"),
+    exclude: requireStringArray(raw.exclude, "rules.exclude")
+  };
+  const notes = parseNotes(raw.notes);
+  if (notes !== undefined) rules.notes = notes;
+  const held = parseHeld(raw.held, rules.allow);
+  if (held !== undefined) rules.held = held;
+  return rules;
+}
+
+function parseLimits(value: unknown): LimitsConfig {
+  const raw = requireRecord(value, "limits");
+  return {
+    retries: requireNumber(raw.retries, "limits.retries", 0),
+    maxChangedLines: requireNumber(raw.maxChangedLines, "limits.maxChangedLines", 1),
+    itemTimeoutMs: requireNumber(raw.itemTimeoutMs, "limits.itemTimeoutMs", 1),
+    nightHours: requireNumber(raw.nightHours, "limits.nightHours", 0)
+  };
+}
+
+function parsePricing(value: unknown, path: string): PricingConfig {
+  const raw = requireRecord(value, path);
+  return {
+    currency: requireString(raw.currency, `${path}.currency`),
+    inputPerMillion: requireNumber(raw.inputPerMillion, `${path}.inputPerMillion`, 0),
+    cachedInputPerMillion: requireNumber(raw.cachedInputPerMillion, `${path}.cachedInputPerMillion`, 0),
+    outputPerMillion: requireNumber(raw.outputPerMillion, `${path}.outputPerMillion`, 0)
+  };
+}
+
+function parseProfile(value: unknown, path: string): TirionProfile {
+  const raw = requireRecord(value, path);
+  return {
+    provider: requireString(raw.provider, `${path}.provider`),
+    model: requireString(raw.model, `${path}.model`),
+    pricing: parsePricing(raw.pricing, `${path}.pricing`)
+  };
+}
+
+function parseTirion(value: unknown): TirionConfig {
+  const raw = requireRecord(value, "tirion");
+  const modelProfile = requireString(raw.modelProfile, "tirion.modelProfile");
+  const profilesRaw = requireRecord(raw.profiles, "tirion.profiles");
+  const profiles: Record<string, TirionProfile> = {};
+  for (const [name, profile] of Object.entries(profilesRaw)) {
+    profiles[name] = parseProfile(profile, `tirion.profiles.${name}`);
+  }
+  if (profiles[modelProfile] === undefined) {
+    fail(`tirion.modelProfile "${modelProfile}" is not defined in tirion.profiles`);
+  }
+  return { modelProfile, profiles };
+}
+
+function isSafeRelativePath(value: string): boolean {
+  if (value.startsWith("/") || value.startsWith("\\")) return false;
+  if (/^[A-Za-z]:/.test(value)) return false;
+  return !value.split(/[\\/]+/).includes("..");
+}
+
+export const DEFAULT_PROOF_TIMEOUT_MS = 120_000;
+
+const DEFAULT_INVESTIGATOR_MAX_MODEL_CALLS = 6;
+const DEFAULT_INVESTIGATOR_TIMEOUT_MS = 60_000;
+
+function parseInvestigator(value: unknown): InvestigatorConfig {
+  const raw = requireRecord(value, "investigator");
+  const baseUrl = requireString(raw.baseUrl, "investigator.baseUrl");
+  if (!baseUrl.startsWith("https://")) fail("investigator.baseUrl must start with https://");
+  const maxModelCalls =
+    raw.maxModelCalls === undefined
+      ? DEFAULT_INVESTIGATOR_MAX_MODEL_CALLS
+      : requireNumber(raw.maxModelCalls, "investigator.maxModelCalls", 2);
+  if (!Number.isInteger(maxModelCalls) || maxModelCalls > 6) {
+    fail("investigator.maxModelCalls must be an integer between 2 and 6");
+  }
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_INVESTIGATOR_TIMEOUT_MS
+      : requireNumber(raw.timeoutMs, "investigator.timeoutMs", 1);
+  if (timeoutMs > 60_000) {
+    fail("investigator.timeoutMs must be between 1 and 60000");
+  }
+  return { baseUrl, maxModelCalls, timeoutMs };
+}
+
+function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
+  const raw = requireRecord(value, "proof");
+  const proofRules = requireStringArray(raw.rules, "proof.rules");
+  for (const rule of proofRules) {
+    if (!rules.allow.includes(rule)) {
+      fail(`proof.rules entry "${rule}" must be in rules.allow`);
+    }
+  }
+  const file = requireString(raw.file, "proof.file");
+  if (!file.includes("{id}")) fail("proof.file must contain {id}");
+  if (!isSafeRelativePath(file)) fail("proof.file must be a relative path without ..");
+  const command = requireString(raw.command, "proof.command");
+  if (!command.includes("{file}")) fail("proof.command must contain {file}");
+  const hint = requireString(raw.hint, "proof.hint");
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_PROOF_TIMEOUT_MS
+      : requireNumber(raw.timeoutMs, "proof.timeoutMs", 1);
+  return { rules: proofRules, file, command, hint, timeoutMs };
+}
+
+function parsePaths(value: unknown): PathsConfig {
+  const raw = requireRecord(value, "paths");
+  return {
+    stateDir: requireString(raw.stateDir, "paths.stateDir"),
+    runsDir: requireString(raw.runsDir, "paths.runsDir"),
+    worktreesDir: requireString(raw.worktreesDir, "paths.worktreesDir"),
+    targetDir: requireString(raw.targetDir, "paths.targetDir")
+  };
+}
+
+/** Load and validate the night-shift config file. */
+export function loadConfig(path: string): Config {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    throw new Error(`Cannot read config ${path}: ${(error as Error).message}`);
+  }
+  const raw = requireRecord(parsed, "config");
+  const rules = parseRules(raw.rules);
+  const proof = raw.proof === undefined ? undefined : parseProof(raw.proof, rules);
+  const investigator =
+    raw.investigator === undefined ? undefined : parseInvestigator(raw.investigator);
+  return {
+    target: parseTarget(raw.target),
+    github: parseGithub(raw.github),
+    sonar: parseSonar(raw.sonar),
+    commands: parseCommands(raw.commands),
+    rules,
+    limits: parseLimits(raw.limits),
+    tirion: parseTirion(raw.tirion),
+    ...(proof !== undefined ? { proof } : {}),
+    ...(investigator !== undefined ? { investigator } : {}),
+    paths: parsePaths(raw.paths)
+  };
+}
+
+/** Read a secret from the file named by the given environment variable. */
+export function readSecret(envName: string): string {
+  const filePath = process.env[envName];
+  if (filePath === undefined || filePath.trim() === "") {
+    throw new Error(`Missing environment variable ${envName}`);
+  }
+  let value: string;
+  try {
+    value = readFileSync(filePath, "utf8").trim();
+  } catch {
+    throw new Error(`Cannot read secret file named by ${envName}`);
+  }
+  if (value === "") throw new Error(`Secret file named by ${envName} is empty`);
+  return value;
+}
