@@ -1,0 +1,20 @@
+import { execFileSync } from "node:child_process";
+import { describe, expect, it } from "vitest";
+
+describe("plug-test", () => {
+  it("kills the crew three times, resumes it and reports no repeated work", () => {
+    const output = execFileSync(process.execPath, ["scripts/plug-test.ts", "--seed", "1"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 60_000
+    });
+    expect(output).toContain("seed: 1");
+    expect(output).toContain("kill 1:");
+    expect(output).toContain("kill 2:");
+    expect(output).toContain("kill 3:");
+    expect(output).toContain("work repeated: 0");
+    expect(output).toContain("items lost: 0");
+    expect(output).toContain("duplicate PRs: 0");
+    expect(output).toContain("worktrees excluded: true");
+  }, 30_000);
+});

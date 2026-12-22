@@ -1,0 +1,372 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
+import { openLedger } from "../src/ledger.ts";
+import { openQueue } from "../src/queue.ts";
+import type {
+  CheckRun,
+  CoderPort,
+  CommandResult,
+  CommitResult,
+  Config,
+  CreatePullRequestInput,
+  ForgePort,
+  Item,
+  MergeResult,
+  PullRequest,
+  PushResult,
+  RepoInfo,
+  SonarIssue,
+  SonarPort,
+  Workspace,
+  WorkspacePort
+} from "../src/types.ts";
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-cli-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+const ISSUES: SonarIssue[] = [
+  {
+    key: "k1",
+    rule: "javascript:S7773",
+    file: "src/lib/a.js",
+    line: 1,
+    message: "use Number",
+    status: "OPEN"
+  },
+  {
+    key: "k2",
+    rule: "javascript:S6861",
+    file: "src/lib/b.js",
+    line: 2,
+    message: "use const",
+    status: "OPEN"
+  }
+];
+
+function validDiff(file: string): string {
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+interface CliHarness {
+  root: string;
+  configPath: string;
+  ports: CliPorts;
+  forge: FakeForge;
+  coder: FakeCoder;
+}
+
+class FakeSonar implements SonarPort {
+  async listIssues(): Promise<SonarIssue[]> {
+    return ISSUES.map((issue) => ({ ...issue }));
+  }
+
+  async getIssue(key: string): Promise<SonarIssue> {
+    const issue = ISSUES.find((entry) => entry.key === key);
+    if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
+    return { ...issue };
+  }
+}
+
+class FakeForge implements ForgePort {
+  prs: PullRequest[] = [];
+  mergeCalls: { number: number; sha: string }[] = [];
+  headSha = "";
+
+  async getRepo(): Promise<RepoInfo> {
+    return {
+      owner: "rajj28",
+      name: "express",
+      fork: true,
+      parent: { owner: "expressjs", name: "express" },
+      defaultBranch: "master"
+    };
+  }
+
+  async findPullRequest(branch: string): Promise<PullRequest | null> {
+    const pr = this.prs.find((entry) => entry.branch === branch);
+    return pr === undefined ? null : { ...pr };
+  }
+
+  async createPullRequest(input: CreatePullRequestInput): Promise<PullRequest> {
+    const existing = this.prs.find((entry) => entry.branch === input.branch);
+    if (existing !== undefined) return { ...existing };
+    const number = this.prs.length + 1;
+    const pr: PullRequest = {
+      number,
+      url: `https://github.com/rajj28/express/pull/${number}`,
+      branch: input.branch,
+      baseBranch: input.base,
+      headSha: this.headSha,
+      state: "open",
+      merged: false
+    };
+    this.prs.push(pr);
+    return { ...pr };
+  }
+
+  async getPullRequest(number: number): Promise<PullRequest> {
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+    return { ...pr };
+  }
+
+  async listCheckRuns(sha: string): Promise<CheckRun[]> {
+    return [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: "completed",
+        conclusion: "success",
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+  }
+
+  async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
+    this.mergeCalls.push({ number, sha });
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) return { merged: false, message: "not found" };
+    if (pr.merged) return { merged: true, sha: pr.headSha };
+    if (pr.headSha !== sha) return { merged: false, message: "sha mismatch" };
+    pr.merged = true;
+    pr.state = "closed";
+    return { merged: true, sha };
+  }
+}
+
+class FakeWorkspace implements WorkspacePort {
+  forge: FakeForge;
+
+  constructor(forge: FakeForge) {
+    this.forge = forge;
+  }
+
+  async prepare(item: Item): Promise<Workspace> {
+    return {
+      itemId: item.id,
+      branch: `night-shift/${item.id}`,
+      path: `/tmp/${item.id}`,
+      baseBranch: "master"
+    };
+  }
+
+  async diff(item: Item): Promise<string> {
+    return validDiff(item.file);
+  }
+
+  async run(): Promise<CommandResult> {
+    return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+  }
+
+  async commit(item: Item): Promise<CommitResult> {
+    return { sha: `sha-${item.id}`, committed: true };
+  }
+
+  async push(item: Item): Promise<PushResult> {
+    const sha = `sha-${item.id}`;
+    this.forge.headSha = sha;
+    return { branch: `night-shift/${item.id}`, sha, pushed: true };
+  }
+
+  async cleanup(): Promise<void> {
+    // Nothing to clean up in the fake.
+  }
+}
+
+class FakeCoder implements CoderPort {
+  calls = 0;
+
+  async fix(request: { item: Item }) {
+    this.calls += 1;
+    return {
+      ok: true,
+      summary: "fixed",
+      changedFiles: [request.item.file],
+      usage: { inputTokens: 10, cachedInputTokens: 1, outputTokens: 2, costInr: 0.01 }
+    };
+  }
+}
+
+function setupCliHarness(): CliHarness {
+  const root = tempDir();
+  const repo = join(root, "repo");
+  mkdirSync(join(repo, "src", "lib"), { recursive: true });
+  writeFileSync(join(repo, "src", "lib", "a.js"), "const value = 1;\n");
+  writeFileSync(join(repo, "src", "lib", "b.js"), "const value = 1;\n");
+  git(repo, ["init", "-q", "-b", "master"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "initial"]);
+  git(repo, ["remote", "add", "origin", "https://github.com/rajj28/express.git"]);
+  const config: Config = {
+    target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: {
+      hostUrl: "https://sonarcloud.io",
+      organization: "rajj28",
+      projectKey: "rajj28_express"
+    },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: {
+      allow: ["javascript:S7773", "javascript:S6861"],
+      include: ["src/lib/"],
+      exclude: []
+    },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 1 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: {
+            currency: "INR",
+            inputPerMillion: 14,
+            cachedInputPerMillion: 0.25,
+            outputPerMillion: 55
+          }
+        }
+      }
+    },
+    paths: {
+      stateDir: join(root, "state"),
+      runsDir: join(root, "runs"),
+      worktreesDir: ".worktrees",
+      targetDir: repo
+    }
+  };
+  const configPath = join(root, "config.json");
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  const forge = new FakeForge();
+  const coder = new FakeCoder();
+  const ports: CliPorts = {
+    sonar: new FakeSonar(),
+    forge,
+    workspace: new FakeWorkspace(forge),
+    coder
+  };
+  return { root, configPath, ports, forge, coder };
+}
+
+const FAST_CREW = {
+  sleep: async (): Promise<void> => undefined,
+  sonarPollMs: 10,
+  gateTimeoutMs: 1000,
+  gatePollMs: 10
+};
+
+describe("cli", () => {
+  it("runs a night, reports status and writes the morning report", async () => {
+    const h = setupCliHarness();
+    const result = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(result.merged).toHaveLength(1);
+    expect(result.stopped).toBe(true);
+    expect(h.coder.calls).toBe(1);
+    expect(existsSync(join(h.root, "state", "current-run.json"))).toBe(true);
+    const current = JSON.parse(
+      readFileSync(join(h.root, "state", "current-run.json"), "utf8")
+    ) as { runId: string };
+    expect(current.runId).toBe(result.runId);
+    expect(existsSync(join(h.root, "runs", result.runId, "ledger.jsonl"))).toBe(true);
+
+    const currentStatus = await status({ configPath: h.configPath });
+    expect(currentStatus.runId).toBe(result.runId);
+    expect(currentStatus.merged).toEqual(result.merged);
+    expect(currentStatus.stopped).toBe(true);
+    expect(currentStatus.queued).toBe(1);
+
+    const markdown = report({ configPath: h.configPath });
+    expect(markdown).toContain(`# Morning report — ${result.runId}`);
+    expect(markdown).toContain(result.merged[0] ?? "");
+    expect(existsSync(join(h.root, "runs", result.runId, "MORNING.md"))).toBe(true);
+  });
+
+  it("resumes the current run and processes the remaining item", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(first.merged).toHaveLength(1);
+    const second = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      crewOptions: { ...FAST_CREW, maxItems: 2 }
+    });
+    expect(second.runId).toBe(first.runId);
+    expect(second.merged).toHaveLength(2);
+    const events = openLedger(join(h.root, "runs", first.runId)).read();
+    expect(events.some((event) => event.kind === "crew.resumed")).toBe(true);
+    const queue = openQueue(join(h.root, "state"));
+    expect(queue.list().every((item) => item.status === "merged")).toBe(true);
+  });
+
+  it("starts a new run when the current run already stopped", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    const second = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(second.runId).not.toBe(first.runId);
+    expect(second.merged).toHaveLength(1);
+    const queue = openQueue(join(h.root, "state"));
+    expect(queue.list().every((item) => item.status === "merged")).toBe(true);
+  });
+
+  it("writes the STOP file and reports it in status", async () => {
+    const h = setupCliHarness();
+    const path = stop({ configPath: h.configPath });
+    expect(path).toBe(join(h.root, "state", "STOP"));
+    expect(existsSync(path)).toBe(true);
+    const currentStatus = await status({ configPath: h.configPath });
+    expect(currentStatus.stopFile).toBe(true);
+  });
+
+  it("throws when resuming with no current run", async () => {
+    const h = setupCliHarness();
+    await expect(resume({ configPath: h.configPath, ports: h.ports })).rejects.toThrow(
+      /No run to resume/
+    );
+  });
+});

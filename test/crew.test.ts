@@ -1,0 +1,681 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { openLedger } from "../src/ledger.ts";
+import { issuesToItems, openQueue, type DurableQueue } from "../src/queue.ts";
+import type {
+  CheckRun,
+  CoderPort,
+  CoderRequest,
+  CoderResult,
+  CommandResult,
+  CommitResult,
+  Config,
+  CreatePullRequestInput,
+  CrewDeps,
+  ForgePort,
+  Item,
+  Ledger,
+  MergeResult,
+  PullRequest,
+  PushResult,
+  RepoInfo,
+  SonarIssue,
+  SonarPort,
+  Workspace,
+  WorkspacePort
+} from "../src/types.ts";
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-crew-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function defaultIssues(): SonarIssue[] {
+  return [
+    {
+      key: "k1",
+      rule: "javascript:S7773",
+      file: "src/lib/a.js",
+      line: 1,
+      message: "use Number",
+      status: "OPEN"
+    },
+    {
+      key: "k2",
+      rule: "javascript:S6861",
+      file: "src/lib/b.js",
+      line: 2,
+      message: "use const",
+      status: "OPEN"
+    }
+  ];
+}
+
+function validDiff(file: string): string {
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+function badDiff(): string {
+  return [
+    "diff --git a/other.js b/other.js",
+    "--- a/other.js",
+    "+++ b/other.js",
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+interface Shared {
+  headSha: string;
+}
+
+class FakeSonar implements SonarPort {
+  issues: SonarIssue[];
+  listCalls = 0;
+  getIssueCalls: string[] = [];
+  onList?: () => void;
+
+  constructor(issues: SonarIssue[]) {
+    this.issues = issues;
+  }
+
+  async listIssues(): Promise<SonarIssue[]> {
+    this.listCalls += 1;
+    this.onList?.();
+    return this.issues.map((issue) => ({ ...issue }));
+  }
+
+  async getIssue(key: string): Promise<SonarIssue> {
+    this.getIssueCalls.push(key);
+    const issue = this.issues.find((entry) => entry.key === key);
+    if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
+    return { ...issue };
+  }
+}
+
+class FakeForge implements ForgePort {
+  repo: RepoInfo = {
+    owner: "rajj28",
+    name: "express",
+    fork: true,
+    parent: { owner: "expressjs", name: "express" },
+    defaultBranch: "master"
+  };
+  prs: PullRequest[] = [];
+  createCalls: CreatePullRequestInput[] = [];
+  mergeCalls: { number: number; sha: string }[] = [];
+  checkStatus: CheckRun["status"] = "completed";
+  checkConclusion: string | null = "success";
+  shared: Shared;
+
+  constructor(shared: Shared) {
+    this.shared = shared;
+  }
+
+  async getRepo(): Promise<RepoInfo> {
+    return { ...this.repo };
+  }
+
+  async findPullRequest(branch: string): Promise<PullRequest | null> {
+    const pr = this.prs.find((entry) => entry.branch === branch);
+    return pr === undefined ? null : { ...pr };
+  }
+
+  async createPullRequest(input: CreatePullRequestInput): Promise<PullRequest> {
+    this.createCalls.push(input);
+    const existing = this.prs.find((entry) => entry.branch === input.branch);
+    if (existing !== undefined) return { ...existing };
+    const number = this.prs.length + 1;
+    const pr: PullRequest = {
+      number,
+      url: `https://github.com/rajj28/express/pull/${number}`,
+      branch: input.branch,
+      baseBranch: input.base,
+      headSha: this.shared.headSha,
+      state: "open",
+      merged: false
+    };
+    this.prs.push(pr);
+    return { ...pr };
+  }
+
+  async getPullRequest(number: number): Promise<PullRequest> {
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+    return { ...pr };
+  }
+
+  async listCheckRuns(sha: string): Promise<CheckRun[]> {
+    return [
+      {
+        id: 1,
+        name: "SonarQube Cloud",
+        status: this.checkStatus,
+        conclusion: this.checkConclusion,
+        headSha: sha,
+        appSlug: "sonarqubecloud"
+      }
+    ];
+  }
+
+  async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
+    this.mergeCalls.push({ number, sha });
+    const pr = this.prs.find((entry) => entry.number === number);
+    if (pr === undefined) return { merged: false, message: "pull request not found" };
+    if (pr.merged) return { merged: true, sha: pr.headSha, message: "already merged" };
+    if (pr.headSha !== sha) return { merged: false, message: "head sha mismatch" };
+    pr.merged = true;
+    pr.state = "closed";
+    return { merged: true, sha };
+  }
+}
+
+class FakeWorkspace implements WorkspacePort {
+  repo: string;
+  shared: Shared;
+  diffText: (item: Item) => string = (item) => validDiff(item.file);
+  runResult: CommandResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+  prepareCalls: string[] = [];
+  diffCalls: string[] = [];
+  runCalls: { itemId: string; command: string }[] = [];
+  commitCalls: string[] = [];
+  pushCalls: string[] = [];
+  cleanupCalls: string[] = [];
+
+  constructor(repo: string, shared: Shared) {
+    this.repo = repo;
+    this.shared = shared;
+  }
+
+  async prepare(item: Item): Promise<Workspace> {
+    this.prepareCalls.push(item.id);
+    return {
+      itemId: item.id,
+      branch: `night-shift/${item.id}`,
+      path: join(this.repo, ".worktrees", item.id),
+      baseBranch: "master"
+    };
+  }
+
+  async diff(item: Item): Promise<string> {
+    this.diffCalls.push(item.id);
+    return this.diffText(item);
+  }
+
+  async run(item: Item, command: string): Promise<CommandResult> {
+    this.runCalls.push({ itemId: item.id, command });
+    return { ...this.runResult };
+  }
+
+  async commit(item: Item): Promise<CommitResult> {
+    this.commitCalls.push(item.id);
+    return { sha: `sha-${item.id}`, committed: true };
+  }
+
+  async push(item: Item): Promise<PushResult> {
+    this.pushCalls.push(item.id);
+    const sha = `sha-${item.id}`;
+    this.shared.headSha = sha;
+    return { branch: `night-shift/${item.id}`, sha, pushed: true };
+  }
+
+  async cleanup(item: Item): Promise<void> {
+    this.cleanupCalls.push(item.id);
+  }
+}
+
+class FakeCoder implements CoderPort {
+  calls: CoderRequest[] = [];
+  result: CoderResult = {
+    ok: true,
+    summary: "fixed",
+    changedFiles: [],
+    usage: { inputTokens: 10, cachedInputTokens: 1, outputTokens: 2, costInr: 0.01 }
+  };
+  onFix?: (request: CoderRequest) => void;
+
+  async fix(request: CoderRequest): Promise<CoderResult> {
+    this.calls.push(request);
+    this.onFix?.(request);
+    return {
+      ...this.result,
+      changedFiles:
+        this.result.changedFiles.length > 0 ? this.result.changedFiles : [request.item.file]
+    };
+  }
+}
+
+interface Harness {
+  root: string;
+  repo: string;
+  config: Config;
+  ledger: Ledger;
+  queue: DurableQueue;
+  sonar: FakeSonar;
+  forge: FakeForge;
+  workspace: FakeWorkspace;
+  coder: FakeCoder;
+  deps: CrewDeps;
+  now: () => Date;
+  sleep: (ms: number) => Promise<void>;
+  shared: Shared;
+  runId: string;
+  runDir: string;
+}
+
+function testConfig(root: string, overrides: Partial<Config> = {}): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: {
+      hostUrl: "https://sonarcloud.io",
+      organization: "rajj28",
+      projectKey: "rajj28_express"
+    },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: {
+      allow: ["javascript:S7773", "javascript:S6861"],
+      include: ["src/lib/"],
+      exclude: []
+    },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 1 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: {
+            currency: "INR",
+            inputPerMillion: 14,
+            cachedInputPerMillion: 0.25,
+            outputPerMillion: 55
+          }
+        }
+      }
+    },
+    paths: {
+      stateDir: join(root, "state"),
+      runsDir: join(root, "runs"),
+      worktreesDir: ".worktrees",
+      targetDir: join(root, "repo")
+    },
+    ...overrides
+  };
+}
+
+function setupHarness(
+  options: {
+    issues?: SonarIssue[];
+    retries?: number;
+    nightHours?: number;
+    maxItems?: number;
+  } = {}
+): Harness {
+  const root = tempDir();
+  const repo = join(root, "repo");
+  mkdirSync(join(repo, "src", "lib"), { recursive: true });
+  writeFileSync(join(repo, "src", "lib", "a.js"), "const value = 1;\n");
+  writeFileSync(join(repo, "src", "lib", "b.js"), "const value = 1;\n");
+  git(repo, ["init", "-q", "-b", "master"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "initial"]);
+  git(repo, ["remote", "add", "origin", "https://github.com/rajj28/express.git"]);
+  const config = testConfig(root, {
+    limits: {
+      retries: options.retries ?? 2,
+      maxChangedLines: 200,
+      itemTimeoutMs: 5000,
+      nightHours: options.nightHours ?? 1
+    }
+  });
+  const runId = "run-1";
+  const runDir = join(root, "runs", runId);
+  const ledger = openLedger(runDir);
+  const queue = openQueue(join(root, "state"));
+  const shared: Shared = { headSha: "" };
+  const sonar = new FakeSonar(options.issues ?? defaultIssues());
+  const forge = new FakeForge(shared);
+  const workspace = new FakeWorkspace(repo, shared);
+  const coder = new FakeCoder();
+  let current = new Date("2026-01-01T00:00:00.000Z");
+  const now = (): Date => new Date(current);
+  const sleep = async (ms: number): Promise<void> => {
+    current = new Date(current.getTime() + ms);
+  };
+  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, now };
+  return {
+    root,
+    repo,
+    config,
+    ledger,
+    queue,
+    sonar,
+    forge,
+    workspace,
+    coder,
+    deps,
+    now,
+    sleep,
+    shared,
+    runId,
+    runDir
+  };
+}
+
+function crewOptions(h: Harness, maxItems?: number) {
+  return {
+    sleep: h.sleep,
+    sonarPollMs: 1000,
+    gateTimeoutMs: 1000,
+    gatePollMs: 10,
+    ...(maxItems !== undefined ? { maxItems } : {})
+  };
+}
+
+describe("createCrewTeam", () => {
+  it("defines the five crew agents and their handoffs with defineTeam", () => {
+    const team = createCrewTeam();
+    const agentNodes = team.nodes.filter((node) => node.kind === "agent");
+    expect(agentNodes).toHaveLength(5);
+    expect(agentNodes.map((node) => node.id)).toEqual([
+      "agent_1_dispatcher",
+      "agent_2_investigator",
+      "agent_3_coder",
+      "agent_4_gatekeeper",
+      "agent_5_night-editor"
+    ]);
+    expect(CREW_AGENT_IDS).toEqual([
+      "dispatcher",
+      "investigator",
+      "coder",
+      "gatekeeper",
+      "night-editor"
+    ]);
+    expect(team.edges.length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("createCrew", () => {
+  it("runs a full night, merges both items and logs every step and handoff", async () => {
+    const h = setupHarness();
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.runId).toBe(h.runId);
+    expect(result.merged).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s6861-src-lib-b-js"
+    ]);
+    expect(result.needsYou).toEqual([]);
+    expect(result.stopped).toBe(true);
+    expect(h.queue.list().every((item) => item.status === "merged")).toBe(true);
+    expect(h.forge.prs).toHaveLength(2);
+    expect(h.forge.mergeCalls).toHaveLength(2);
+    for (const call of h.forge.mergeCalls) {
+      const pr = h.forge.prs.find((entry) => entry.number === call.number);
+      expect(pr?.headSha).toBe(call.sha);
+    }
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+    expect(events.filter((event) => event.kind === "step.finished")).toHaveLength(16);
+    expect(events.some((event) => event.kind === "handoff" && event.to === "night-editor")).toBe(
+      true
+    );
+    expect(events.filter((event) => event.kind === "item.merged")).toHaveLength(2);
+    expect(readFileSync(join(h.repo, ".git", "info", "exclude"), "utf8")).toContain(".worktrees/");
+    expect(existsSync(join(h.runDir, "checkpoints.jsonl"))).toBe(true);
+    expect(existsSync(join(h.runDir, "MORNING.md"))).toBe(true);
+  });
+
+  it("stops when the night length is over", async () => {
+    const h = setupHarness({ nightHours: 0 });
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.stopped).toBe(false);
+    expect(h.coder.calls).toHaveLength(0);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+  });
+
+  it("checks Sonar again at intervals while the queue is empty", async () => {
+    const h = setupHarness({ nightHours: 0.001 });
+    let calls = 0;
+    h.sonar.onList = () => {
+      calls += 1;
+      if (calls === 1) h.sonar.issues = [];
+      else h.sonar.issues = defaultIssues();
+    };
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toHaveLength(2);
+    expect(h.sonar.listCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("stops cleanly when a STOP file exists", async () => {
+    const h = setupHarness();
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+    const crew = createCrew(h.deps, crewOptions(h));
+    const result = await crew.run(h.runId);
+    expect(result.stopped).toBe(true);
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(0);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ reason: "STOP file found" });
+  });
+
+  it("stops after the current step on STOP and resumes without repeating finished steps", async () => {
+    const h = setupHarness();
+    h.coder.onFix = () => {
+      mkdirSync(join(h.root, "state"), { recursive: true });
+      writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const first = await crew.run(h.runId);
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    const item = h.queue.list()[0];
+    expect(item?.status).toBe("active");
+    expect(item?.attempts).toBe(1);
+    const finishedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished")
+      .map((event) => event.step);
+    expect(finishedBefore).toContain("investigate");
+    expect(finishedBefore).toContain("code");
+    expect(finishedBefore).not.toContain("guard");
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.resumed")).toBe(true);
+    const finished = events.filter((event) => event.kind === "step.finished");
+    const keys = finished.map((event) => `${event.itemId}:${event.attempt}:${event.step}`);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("retries code with guard findings and then marks the item needs-you", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.diffText = () => badDiff();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("file outside item");
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.status).toBe("needs-you");
+  });
+
+  it("marks an item needs-you when the fix produces no diff", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.workspace.diffText = () => "";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    const item = h.queue.get("javascript-s7773-src-lib-a-js");
+    expect(item?.status).toBe("needs-you");
+    expect(item?.reason).toBe("no diff produced");
+  });
+
+  it("never merges when the gate check is not green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.forge.checkConclusion = "failure";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+    expect(h.coder.calls).toHaveLength(1);
+  });
+
+  it("treats a timed out gate check as not green", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.forge.checkStatus = "in_progress";
+    h.forge.checkConclusion = null;
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    });
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toHaveLength(0);
+  });
+
+  it("marks an item needs-you when the issue no longer exists", async () => {
+    const h = setupHarness({ issues: [] });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual([item.id]);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("keeps going when one item fails", async () => {
+    const h = setupHarness({ retries: 0 });
+    h.workspace.diffText = (item) =>
+      item.file === "src/lib/a.js" ? badDiff() : validDiff(item.file);
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.merged).toEqual(["javascript-s6861-src-lib-b-js"]);
+  });
+
+  it("does not repeat a step that already has step.finished in the ledger", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const item = issuesToItems(defaultIssues(), h.config)[0]!;
+    h.queue.save({ ...item, status: "active", attempts: 1 });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:01.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "investigator",
+      kind: "step.finished",
+      step: "investigate",
+      data: { ok: true }
+    });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:02.000Z",
+      runId: h.runId,
+      itemId: item.id,
+      attempt: 1,
+      agent: "coder",
+      kind: "step.finished",
+      step: "code",
+      data: { ok: true, summary: "cached", changedFiles: [item.file] }
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual([item.id]);
+    expect(h.coder.calls).toHaveLength(0);
+    const finished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.step === "code");
+    expect(finished).toHaveLength(1);
+  });
+
+  it("resumes an interrupted run when run is called again", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.ledger.append({
+      ts: "2026-01-01T00:00:00.000Z",
+      runId: h.runId,
+      agent: "dispatcher",
+      kind: "crew.started"
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const events = h.ledger.read();
+    expect(events.filter((event) => event.kind === "crew.started")).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "crew.resumed")).toHaveLength(1);
+  });
+
+  it("stops after maxItems items", async () => {
+    const h = setupHarness();
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    expect(result.merged).toHaveLength(1);
+    expect(result.stopped).toBe(true);
+    const items = h.queue.list();
+    expect(items.filter((item) => item.status === "merged")).toHaveLength(1);
+    expect(items.filter((item) => item.status === "queued")).toHaveLength(1);
+  });
+
+  it("refuses to start when the clone origin is not the configured owner/repo", async () => {
+    const h = setupHarness();
+    git(h.repo, ["remote", "set-url", "origin", "https://github.com/other/express.git"]);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/not rajj28\/express/);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+
+  it("refuses to start when the GitHub repository is not a fork", async () => {
+    const h = setupHarness();
+    h.forge.repo.fork = false;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/not a fork/);
+    expect(h.coder.calls).toHaveLength(0);
+  });
+});

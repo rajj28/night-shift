@@ -1,0 +1,1456 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import {
+  AgentWorkflowRunner,
+  OmegaRuntime,
+  ProviderRegistry,
+  ToolRegistry,
+  agent,
+  defineTeam,
+  defineWorkflow,
+  inputStep,
+  outputStep,
+  tool,
+  toolStep,
+  workflowEdge
+} from "@future-agi/omega-core";
+import type {
+  AgentWorkflow,
+  AgentWorkflowCheckpoint,
+  AgentWorkflowRunOutput,
+  AgentWorkflowStreamEvent,
+  JsonObject,
+  JsonValue,
+  OmegaWorkflowStepLike,
+  ToolDefinition
+} from "@future-agi/omega-core";
+import { checkDiff } from "./guard.ts";
+import { issuesToItems, type DurableQueue } from "./queue.ts";
+import { writeMorningReport } from "./report.ts";
+import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
+import type {
+  AgentName,
+  CheckRun,
+  Config,
+  Crew,
+  CrewDeps,
+  CrewResult,
+  Item,
+  Ledger,
+  LedgerEvent,
+  PullRequest,
+  Queue,
+  StepName,
+  Workspace
+} from "./types.ts";
+
+const STEP_NAMES: readonly StepName[] = [
+  "investigate",
+  "code",
+  "guard",
+  "test",
+  "push",
+  "pr",
+  "gate",
+  "merge"
+];
+
+const STEP_AGENTS: Record<StepName, AgentName> = {
+  investigate: "investigator",
+  code: "coder",
+  guard: "gatekeeper",
+  test: "gatekeeper",
+  push: "gatekeeper",
+  pr: "gatekeeper",
+  gate: "gatekeeper",
+  merge: "gatekeeper"
+};
+
+const SONAR_APP_SLUGS = new Set(["sonarqubecloud", "sonarcloud"]);
+
+export const CREW_AGENT_IDS: readonly AgentName[] = [
+  "dispatcher",
+  "investigator",
+  "coder",
+  "gatekeeper",
+  "night-editor"
+];
+
+export const CREW_TEAM_ID = "night-shift-crew";
+
+export interface CrewOptions {
+  /** Stop after this many items reach a terminal status. */
+  maxItems?: number;
+  /** How long to wait before checking Sonar again when the queue is empty. */
+  sonarPollMs?: number;
+  /** How long the gate waits for the SonarQube check run on the head sha. */
+  gateTimeoutMs?: number;
+  /** How often the gate polls check runs. */
+  gatePollMs?: number;
+  /** Injectable sleep for tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+type StepResult = Record<string, unknown> & { ok: boolean };
+
+interface StepContext {
+  deps: CrewDeps;
+  runId: string;
+  item: Item;
+  attempt: number;
+  findings: string[];
+  options: CrewOptions;
+  now: () => Date;
+  workspace?: Workspace;
+}
+
+interface ItemOutcome {
+  status: "merged" | "needs-you" | "stopped";
+}
+
+interface GateWaitResult {
+  ok: boolean;
+  findings: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function nowOf(deps: CrewDeps): () => Date {
+  return deps.now ?? (() => new Date());
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+function runDirFor(config: Config, runId: string): string {
+  return resolve(process.cwd(), config.paths.runsDir, runId);
+}
+
+function stateDirFor(config: Config): string {
+  return resolve(process.cwd(), config.paths.stateDir);
+}
+
+function stopFileExists(config: Config): boolean {
+  return existsSync(join(stateDirFor(config), "STOP"));
+}
+
+function isStepName(value: string): value is StepName {
+  return (STEP_NAMES as readonly string[]).includes(value);
+}
+
+function stringField(data: unknown, key: string): string | undefined {
+  if (!isRecord(data)) return undefined;
+  const value = data[key];
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function stringArrayField(data: unknown, key: string): string[] {
+  if (!isRecord(data)) return [];
+  const value = data[key];
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+}
+
+function firstFinding(data: Record<string, unknown>): string | undefined {
+  return stringArrayField(data, "findings")[0];
+}
+
+function tail(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(text.length - max);
+}
+
+function contentOf(input: unknown): Record<string, unknown> {
+  if (isRecord(input) && isRecord(input.content)) return input.content;
+  if (isRecord(input)) return input;
+  return {};
+}
+
+function extractToolContent(output: unknown): Record<string, unknown> {
+  if (isRecord(output) && isRecord(output.content)) return { ...output.content };
+  if (isRecord(output)) return { ...output };
+  return {};
+}
+
+function logHandoff(
+  deps: CrewDeps,
+  runId: string,
+  from: AgentName,
+  to: AgentName,
+  itemId?: string,
+  attempt?: number,
+  data?: Record<string, unknown>
+): void {
+  const event: LedgerEvent = {
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: from,
+    kind: "handoff",
+    to
+  };
+  if (itemId !== undefined) event.itemId = itemId;
+  if (attempt !== undefined) event.attempt = attempt;
+  if (data !== undefined) event.data = data;
+  deps.ledger.append(event);
+}
+
+function finishedResult(
+  ledger: Ledger,
+  itemId: string,
+  attempt: number,
+  step: StepName
+): Record<string, unknown> | null {
+  const events = ledger.read();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.attempt === attempt &&
+      event.step === step
+    ) {
+      return isRecord(event.data) ? { ...event.data } : { ok: true };
+    }
+  }
+  return null;
+}
+
+function terminalEventFor(ledger: Ledger, itemId: string): LedgerEvent | null {
+  const events = ledger.read();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.itemId === itemId && (event.kind === "item.merged" || event.kind === "item.needs-you")) {
+      return event;
+    }
+  }
+  return null;
+}
+
+function findingsForAttempt(ledger: Ledger, itemId: string, attempt: number): string[] {
+  const events = ledger.read();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (
+      event.kind === "handoff" &&
+      event.itemId === itemId &&
+      event.to === "coder" &&
+      event.attempt === attempt
+    ) {
+      return stringArrayField(event.data, "findings");
+    }
+  }
+  return [];
+}
+
+function mergedIds(ledger: Ledger): string[] {
+  const ids = new Set<string>();
+  for (const event of ledger.read()) {
+    if (event.kind === "item.merged" && event.itemId !== undefined) ids.add(event.itemId);
+  }
+  return [...ids];
+}
+
+function needsYouIds(ledger: Ledger): string[] {
+  const ids = new Set<string>();
+  for (const event of ledger.read()) {
+    if (event.kind === "item.needs-you" && event.itemId !== undefined) ids.add(event.itemId);
+  }
+  return [...ids];
+}
+
+function countTerminalItems(ledger: Ledger): number {
+  const ids = new Set<string>();
+  for (const event of ledger.read()) {
+    if ((event.kind === "item.merged" || event.kind === "item.needs-you") && event.itemId !== undefined) {
+      ids.add(event.itemId);
+    }
+  }
+  return ids.size;
+}
+
+function nightStart(ledger: Ledger, fallback: Date): Date {
+  for (const event of ledger.read()) {
+    if (event.kind === "crew.started") {
+      const ms = Date.parse(event.ts);
+      if (Number.isFinite(ms)) return new Date(ms);
+    }
+  }
+  return fallback;
+}
+
+function claimNext(queue: Queue): Item | null {
+  const durable = queue as Partial<DurableQueue>;
+  if (typeof durable.claimNext === "function") return durable.claimNext();
+  const items = queue.list();
+  const active = items.find((item) => item.status === "active");
+  if (active !== undefined) return active;
+  const queued = items.find((item) => item.status === "queued");
+  if (queued === undefined) return null;
+  const updated: Item = { ...queued, status: "active" };
+  queue.save(updated);
+  return updated;
+}
+
+function addItems(queue: Queue, items: Item[]): void {
+  const durable = queue as Partial<DurableQueue>;
+  if (typeof durable.add === "function") {
+    durable.add(items);
+    return;
+  }
+  const known = new Set(queue.list().map((item) => item.id));
+  for (const item of items) {
+    if (known.has(item.id)) continue;
+    known.add(item.id);
+    queue.save(item);
+  }
+}
+
+function updateItem(queue: Queue, id: string, patch: Partial<Item>): Item | null {
+  const durable = queue as Partial<DurableQueue>;
+  if (typeof durable.update === "function") return durable.update(id, patch);
+  const current = queue.get(id);
+  if (current === null) return null;
+  const updated: Item = { ...current, ...patch, id: current.id };
+  queue.save(updated);
+  return updated;
+}
+
+function checkpointFileFor(config: Config, runId: string, itemId: string, attempt: number): string {
+  const safe = itemId.replace(/[^a-zA-Z0-9._-]+/g, "-");
+  return join(runDirFor(config, runId), "checkpoints", `${safe}-attempt-${attempt}.json`);
+}
+
+function readCheckpoint(
+  path: string
+): { workflowRunId: string; checkpoint: AgentWorkflowCheckpoint } | null {
+  const raw = readJson<{ workflowRunId?: string; checkpoint?: AgentWorkflowCheckpoint }>(path);
+  if (raw === null || raw.checkpoint === undefined) return null;
+  return { workflowRunId: raw.workflowRunId ?? "", checkpoint: raw.checkpoint };
+}
+
+function saveCheckpoint(
+  ctx: StepContext,
+  path: string,
+  checkpoint: AgentWorkflowCheckpoint,
+  workflowRunId: string
+): void {
+  writeJsonAtomic(path, { workflowRunId, checkpoint });
+  appendLine(
+    join(runDirFor(ctx.deps.config, ctx.runId), "checkpoints.jsonl"),
+    JSON.stringify({
+      itemId: ctx.item.id,
+      attempt: ctx.attempt,
+      phase: checkpoint.phase,
+      superstep: checkpoint.superstep,
+      next: checkpoint.nextNodeIds
+    })
+  );
+}
+
+function writeReportIfPossible(config: Config, runId: string): void {
+  const runDir = runDirFor(config, runId);
+  if (!existsSync(join(runDir, "ledger.jsonl"))) return;
+  try {
+    writeMorningReport(runDir);
+  } catch {
+    // The report is best-effort; the ledger is the source of truth.
+  }
+}
+
+function gitOutput(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolveResult, reject) => {
+    execFile(
+      "git",
+      ["-C", cwd, ...args],
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolveResult(String(stdout));
+          return;
+        }
+        reject(new Error(`git ${args.join(" ")} failed: ${String(stderr).trim() || error.message}`));
+      }
+    );
+  });
+}
+
+function parseOrigin(url: string): { owner: string; repo: string } | null {
+  const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(url.trim());
+  if (match === null) return null;
+  const owner = match[1];
+  const repo = match[2];
+  if (owner === undefined || repo === undefined) return null;
+  return { owner, repo };
+}
+
+async function ensureWorktreesExcluded(targetDir: string, worktreesDir: string): Promise<void> {
+  const gitDir = (await gitOutput(targetDir, ["rev-parse", "--absolute-git-dir"])).trim();
+  const infoDir = join(gitDir, "info");
+  mkdirSync(infoDir, { recursive: true });
+  const excludePath = join(infoDir, "exclude");
+  const existing = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  const absolute = resolve(targetDir, worktreesDir);
+  let rel = relative(targetDir, absolute).replace(/\\/g, "/");
+  if (rel === "" || rel.startsWith("..") || rel.startsWith("/")) {
+    rel = worktreesDir.replace(/\\/g, "/");
+  }
+  const pattern = rel.endsWith("/") ? rel : `${rel}/`;
+  const lines = existing.split("\n").map((line) => line.trim());
+  if (lines.includes(pattern) || lines.includes(pattern.slice(0, -1))) return;
+  const prefix = existing === "" || existing.endsWith("\n") ? existing : `${existing}\n`;
+  writeFileSync(excludePath, `${prefix}${pattern}\n`, "utf8");
+}
+
+async function prepareTarget(deps: CrewDeps): Promise<void> {
+  const targetDir = resolve(process.cwd(), deps.config.paths.targetDir);
+  if (!existsSync(targetDir)) throw new Error(`Target clone not found: ${targetDir}`);
+  const origin = (await gitOutput(targetDir, ["remote", "get-url", "origin"])).trim();
+  const parsed = parseOrigin(origin);
+  const expectedOwner = deps.config.target.owner.toLowerCase();
+  const expectedRepo = deps.config.target.repo.toLowerCase();
+  if (
+    parsed === null ||
+    parsed.owner.toLowerCase() !== expectedOwner ||
+    parsed.repo.toLowerCase() !== expectedRepo
+  ) {
+    throw new Error(
+      `Target clone origin ${origin} is not ${deps.config.target.owner}/${deps.config.target.repo}`
+    );
+  }
+  const repo = await deps.forge.getRepo();
+  if (!repo.fork) {
+    throw new Error(`Target ${deps.config.target.owner}/${deps.config.target.repo} is not a fork`);
+  }
+  if (
+    repo.owner.toLowerCase() !== expectedOwner ||
+    repo.name.toLowerCase() !== expectedRepo
+  ) {
+    throw new Error(
+      `GitHub repository ${repo.owner}/${repo.name} does not match ${deps.config.target.owner}/${deps.config.target.repo}`
+    );
+  }
+  await ensureWorktreesExcluded(targetDir, deps.config.paths.worktreesDir);
+}
+
+async function safeSonarCount(deps: CrewDeps): Promise<number | undefined> {
+  try {
+    const issues = await deps.sonar.listIssues();
+    return issues.length;
+  } catch {
+    return undefined;
+  }
+}
+
+async function refreshQueueFromSonar(deps: CrewDeps, runId: string): Promise<number> {
+  try {
+    const issues = await deps.sonar.listIssues();
+    const items = issuesToItems(issues, deps.config);
+    const before = new Set(deps.queue.list().map((item) => item.id));
+    addItems(deps.queue, items);
+    const added = items.filter((item) => !before.has(item.id)).length;
+    if (added > 0) {
+      logHandoff(deps, runId, "dispatcher", "investigator", undefined, undefined, { added });
+    }
+    return added;
+  } catch (error) {
+    logHandoff(deps, runId, "dispatcher", "dispatcher", undefined, undefined, {
+      error: errorMessage(error)
+    });
+    return 0;
+  }
+}
+
+async function sleepWithStop(
+  ms: number,
+  deps: CrewDeps,
+  nightEnd: number,
+  options: CrewOptions,
+  nightNow: () => number
+): Promise<void> {
+  const sleep = options.sleep ?? defaultSleep;
+  const start = nightNow();
+  const end = start + ms;
+  while (true) {
+    if (stopFileExists(deps.config)) return;
+    const current = nightNow();
+    if (current >= nightEnd) return;
+    const remaining = end - current;
+    if (remaining <= 0) return;
+    const chunk = Math.min(1000, remaining);
+    await sleep(chunk);
+    if (nightNow() <= current) return;
+  }
+}
+
+function isSonarCheck(run: CheckRun): boolean {
+  const lower = run.name.toLowerCase();
+  const nameMatches = lower.includes("sonar");
+  const appSlug = run.appSlug?.toLowerCase();
+  const appMatches = appSlug !== undefined && SONAR_APP_SLUGS.has(appSlug);
+  return nameMatches || appMatches;
+}
+
+async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResult> {
+  const { deps, options } = ctx;
+  const timeoutMs =
+    options.gateTimeoutMs ?? Math.min(deps.config.limits.itemTimeoutMs, 10 * 60 * 1000);
+  const pollMs = Math.max(
+    1,
+    options.gatePollMs ?? Math.min(10_000, Math.max(10, Math.floor(timeoutMs / 10)))
+  );
+  const startReal = Date.now();
+  const startInjected = ctx.now().getTime();
+  const gateNow = (): number =>
+    Math.max(ctx.now().getTime(), startInjected + (Date.now() - startReal));
+  let lastMessage = `no SonarQube check run found for ${sha}`;
+  while (true) {
+    const runs = await deps.forge.listCheckRuns(sha);
+    const sonarRuns = runs.filter((run) => run.headSha === sha && isSonarCheck(run));
+    if (sonarRuns.length > 0) {
+      const failed = sonarRuns.find(
+        (run) => run.status === "completed" && run.conclusion !== "success"
+      );
+      if (failed !== undefined) {
+        return {
+          ok: false,
+          findings: [`SonarQube check concluded ${failed.conclusion ?? "unknown"}`]
+        };
+      }
+      if (sonarRuns.every((run) => run.status === "completed" && run.conclusion === "success")) {
+        return { ok: true, findings: [] };
+      }
+      lastMessage = `SonarQube check on ${sha} is not complete`;
+    }
+    const elapsed = gateNow() - startInjected;
+    if (elapsed >= timeoutMs) {
+      return {
+        ok: false,
+        findings: [`Timed out waiting for SonarQube check on ${sha}: ${lastMessage}`]
+      };
+    }
+    const remaining = timeoutMs - elapsed;
+    await (options.sleep ?? defaultSleep)(Math.min(pollMs, remaining));
+  }
+}
+
+export function createCrewTeam(): AgentWorkflow {
+  const dispatcher = agent({
+    id: "dispatcher",
+    name: "Dispatcher",
+    instructions:
+      "Split open SonarQube issues into one item per file and rule, keep the queue moving, and hand each item to the investigator.",
+    handoffs: ["investigator"]
+  });
+  const investigator = agent({
+    id: "investigator",
+    name: "Investigator",
+    instructions:
+      "Confirm the SonarQube issue still exists and is fixable before handing the item to the coder.",
+    handoffs: ["coder"]
+  });
+  const coder = agent({
+    id: "coder",
+    name: "Coder",
+    instructions:
+      "Run Tirion as a supervised CLI worker to fix the item in its worktree, then hand it to the gatekeeper.",
+    handoffs: ["gatekeeper"]
+  });
+  const gatekeeper = agent({
+    id: "gatekeeper",
+    name: "Gatekeeper",
+    instructions:
+      "Guard the diff, run tests, push, open a pull request, wait for the SonarQube gate on the head sha, and merge only when it is green.",
+    handoffs: ["dispatcher", "coder", "night-editor"]
+  });
+  const nightEditor = agent({
+    id: "night-editor",
+    name: "Night Editor",
+    instructions: "Write the morning report from the run ledger only.",
+    handoffs: []
+  });
+  return defineTeam({
+    id: CREW_TEAM_ID,
+    name: "Night-shift crew",
+    agents: [dispatcher, investigator, coder, gatekeeper, nightEditor],
+    handoff: "previous"
+  });
+}
+
+let cachedTeam: AgentWorkflow | null = null;
+
+function crewTeam(): AgentWorkflow {
+  cachedTeam ??= createCrewTeam();
+  return cachedTeam;
+}
+
+function stepsForAttempt(attempt: number): StepName[] {
+  return attempt === 1 ? [...STEP_NAMES] : STEP_NAMES.filter((step) => step !== "investigate");
+}
+
+function buildItemWorkflow(
+  ctx: StepContext,
+  byStep: Map<StepName, ToolDefinition>
+): AgentWorkflow {
+  const steps = stepsForAttempt(ctx.attempt);
+  const workflowSteps: OmegaWorkflowStepLike[] = [inputStep("input")];
+  for (const step of steps) {
+    const definition = byStep.get(step);
+    if (definition === undefined) throw new Error(`Missing tool for step ${step}`);
+    workflowSteps.push(toolStep(step, definition));
+  }
+  workflowSteps.push(outputStep("final"));
+  const first = steps[0];
+  if (first === undefined) throw new Error("Item workflow has no steps");
+  const edges = [workflowEdge("input", first)];
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (step === undefined) continue;
+    const next = steps[index + 1];
+    if (next === undefined) {
+      edges.push(workflowEdge(step, "final"));
+    } else {
+      edges.push(
+        workflowEdge(step, next, { condition: { path: "output.content.ok", equals: true } })
+      );
+      edges.push(
+        workflowEdge(step, "final", { condition: { path: "output.content.ok", equals: false } })
+      );
+    }
+  }
+  return defineWorkflow({
+    id: `night-shift-item-${ctx.item.id}-attempt-${ctx.attempt}`,
+    name: `Night-shift item ${ctx.item.id} attempt ${ctx.attempt}`,
+    steps: workflowSteps,
+    edges
+  }).workflow;
+}
+
+function handleWorkflowEvent(
+  ctx: StepContext,
+  event: AgentWorkflowStreamEvent,
+  drain: AbortController
+): void {
+  const nodeId = event.nodeId;
+  if (nodeId === undefined || !isStepName(nodeId)) return;
+  const step = nodeId;
+  const agentName = STEP_AGENTS[step];
+  const now = ctx.now();
+  if (event.kind === "workflow.step.started") {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
+      ctx.deps.ledger.append({
+        ts: now.toISOString(),
+        runId: ctx.runId,
+        itemId: ctx.item.id,
+        attempt: ctx.attempt,
+        agent: agentName,
+        kind: "step.started",
+        step
+      });
+    }
+    return;
+  }
+  if (event.kind === "workflow.step.finished") {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
+      const content = extractToolContent(event.step?.output);
+      const data: Record<string, unknown> = { ...content };
+      if (typeof data.ok !== "boolean") data.ok = event.step?.status === "succeeded";
+      ctx.deps.ledger.append({
+        ts: now.toISOString(),
+        runId: ctx.runId,
+        itemId: ctx.item.id,
+        attempt: ctx.attempt,
+        agent: agentName,
+        kind: "step.finished",
+        step,
+        data
+      });
+      if (data.ok === true && step === "investigate") {
+        logHandoff(ctx.deps, ctx.runId, "investigator", "coder", ctx.item.id, ctx.attempt, {
+          step
+        });
+      }
+      if (data.ok === true && step === "code") {
+        logHandoff(ctx.deps, ctx.runId, "coder", "gatekeeper", ctx.item.id, ctx.attempt, {
+          step
+        });
+      }
+    }
+    if (stopFileExists(ctx.deps.config)) drain.abort();
+    return;
+  }
+  if (event.kind === "workflow.step.failed") {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
+      const message = event.error ?? "step failed";
+      ctx.deps.ledger.append({
+        ts: now.toISOString(),
+        runId: ctx.runId,
+        itemId: ctx.item.id,
+        attempt: ctx.attempt,
+        agent: agentName,
+        kind: "step.finished",
+        step,
+        data: { ok: false, error: message, findings: [message] }
+      });
+    }
+    if (stopFileExists(ctx.deps.config)) drain.abort();
+  }
+}
+
+function buildPrBody(item: Item): string {
+  const lines = [
+    `Night-shift item: \`${item.id}\``,
+    "",
+    `Rule: \`${item.rule}\``,
+    `File: \`${item.file}\``,
+    "",
+    "SonarQube findings:"
+  ];
+  for (const message of item.messages) {
+    lines.push(`- Line ${message.line}: ${message.message}`);
+  }
+  lines.push("", `Night-Shift-Item: ${item.id}`);
+  return lines.join("\n");
+}
+
+async function investigateStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  if (item.file.trim() === "" || !deps.config.rules.allow.includes(item.rule)) {
+    return {
+      ok: false,
+      findings: ["item is not fixable: file or rule is not allowed"],
+      reason: "not fixable"
+    };
+  }
+  const openKeys: string[] = [];
+  let lastError = "";
+  for (const key of item.issueKeys) {
+    try {
+      const issue = await deps.sonar.getIssue(key);
+      const status = issue.status.toUpperCase();
+      if (status === "OPEN" || status === "CONFIRMED" || status === "REOPENED") {
+        openKeys.push(key);
+      }
+    } catch (error) {
+      lastError = errorMessage(error);
+    }
+  }
+  if (openKeys.length === 0) {
+    const reason =
+      lastError !== "" ? `issue no longer exists: ${lastError}` : "issue no longer exists";
+    return { ok: false, findings: [reason], reason };
+  }
+  return { ok: true, issueKeys: openKeys };
+}
+
+async function codeStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item, attempt, findings } = ctx;
+  const workspace = await deps.workspace.prepare(item);
+  ctx.workspace = workspace;
+  const result = await deps.coder.fix({ item, workspace, findings, attempt });
+  const data: StepResult = {
+    ok: result.ok,
+    summary: result.summary,
+    changedFiles: result.changedFiles
+  };
+  if (result.usage !== undefined) data.usage = result.usage;
+  if (!result.ok) {
+    data.findings = [result.summary];
+    data.error = result.summary;
+  }
+  return data;
+}
+
+async function guardStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const workspace = ctx.workspace ?? (await deps.workspace.prepare(item));
+  ctx.workspace = workspace;
+  const diff = await deps.workspace.diff(item);
+  if (diff.trim() === "") {
+    return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
+  }
+  const result = checkDiff(diff, item, deps.config.limits);
+  return {
+    ok: result.ok,
+    findings: result.findings,
+    changedLines: result.changedLines,
+    files: result.files
+  };
+}
+
+async function testStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const workspace = ctx.workspace ?? (await deps.workspace.prepare(item));
+  ctx.workspace = workspace;
+  const findings: string[] = [];
+  const commands: { command: string; exitCode: number; timedOut: boolean }[] = [];
+  const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
+    (command) => command.trim() !== ""
+  );
+  for (const command of commandsToRun) {
+    const result = await deps.workspace.run(item, command, deps.config.limits.itemTimeoutMs);
+    commands.push({ command, exitCode: result.exitCode, timedOut: result.timedOut });
+    if (result.timedOut) {
+      findings.push(`${command} timed out`);
+      break;
+    }
+    if (result.exitCode !== 0) {
+      const detail = tail(
+        result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`,
+        2000
+      );
+      findings.push(`${command} failed (exit ${result.exitCode}): ${detail}`);
+      break;
+    }
+  }
+  return { ok: findings.length === 0, findings, commands };
+}
+
+async function pushStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
+  const result = await deps.workspace.push(item);
+  return {
+    ok: true,
+    branch: result.branch,
+    sha: result.sha,
+    pushed: result.pushed,
+    committed: commit.committed,
+    commitSha: commit.sha
+  };
+}
+
+async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const previous = contentOf(input);
+  const branch =
+    typeof previous.branch === "string" && previous.branch !== ""
+      ? previous.branch
+      : `night-shift/${item.id}`;
+  const base = deps.config.target.branch;
+  let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
+  if (pr === null) {
+    pr = await deps.forge.createPullRequest({
+      branch,
+      base,
+      title: `Fix ${item.rule} in ${item.file}`,
+      body: buildPrBody(item)
+    });
+  }
+  return {
+    ok: true,
+    prNumber: pr.number,
+    prUrl: pr.url,
+    branch: pr.branch,
+    baseBranch: pr.baseBranch,
+    headSha: pr.headSha,
+    state: pr.state,
+    merged: pr.merged
+  };
+}
+
+async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const previous = contentOf(input);
+  const branch =
+    typeof previous.branch === "string" && previous.branch !== ""
+      ? previous.branch
+      : `night-shift/${item.id}`;
+  let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
+  if (pr === null) {
+    const prNumber = typeof previous.prNumber === "number" ? previous.prNumber : undefined;
+    if (prNumber !== undefined) pr = await deps.forge.getPullRequest(prNumber);
+  }
+  if (pr === null) {
+    return { ok: false, findings: ["pull request not found"], error: "pull request not found" };
+  }
+  const gateUrl = `${deps.config.sonar.hostUrl.replace(/\/+$/, "")}/project/issues?id=${encodeURIComponent(deps.config.sonar.projectKey)}`;
+  if (pr.merged) {
+    return {
+      ok: true,
+      merged: true,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      headSha: pr.headSha,
+      gateUrl
+    };
+  }
+  if (pr.state === "closed") {
+    return {
+      ok: false,
+      retryable: false,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      headSha: pr.headSha,
+      gateUrl,
+      findings: ["pull request is closed"],
+      error: "pull request is closed"
+    };
+  }
+  const headSha = pr.headSha;
+  if (headSha.trim() === "") {
+    return {
+      ok: false,
+      retryable: false,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      gateUrl,
+      findings: ["pull request has no head sha"],
+      error: "pull request has no head sha"
+    };
+  }
+  const gate = await waitForGate(ctx, headSha);
+  if (!gate.ok) {
+    return {
+      ok: false,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      headSha,
+      gateUrl,
+      findings: gate.findings,
+      error: gate.findings.join("; ")
+    };
+  }
+  return { ok: true, prNumber: pr.number, prUrl: pr.url, headSha, gateUrl };
+}
+
+async function mergeStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
+  const { deps } = ctx;
+  const previous = contentOf(input);
+  const prNumber = typeof previous.prNumber === "number" ? previous.prNumber : undefined;
+  const headSha = typeof previous.headSha === "string" ? previous.headSha : "";
+  const prUrl = typeof previous.prUrl === "string" ? previous.prUrl : "";
+  const gateUrl = typeof previous.gateUrl === "string" ? previous.gateUrl : undefined;
+  if (previous.merged === true) {
+    return { ok: true, merged: true, prNumber, prUrl, headSha, gateUrl };
+  }
+  if (prNumber === undefined || headSha === "") {
+    return {
+      ok: false,
+      retryable: false,
+      findings: ["gate result is missing pull request or head sha"],
+      error: "gate result is missing pull request or head sha"
+    };
+  }
+  const result = await deps.forge.mergePullRequest(prNumber, headSha);
+  if (!result.merged) {
+    const message = result.message ?? "merge failed";
+    return {
+      ok: false,
+      retryable: false,
+      prNumber,
+      prUrl,
+      headSha,
+      gateUrl,
+      findings: [message],
+      error: message
+    };
+  }
+  return {
+    ok: true,
+    merged: true,
+    prNumber,
+    prUrl,
+    headSha: result.sha ?? headSha,
+    gateUrl,
+    message: result.message
+  };
+}
+
+async function runStep(step: StepName, ctx: StepContext, input: JsonObject): Promise<StepResult> {
+  switch (step) {
+    case "investigate":
+      return investigateStep(ctx);
+    case "code":
+      return codeStep(ctx);
+    case "guard":
+      return guardStep(ctx);
+    case "test":
+      return testStep(ctx);
+    case "push":
+      return pushStep(ctx);
+    case "pr":
+      return prStep(ctx, input);
+    case "gate":
+      return gateStep(ctx, input);
+    case "merge":
+      return mergeStep(ctx, input);
+  }
+}
+
+function createStepTools(ctx: StepContext): {
+  tools: ToolDefinition[];
+  byStep: Map<StepName, ToolDefinition>;
+} {
+  const byStep = new Map<StepName, ToolDefinition>();
+  for (const step of stepsForAttempt(ctx.attempt)) {
+    const definition = tool({
+      name: `night_shift_${step}`,
+      description: `Run the ${step} step for item ${ctx.item.id}.`,
+      execute: async (input) => {
+        const cached = finishedResult(ctx.deps.ledger, ctx.item.id, ctx.attempt, step);
+        if (cached !== null) return cached as unknown as JsonValue;
+        try {
+          const result = await runStep(step, ctx, input);
+          return result as unknown as JsonValue;
+        } catch (error) {
+          const message = errorMessage(error);
+          return { ok: false, findings: [message], error: message } as unknown as JsonValue;
+        }
+      }
+    });
+    byStep.set(step, definition);
+  }
+  return { tools: [...byStep.values()], byStep };
+}
+
+async function runItemWorkflow(ctx: StepContext): Promise<AgentWorkflowRunOutput> {
+  const { tools, byStep } = createStepTools(ctx);
+  const workflow = buildItemWorkflow(ctx, byStep);
+  const registry = new ToolRegistry();
+  for (const definition of tools) registry.register(definition);
+  const runtime = new OmegaRuntime({ tools: registry, providers: new ProviderRegistry() });
+  const checkpointPath = checkpointFileFor(
+    ctx.deps.config,
+    ctx.runId,
+    ctx.item.id,
+    ctx.attempt
+  );
+  const saved = readCheckpoint(checkpointPath);
+  const drain = new AbortController();
+  const onEvent = (event: AgentWorkflowStreamEvent): void => {
+    handleWorkflowEvent(ctx, event, drain);
+  };
+  const onCheckpoint = (
+    checkpoint: AgentWorkflowCheckpoint,
+    context: Readonly<Pick<AgentWorkflowStreamEvent, "workflowId" | "workflowRunId" | "traceId">>
+  ): void => {
+    saveCheckpoint(ctx, checkpointPath, checkpoint, context.workflowRunId);
+  };
+  const runner = new AgentWorkflowRunner({ runtime, onEvent, onCheckpoint, journal: false });
+  const input = { itemId: ctx.item.id, attempt: ctx.attempt, findings: ctx.findings };
+  if (saved !== null) {
+    const savedInput =
+      isRecord(saved.checkpoint.state) && saved.checkpoint.state.input !== undefined
+        ? saved.checkpoint.state.input
+        : input;
+    return runner.resume(
+      workflow,
+      { input: savedInput, drain: drain.signal },
+      { checkpoint: saved.checkpoint }
+    );
+  }
+  return runner.run(workflow, { input, drain: drain.signal });
+}
+
+function lastStepResult(
+  run: AgentWorkflowRunOutput
+): { step: StepName; content: Record<string, unknown> } | null {
+  let last: { step: StepName; content: Record<string, unknown> } | null = null;
+  for (const stepResult of run.steps) {
+    if (!isStepName(stepResult.nodeId)) continue;
+    if (stepResult.status !== "succeeded") continue;
+    last = { step: stepResult.nodeId, content: extractToolContent(stepResult.output) };
+  }
+  return last;
+}
+
+async function cleanupWorkspace(deps: CrewDeps, item: Item): Promise<void> {
+  try {
+    await deps.workspace.cleanup(item);
+  } catch {
+    // Cleanup is best-effort; the branch is kept.
+  }
+}
+
+async function markMerged(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  content: Record<string, unknown>
+): Promise<ItemOutcome> {
+  const now = nowOf(deps)();
+  const data: Record<string, unknown> = {};
+  if (typeof content.prNumber === "number") data.prNumber = content.prNumber;
+  if (typeof content.prUrl === "string") data.prUrl = content.prUrl;
+  if (typeof content.gateUrl === "string") data.gateUrl = content.gateUrl;
+  if (typeof content.headSha === "string") data.sha = content.headSha;
+  deps.ledger.append({
+    ts: now.toISOString(),
+    runId,
+    itemId: item.id,
+    attempt: item.attempts,
+    agent: "gatekeeper",
+    kind: "item.merged",
+    data
+  });
+  updateItem(deps.queue, item.id, { status: "merged", reason: undefined });
+  logHandoff(deps, runId, "gatekeeper", "dispatcher", item.id, item.attempts, {
+    status: "merged"
+  });
+  await cleanupWorkspace(deps, item);
+  return { status: "merged" };
+}
+
+async function markNeedsYou(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  reason: string,
+  agentName: AgentName = "gatekeeper"
+): Promise<ItemOutcome> {
+  const now = nowOf(deps)();
+  deps.ledger.append({
+    ts: now.toISOString(),
+    runId,
+    itemId: item.id,
+    attempt: item.attempts,
+    agent: agentName,
+    kind: "item.needs-you",
+    data: { reason, repro: `node src/cli.ts resume ${runId}` }
+  });
+  updateItem(deps.queue, item.id, { status: "needs-you", reason });
+  logHandoff(deps, runId, agentName, "dispatcher", item.id, item.attempts, {
+    status: "needs-you",
+    reason
+  });
+  await cleanupWorkspace(deps, item);
+  return { status: "needs-you" };
+}
+
+async function reconcileTerminalItem(deps: CrewDeps, item: Item): Promise<ItemOutcome | null> {
+  const terminal = terminalEventFor(deps.ledger, item.id);
+  if (terminal === null) return null;
+  const status = terminal.kind === "item.merged" ? "merged" : "needs-you";
+  const reason = terminal.kind === "item.needs-you" ? stringField(terminal.data, "reason") : undefined;
+  updateItem(deps.queue, item.id, { status, reason });
+  return { status };
+}
+
+function activateItem(deps: CrewDeps, item: Item): Item {
+  if (item.attempts < 1) {
+    return (
+      updateItem(deps.queue, item.id, { status: "active", attempts: 1 }) ?? {
+        ...item,
+        status: "active",
+        attempts: 1
+      }
+    );
+  }
+  if (item.status !== "active") {
+    return updateItem(deps.queue, item.id, { status: "active" }) ?? { ...item, status: "active" };
+  }
+  return item;
+}
+
+type StepOutcome =
+  | { kind: "done"; outcome: ItemOutcome }
+  | { kind: "retry"; item: Item };
+
+async function handleStepOutcome(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  step: StepName,
+  content: Record<string, unknown>
+): Promise<StepOutcome> {
+  if (content.ok === true) {
+    if (step === "merge") {
+      return { kind: "done", outcome: await markMerged(deps, runId, item, content) };
+    }
+    return {
+      kind: "done",
+      outcome: await markNeedsYou(deps, runId, item, `workflow ended after ${step} without merging`)
+    };
+  }
+  if (step === "investigate") {
+    const reason = stringField(content, "reason") ?? firstFinding(content) ?? "issue is not fixable";
+    return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, "investigator") };
+  }
+  if (step === "guard" && content.noDiff === true) {
+    return { kind: "done", outcome: await markNeedsYou(deps, runId, item, "no diff produced") };
+  }
+  const retryable =
+    content.retryable !== false &&
+    (step === "code" || step === "guard" || step === "test" || step === "gate");
+  const failureFindings = stringArrayField(content, "findings");
+  const reason =
+    failureFindings.length > 0
+      ? failureFindings.join("; ")
+      : stringField(content, "error") ?? `${step} failed`;
+  if (retryable && item.attempts <= deps.config.limits.retries) {
+    const nextAttempt = item.attempts + 1;
+    const updated = updateItem(deps.queue, item.id, {
+      status: "active",
+      attempts: nextAttempt,
+      reason: undefined
+    });
+    const nextItem = updated ?? {
+      ...item,
+      status: "active",
+      attempts: nextAttempt,
+      reason: undefined
+    };
+    logHandoff(deps, runId, "gatekeeper", "coder", nextItem.id, nextAttempt, {
+      findings: failureFindings.length > 0 ? failureFindings : [reason]
+    });
+    return { kind: "retry", item: nextItem };
+  }
+  const failureAgent: AgentName = step === "code" ? "coder" : "gatekeeper";
+  return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, failureAgent) };
+}
+
+async function processItem(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  options: CrewOptions
+): Promise<ItemOutcome> {
+  const terminal = await reconcileTerminalItem(deps, item);
+  if (terminal !== null) return terminal;
+  let current = activateItem(deps, item);
+  logHandoff(deps, runId, "dispatcher", "investigator", current.id, current.attempts, {
+    rule: current.rule,
+    file: current.file
+  });
+  while (true) {
+    const attempt = current.attempts;
+    const findings = attempt > 1 ? findingsForAttempt(deps.ledger, current.id, attempt) : [];
+    const ctx: StepContext = {
+      deps,
+      runId,
+      item: current,
+      attempt,
+      findings,
+      options,
+      now: () => nowOf(deps)()
+    };
+    let runResult: AgentWorkflowRunOutput;
+    try {
+      runResult = await runItemWorkflow(ctx);
+    } catch (error) {
+      return markNeedsYou(deps, runId, current, `workflow failed: ${errorMessage(error)}`);
+    }
+    if (runResult.status === "waiting") return { status: "stopped" };
+    if (runResult.status === "failed") {
+      return markNeedsYou(
+        deps,
+        runId,
+        current,
+        `workflow failed: ${runResult.statusReason ?? "unknown error"}`
+      );
+    }
+    const last = lastStepResult(runResult);
+    if (last === null) {
+      return markNeedsYou(deps, runId, current, "workflow produced no step result");
+    }
+    const outcome = await handleStepOutcome(deps, runId, current, last.step, last.content);
+    if (outcome.kind === "done") return outcome.outcome;
+    current = outcome.item;
+  }
+}
+
+interface LoopResult {
+  stopped: boolean;
+  stopReason?: string;
+  maxItemsReached: boolean;
+}
+
+async function runLoop(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  nightEnd: number,
+  nightNow: () => number
+): Promise<LoopResult> {
+  let stopped = false;
+  let stopReason: string | undefined;
+  let maxItemsReached = false;
+  while (true) {
+    if (stopFileExists(deps.config)) {
+      stopped = true;
+      stopReason = "STOP file found";
+      break;
+    }
+    if (nightNow() >= nightEnd) break;
+    const processed = countTerminalItems(deps.ledger);
+    if (options.maxItems !== undefined && processed >= options.maxItems) {
+      stopped = true;
+      maxItemsReached = true;
+      break;
+    }
+    const item = claimNext(deps.queue);
+    if (item === null) {
+      const added = await refreshQueueFromSonar(deps, runId);
+      if (added > 0) continue;
+      const remaining = nightEnd - nightNow();
+      if (remaining <= 0) break;
+      const waitMs = Math.min(options.sonarPollMs ?? 60_000, remaining);
+      await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
+      continue;
+    }
+    const outcome = await processItem(deps, runId, item, options);
+    if (outcome.status === "stopped") {
+      stopped = true;
+      stopReason = "STOP file found";
+      break;
+    }
+  }
+  return { stopped, stopReason, maxItemsReached };
+}
+
+function isInterrupted(events: LedgerEvent[]): boolean {
+  const hasStarted = events.some((event) => event.kind === "crew.started");
+  const lastCrew = [...events]
+    .reverse()
+    .find(
+      (event) =>
+        event.kind === "crew.started" ||
+        event.kind === "crew.resumed" ||
+        event.kind === "crew.stopped"
+    );
+  return hasStarted && lastCrew !== undefined && lastCrew.kind !== "crew.stopped";
+}
+
+async function logCrewStart(
+  deps: CrewDeps,
+  runId: string,
+  team: AgentWorkflow,
+  shouldResume: boolean,
+  now: () => Date
+): Promise<void> {
+  if (shouldResume) {
+    deps.ledger.append({
+      ts: now().toISOString(),
+      runId,
+      agent: "dispatcher",
+      kind: "crew.resumed"
+    });
+    return;
+  }
+  const sonarCount = await safeSonarCount(deps);
+  const data: Record<string, unknown> = { team: team.id };
+  if (sonarCount !== undefined) {
+    data.sonarBefore = sonarCount;
+    data.sonarIssues = sonarCount;
+  }
+  deps.ledger.append({
+    ts: now().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "crew.started",
+    data
+  });
+}
+
+async function logCrewError(
+  deps: CrewDeps,
+  runId: string,
+  error: unknown,
+  now: () => Date
+): Promise<void> {
+  const message = errorMessage(error);
+  const sonarAfter = await safeSonarCount(deps);
+  const data: Record<string, unknown> = { error: message };
+  if (sonarAfter !== undefined) {
+    data.sonarAfter = sonarAfter;
+    data.sonarIssues = sonarAfter;
+  }
+  deps.ledger.append({
+    ts: now().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "crew.stopped",
+    data
+  });
+}
+
+async function finishRun(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  loop: LoopResult,
+  now: () => Date
+): Promise<CrewResult> {
+  const sonarAfter = await safeSonarCount(deps);
+  const data: Record<string, unknown> = {};
+  if (sonarAfter !== undefined) {
+    data.sonarAfter = sonarAfter;
+    data.sonarIssues = sonarAfter;
+  }
+  if (loop.stopReason !== undefined) data.reason = loop.stopReason;
+  if (loop.maxItemsReached) data.maxItems = options.maxItems;
+  deps.ledger.append({
+    ts: now().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "crew.stopped",
+    data
+  });
+  const merged = mergedIds(deps.ledger);
+  const needsYou = needsYouIds(deps.ledger);
+  logHandoff(deps, runId, "dispatcher", "night-editor", undefined, undefined, {
+    merged: merged.length,
+    needsYou: needsYou.length
+  });
+  writeReportIfPossible(deps.config, runId);
+  return { runId, merged, needsYou, stopped: loop.stopped };
+}
+
+async function runNight(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  team: AgentWorkflow,
+  resume: boolean
+): Promise<CrewResult> {
+  const now = nowOf(deps);
+  try {
+    await prepareTarget(deps);
+  } catch (error) {
+    const message = errorMessage(error);
+    deps.ledger.append({
+      ts: now().toISOString(),
+      runId,
+      agent: "dispatcher",
+      kind: "crew.stopped",
+      data: { error: message }
+    });
+    throw error;
+  }
+  const shouldResume = resume || isInterrupted(deps.ledger.read());
+  const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
+  const nightEnd = startedAt.getTime() + deps.config.limits.nightHours * 3_600_000;
+  const realStart = Date.now();
+  const injectedStart = now().getTime();
+  const nightNow = (): number =>
+    Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
+  await logCrewStart(deps, runId, team, shouldResume, now);
+  await refreshQueueFromSonar(deps, runId);
+  let loop: LoopResult;
+  try {
+    loop = await runLoop(deps, runId, options, nightEnd, nightNow);
+  } catch (error) {
+    await logCrewError(deps, runId, error, now);
+    throw error;
+  }
+  return finishRun(deps, runId, options, loop, now);
+}
+
+/** Create the night-shift crew backed by the given ports. */
+export function createCrew(deps: CrewDeps, options: CrewOptions = {}): Crew {
+  const team = crewTeam();
+  return {
+    run: (runId) => runNight(deps, runId, options, team, false),
+    resume: (runId) => runNight(deps, runId, options, team, true)
+  };
+}

@@ -1,0 +1,692 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadConfig } from "../src/config.ts";
+import { createCrew } from "../src/crew.ts";
+import { openLedger } from "../src/ledger.ts";
+import { issuesToItems, openQueue } from "../src/queue.ts";
+import { appendLine, readJson, writeJsonAtomic } from "../src/store.ts";
+import type {
+  CheckRun,
+  CoderPort,
+  CoderResult,
+  CommandResult,
+  CommitResult,
+  Config,
+  CreatePullRequestInput,
+  CrewDeps,
+  ForgePort,
+  Item,
+  MergeResult,
+  PullRequest,
+  PushResult,
+  RepoInfo,
+  SonarIssue,
+  SonarPort,
+  Workspace,
+  WorkspacePort
+} from "../src/types.ts";
+
+const STEP_DELAY_MS = 40;
+const CHILD_TIMEOUT_MS = 30_000;
+const RUN_ID = "plug-run";
+
+const FIXTURE_ISSUES: SonarIssue[] = [
+  {
+    key: "k1",
+    rule: "javascript:S7773",
+    file: "src/lib/a.js",
+    line: 1,
+    message: "use Number",
+    status: "OPEN"
+  },
+  {
+    key: "k2",
+    rule: "javascript:S6861",
+    file: "src/lib/b.js",
+    line: 2,
+    message: "use const",
+    status: "OPEN"
+  }
+];
+
+interface FakePr {
+  number: number;
+  url: string;
+  branch: string;
+  baseBranch: string;
+  headSha: string;
+  state: "open" | "closed";
+  merged: boolean;
+}
+
+interface LedgerLine {
+  kind: string;
+  itemId?: string;
+  attempt?: number;
+  step?: string;
+  ts?: string;
+}
+
+interface ChildArgs {
+  workdir: string;
+  runId: string;
+  mode: "run" | "resume";
+  seed: number;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+function fixtureConfig(): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: {
+      hostUrl: "https://sonarcloud.io",
+      organization: "rajj28",
+      projectKey: "rajj28_express"
+    },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: {
+      allow: ["javascript:S7773", "javascript:S6861"],
+      include: ["src/lib/"],
+      exclude: []
+    },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 1 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: {
+            currency: "INR",
+            inputPerMillion: 14,
+            cachedInputPerMillion: 0.25,
+            outputPerMillion: 55
+          }
+        }
+      }
+    },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees", targetDir: "repo" }
+  };
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function setupFixtureRepo(workdir: string): void {
+  const repo = join(workdir, "repo");
+  mkdirSync(join(repo, "src", "lib"), { recursive: true });
+  writeFileSync(join(repo, "src", "lib", "a.js"), "const value = 1;\n");
+  writeFileSync(join(repo, "src", "lib", "b.js"), "const value = 1;\n");
+  git(repo, ["init", "-q", "-b", "master"]);
+  git(repo, ["config", "user.name", "Plug Test"]);
+  git(repo, ["config", "user.email", "plug@example.invalid"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "fixture"]);
+  git(repo, ["remote", "add", "origin", "https://github.com/rajj28/express.git"]);
+}
+
+function diffFor(file: string): string {
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    "@@ -1,1 +1,1 @@",
+    "-const value = 1;",
+    "+const value = 2;"
+  ].join("\n") + "\n";
+}
+
+function readPrs(workdir: string): FakePr[] {
+  return readJson<FakePr[]>(join(workdir, "prs.json")) ?? [];
+}
+
+function writePrs(workdir: string, prs: FakePr[]): void {
+  writeJsonAtomic(join(workdir, "prs.json"), prs);
+}
+
+function readPushes(workdir: string): Record<string, string> {
+  return readJson<Record<string, string>>(join(workdir, "pushes.json")) ?? {};
+}
+
+function readCommits(workdir: string): Record<string, string> {
+  return readJson<Record<string, string>>(join(workdir, "commits.json")) ?? {};
+}
+
+function recordEffect(workdir: string, effect: Record<string, unknown>): void {
+  appendLine(
+    join(workdir, "effects.jsonl"),
+    JSON.stringify({ ts: new Date().toISOString(), ...effect })
+  );
+}
+
+function createFakeSonar(workdir: string): SonarPort {
+  const issues = readJson<SonarIssue[]>(join(workdir, "sonar-issues.json")) ?? [];
+  return {
+    async listIssues(): Promise<SonarIssue[]> {
+      return issues.map((issue) => ({ ...issue }));
+    },
+    async getIssue(key: string): Promise<SonarIssue> {
+      await delay(STEP_DELAY_MS);
+      const issue = issues.find((entry) => entry.key === key);
+      if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
+      return { ...issue };
+    }
+  };
+}
+
+function createFakeForge(workdir: string): ForgePort {
+  return {
+    async getRepo(): Promise<RepoInfo> {
+      return {
+        owner: "rajj28",
+        name: "express",
+        fork: true,
+        parent: { owner: "expressjs", name: "express" },
+        defaultBranch: "master"
+      };
+    },
+    async findPullRequest(branch: string): Promise<PullRequest | null> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const matches = prs.filter((pr) => pr.branch === branch);
+      const chosen = matches.find((pr) => pr.state === "open") ?? matches[0];
+      return chosen === undefined ? null : { ...chosen };
+    },
+    async createPullRequest(input: CreatePullRequestInput): Promise<PullRequest> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const existing = prs.find((pr) => pr.branch === input.branch);
+      if (existing !== undefined) return { ...existing };
+      const pushes = readPushes(workdir);
+      const headSha = pushes[input.branch] ?? `sha-${input.branch}`;
+      const number = prs.reduce((max, pr) => Math.max(max, pr.number), 0) + 1;
+      const pr: FakePr = {
+        number,
+        url: `https://github.com/rajj28/express/pull/${number}`,
+        branch: input.branch,
+        baseBranch: input.base,
+        headSha,
+        state: "open",
+        merged: false
+      };
+      writePrs(workdir, [...prs, pr]);
+      recordEffect(workdir, { kind: "pr.created", branch: input.branch, number });
+      return { ...pr };
+    },
+    async getPullRequest(number: number): Promise<PullRequest> {
+      await delay(STEP_DELAY_MS);
+      const pr = readPrs(workdir).find((entry) => entry.number === number);
+      if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+      return { ...pr };
+    },
+    async listCheckRuns(sha: string): Promise<CheckRun[]> {
+      await delay(STEP_DELAY_MS);
+      return [
+        {
+          id: 1,
+          name: "SonarQube Cloud",
+          status: "completed",
+          conclusion: "success",
+          headSha: sha,
+          appSlug: "sonarqubecloud"
+        }
+      ];
+    },
+    async mergePullRequest(number: number, sha: string): Promise<MergeResult> {
+      await delay(STEP_DELAY_MS);
+      const prs = readPrs(workdir);
+      const index = prs.findIndex((entry) => entry.number === number);
+      const pr = prs[index];
+      if (pr === undefined) return { merged: false, message: "pull request not found" };
+      if (pr.merged) return { merged: true, sha: pr.headSha, message: "already merged" };
+      if (pr.headSha !== sha) {
+        return { merged: false, message: `head ${pr.headSha} does not match ${sha}` };
+      }
+      prs[index] = { ...pr, merged: true, state: "closed" };
+      writePrs(workdir, prs);
+      recordEffect(workdir, { kind: "pr.merged", branch: pr.branch, number });
+      return { merged: true, sha: pr.headSha, message: "merged" };
+    }
+  };
+}
+
+function createFakeWorkspace(workdir: string): WorkspacePort {
+  const repoDir = join(workdir, "repo");
+  return {
+    async prepare(item: Item): Promise<Workspace> {
+      await delay(STEP_DELAY_MS);
+      return {
+        itemId: item.id,
+        branch: `night-shift/${item.id}`,
+        path: join(repoDir, ".worktrees", item.id),
+        baseBranch: "master"
+      };
+    },
+    async diff(item: Item): Promise<string> {
+      await delay(STEP_DELAY_MS);
+      return diffFor(item.file);
+    },
+    async run(item: Item, command: string, _timeoutMs: number): Promise<CommandResult> {
+      await delay(STEP_DELAY_MS);
+      recordEffect(workdir, { kind: "workspace.run", itemId: item.id, command });
+      return { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    },
+    async commit(item: Item, _message: string): Promise<CommitResult> {
+      await delay(STEP_DELAY_MS);
+      const commits = readCommits(workdir);
+      const existing = commits[item.id];
+      if (existing !== undefined) return { sha: existing, committed: false };
+      const sha = `sha-${item.id}`;
+      writeJsonAtomic(join(workdir, "commits.json"), { ...commits, [item.id]: sha });
+      recordEffect(workdir, { kind: "workspace.commit", itemId: item.id, sha });
+      return { sha, committed: true };
+    },
+    async push(item: Item): Promise<PushResult> {
+      await delay(STEP_DELAY_MS);
+      const branch = `night-shift/${item.id}`;
+      const pushes = readPushes(workdir);
+      const existing = pushes[branch];
+      if (existing !== undefined) return { branch, sha: existing, pushed: false };
+      const sha = `sha-${item.id}`;
+      writeJsonAtomic(join(workdir, "pushes.json"), { ...pushes, [branch]: sha });
+      recordEffect(workdir, { kind: "workspace.push", itemId: item.id, branch, sha });
+      return { branch, sha, pushed: true };
+    },
+    async cleanup(item: Item): Promise<void> {
+      await delay(STEP_DELAY_MS);
+      recordEffect(workdir, { kind: "workspace.cleanup", itemId: item.id });
+    }
+  };
+}
+
+function createFakeCoder(workdir: string): CoderPort {
+  return {
+    async fix(request): Promise<CoderResult> {
+      await delay(STEP_DELAY_MS);
+      const dir = join(workdir, "coder");
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, `${request.item.id}-attempt-${request.attempt}.json`);
+      const existing = readJson<CoderResult>(path);
+      if (existing !== null) return existing;
+      const result: CoderResult = {
+        ok: true,
+        summary: `fixed ${request.item.file}`,
+        changedFiles: [request.item.file],
+        usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+      };
+      writeJsonAtomic(path, result);
+      recordEffect(workdir, {
+        kind: "coder.fix",
+        itemId: request.item.id,
+        attempt: request.attempt
+      });
+      return result;
+    }
+  };
+}
+
+async function childMain(args: ChildArgs): Promise<number> {
+  const config = loadConfig(join(args.workdir, "config.json"));
+  const runDir = join(args.workdir, "runs", args.runId);
+  const ledger = openLedger(runDir);
+  const queue = openQueue(join(args.workdir, "state"));
+  const deps: CrewDeps = {
+    config,
+    ledger,
+    queue,
+    sonar: createFakeSonar(args.workdir),
+    forge: createFakeForge(args.workdir),
+    workspace: createFakeWorkspace(args.workdir),
+    coder: createFakeCoder(args.workdir)
+  };
+  const crew = createCrew(deps, {
+    maxItems: FIXTURE_ISSUES.length,
+    sonarPollMs: 10,
+    gateTimeoutMs: 1000,
+    gatePollMs: 10
+  });
+  const result = args.mode === "resume" ? await crew.resume(args.runId) : await crew.run(args.runId);
+  console.log(JSON.stringify(result));
+  return 0;
+}
+
+function parseChildArgs(argv: string[]): ChildArgs | null {
+  if (!argv.includes("--child")) return null;
+  let workdir = "";
+  let runId = RUN_ID;
+  let mode: "run" | "resume" = "run";
+  let seed = 1;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--child") {
+      workdir = argv[index + 1] ?? "";
+      index += 1;
+    } else if (arg === "--run-id") {
+      runId = argv[index + 1] ?? runId;
+      index += 1;
+    } else if (arg === "--mode") {
+      mode = argv[index + 1] === "resume" ? "resume" : "run";
+      index += 1;
+    } else if (arg === "--seed") {
+      seed = Number(argv[index + 1] ?? "1");
+      index += 1;
+    }
+  }
+  if (workdir === "") throw new Error("--child requires a workdir");
+  return { workdir, runId, mode, seed };
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pickKillOrdinals(seed: number): number[] {
+  const random = mulberry32(seed);
+  const pool = Array.from({ length: 14 }, (_, index) => index + 1);
+  const picked: number[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const position = Math.floor(random() * pool.length);
+    const [value] = pool.splice(position, 1);
+    if (value !== undefined) picked.push(value);
+  }
+  return picked.sort((a, b) => a - b);
+}
+
+function readLedgerEvents(ledgerPath: string): LedgerLine[] {
+  if (!existsSync(ledgerPath)) return [];
+  const lines = readFileSync(ledgerPath, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+  const events: LedgerLine[] = [];
+  for (const line of lines) {
+    try {
+      events.push(JSON.parse(line) as LedgerLine);
+    } catch {
+      // A crash can leave a partial final line.
+    }
+  }
+  return events;
+}
+
+function readJsonLines(path: string): Record<string, unknown>[] {
+  if (!existsSync(path)) return [];
+  const lines = readFileSync(path, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+  const result: Record<string, unknown>[] = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        result.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore a partial line.
+    }
+  }
+  return result;
+}
+
+function spawnChild(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number
+): { child: ReturnType<typeof spawn>; stdout: () => string; stderr: () => string; exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> } {
+  const child = spawn(
+    process.execPath,
+    [
+      fileURLToPath(import.meta.url),
+      "--child",
+      workdir,
+      "--run-id",
+      runId,
+      "--mode",
+      mode,
+      "--seed",
+      String(seed)
+    ],
+    {
+      cwd: workdir,
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      stdio: ["ignore", "pipe", "pipe"]
+    }
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk) => {
+    stdout += String(chunk);
+  });
+  child.stderr?.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolveExit) => {
+      child.once("exit", (code, signal) => resolveExit({ code, signal }));
+    }
+  );
+  return { child, stdout: () => stdout, stderr: () => stderr, exited };
+}
+
+async function runChildUntilKill(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number,
+  targetOrdinal: number,
+  killNumber: number
+): Promise<string> {
+  const ledgerPath = join(workdir, "runs", runId, "ledger.jsonl");
+  const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed);
+  let killed = false;
+  let killPoint = "";
+  const deadline = Date.now() + CHILD_TIMEOUT_MS;
+  while (!killed) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      await exited;
+      throw new Error(`Child timed out before kill ${killNumber}`);
+    }
+    const events = readLedgerEvents(ledgerPath);
+    const started = events.filter((event) => event.kind === "step.started");
+    if (started.length >= targetOrdinal) {
+      const latest = started[started.length - 1];
+      if (latest !== undefined) {
+        const finished = events.some(
+          (event) =>
+            event.kind === "step.finished" &&
+            event.itemId === latest.itemId &&
+            event.attempt === latest.attempt &&
+            event.step === latest.step
+        );
+        if (!finished) {
+          killPoint = `item=${latest.itemId ?? "?"} attempt=${latest.attempt ?? "?"} step=${latest.step ?? "?"} (step.started #${started.length})`;
+          child.kill("SIGKILL");
+          killed = true;
+          break;
+        }
+      }
+    }
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(2);
+  }
+  const result = await exited;
+  if (!killed) {
+    throw new Error(
+      `Child exited before kill ${killNumber} (code ${result.code}, signal ${result.signal}). stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+  return killPoint;
+}
+
+async function runChildToCompletion(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number
+): Promise<void> {
+  const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed);
+  const timer = setTimeout(() => child.kill("SIGKILL"), CHILD_TIMEOUT_MS);
+  const result = await exited;
+  clearTimeout(timer);
+  if (result.code !== 0) {
+    throw new Error(
+      `Final child exited with code ${result.code} signal ${result.signal}. stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+}
+
+function checkResults(
+  workdir: string,
+  runId: string,
+  config: Config
+): { repeated: number; duplicatePrs: number; lost: string[]; details: string[] } {
+  const ledgerPath = join(workdir, "runs", runId, "ledger.jsonl");
+  const events = readLedgerEvents(ledgerPath);
+  const counts = new Map<string, number>();
+  for (const event of events) {
+    if (event.kind !== "step.finished") continue;
+    if (event.itemId === undefined || event.attempt === undefined || event.step === undefined) continue;
+    const key = `${event.itemId}\u0000${event.attempt}\u0000${event.step}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let repeated = 0;
+  const details: string[] = [];
+  for (const [key, count] of counts) {
+    if (count > 1) {
+      repeated += count - 1;
+      details.push(`repeated step: ${key.replace(/\u0000/g, " ")} x${count}`);
+    }
+  }
+  const effects = readJsonLines(join(workdir, "effects.jsonl"));
+  const prCounts = new Map<string, number>();
+  for (const effect of effects) {
+    if (effect.kind === "pr.created" && typeof effect.branch === "string") {
+      prCounts.set(effect.branch, (prCounts.get(effect.branch) ?? 0) + 1);
+    }
+  }
+  let duplicatePrs = 0;
+  for (const [branch, count] of prCounts) {
+    if (count > 1) {
+      duplicatePrs += count - 1;
+      details.push(`duplicate PR creation: ${branch} x${count}`);
+    }
+  }
+  const expected = issuesToItems(FIXTURE_ISSUES, config).map((item) => item.id);
+  const terminal = new Set<string>();
+  for (const event of events) {
+    if (
+      (event.kind === "item.merged" || event.kind === "item.needs-you") &&
+      event.itemId !== undefined
+    ) {
+      terminal.add(event.itemId);
+    }
+  }
+  const queue = openQueue(join(workdir, "state"));
+  const queueItems = queue.list();
+  const lost: string[] = [];
+  for (const id of expected) {
+    const queueItem = queueItems.find((item) => item.id === id);
+    if (
+      !terminal.has(id) ||
+      queueItem === undefined ||
+      (queueItem.status !== "merged" && queueItem.status !== "needs-you")
+    ) {
+      lost.push(id);
+    }
+  }
+  return { repeated, duplicatePrs, lost, details };
+}
+
+async function parentMain(seed: number): Promise<number> {
+  const workdir = mkdtempSync(join(tmpdir(), "night-shift-plug-"));
+  const config = fixtureConfig();
+  setupFixtureRepo(workdir);
+  writeFileSync(join(workdir, "config.json"), JSON.stringify(config, null, 2));
+  writeFileSync(join(workdir, "sonar-issues.json"), JSON.stringify(FIXTURE_ISSUES, null, 2));
+  const ordinals = pickKillOrdinals(seed);
+  console.log(`seed: ${seed}`);
+  console.log(`kill ordinals: ${ordinals.join(", ")}`);
+  let mode: "run" | "resume" = "run";
+  for (let index = 0; index < ordinals.length; index += 1) {
+    const ordinal = ordinals[index];
+    if (ordinal === undefined) continue;
+    const killPoint = await runChildUntilKill(workdir, RUN_ID, mode, seed, ordinal, index + 1);
+    console.log(`kill ${index + 1}: ${killPoint}`);
+    mode = "resume";
+  }
+  await runChildToCompletion(workdir, RUN_ID, mode, seed);
+  const result = checkResults(workdir, RUN_ID, config);
+  const excludePath = join(workdir, "repo", ".git", "info", "exclude");
+  const exclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  const excludeOk = exclude
+    .split("\n")
+    .some((line) => line.trim() === ".worktrees/" || line.trim() === ".worktrees");
+  console.log(`work repeated: ${result.repeated}`);
+  console.log(`items lost: ${result.lost.length}`);
+  console.log(`duplicate PRs: ${result.duplicatePrs}`);
+  console.log(`worktrees excluded: ${excludeOk}`);
+  for (const detail of result.details) console.log(`  ${detail}`);
+  const failed =
+    result.repeated > 0 || result.lost.length > 0 || result.duplicatePrs > 0 || !excludeOk;
+  if (failed) {
+    console.log(`workdir kept at ${workdir}`);
+    return 1;
+  }
+  rmSync(workdir, { recursive: true, force: true });
+  return 0;
+}
+
+async function main(argv: string[]): Promise<number> {
+  const child = parseChildArgs(argv);
+  if (child !== null) {
+    try {
+      return await childMain(child);
+    } catch (error) {
+      console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+      return 1;
+    }
+  }
+  let seed = 1;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--seed") {
+      seed = Number(argv[index + 1] ?? "1");
+      index += 1;
+    } else if (arg?.startsWith("--seed=")) {
+      seed = Number(arg.slice("--seed=".length));
+    }
+  }
+  if (!Number.isFinite(seed)) {
+    console.error("--seed must be a number");
+    return 1;
+  }
+  try {
+    return await parentMain(seed);
+  } catch (error) {
+    console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    return 1;
+  }
+}
+
+const entry = process.argv[1];
+if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}
