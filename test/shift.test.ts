@@ -572,10 +572,10 @@ describe("runShift", () => {
     expect(existsSync(join(shiftDir, "LOG.md"))).toBe(true);
     const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
     expect(morning).toContain("# Morning report — shift-test");
-    expect(morning).toContain("Merged: 4.");
-    expect(morning).toContain("Needs you: 0.");
-    expect(morning).toContain("## moment");
-    expect(morning).toContain("## knex");
+    expect(morning).toContain("- Merged: 4");
+    expect(morning).toContain("- Needs you: 0");
+    expect(morning).toContain("### moment");
+    expect(morning).toContain("### knex");
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("shift started");
     expect(log).toContain("started target moment");
@@ -798,8 +798,8 @@ describe("runShift", () => {
     expect(events.some((event) => event.kind === "shift.finished")).toBe(true);
 
     const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
-    expect(morning).toContain("What went wrong: 2 failures.");
-    expect(morning).toContain("`moment` attempt not recorded step `target.failed`");
+    expect(morning).toContain("- What went wrong: 2 failures");
+    expect(morning).toContain("- **moment** stopped with an error:");
     expect(morning).not.toContain(token);
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("target moment failed:");
@@ -879,8 +879,7 @@ describe("runShift", () => {
     expect(events.some((event) => event.kind === "target.retry.started" && event.target === "moment")).toBe(true);
     expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
     const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
-    expect(morning).toContain("`moment` attempt not recorded step `target.failed`: temporary failure");
-    expect(morning).toContain("- Tried again: finished (merged 2, needs you 0)");
+    expect(morning).toContain("- **moment** stopped with an error: temporary failure. The crew tried again: merged 2, needs you 0.");
   });
 
   it("does not retry a failed target when less than 20 minutes are left", async () => {

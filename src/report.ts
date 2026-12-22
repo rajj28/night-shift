@@ -1,494 +1,51 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
-import { collectBugsProven, renderBugsProven } from "./proof.ts";
+import { collectBugsProven } from "./proof.ts";
+import {
+  NOT_RECORDED,
+  buildMorningReport,
+  buildStoryFromContext,
+  cleanTranscript,
+  combineStoryContexts,
+  computeHours,
+  computeRunningHours,
+  countCrashes,
+  eventData,
+  extractFailures,
+  extractMerged,
+  extractNeedsYou,
+  extractRepeated,
+  extractSonar,
+  firstNumber,
+  firstString,
+  formatCost,
+  formatCount,
+  formatHours,
+  formatTokens,
+  isRecord,
+  noWorkStory,
+  renderBugsProvenSection,
+  renderCrashLine,
+  renderFailureEntries,
+  renderLessonEntriesFor,
+  renderMergedEntriesFor,
+  renderNeedsHumanEntries,
+  renderServiceWaitLines,
+  renderSonarSection,
+  resolveRunId,
+  shortenDetail,
+  storyContext,
+  sumUsage
+} from "./story.ts";
+import type { RepeatedWork, StoryContext } from "./story.ts";
 import type { LedgerEvent } from "./types.ts";
-
-const NOT_RECORDED = "not recorded";
-
-interface MergedItem {
-  itemId: string;
-  prNumber: number | null;
-  prUrl: string | null;
-  gateUrl: string | null;
-}
-
-interface NeedsYouItem {
-  itemId: string;
-  reason: string;
-  repro: string;
-  links?: string[];
-}
-
-interface Failure {
-  itemId: string;
-  attempt: number | null;
-  step: string;
-  detail: string;
-}
-
-interface RepeatedWork {
-  itemId: string;
-  attempt: number;
-  step: string;
-  count: number;
-}
-
-interface UsageTotals {
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  costInr: number | null;
-}
-
-interface SonarCounts {
-  before: number | null;
-  after: number | null;
-  beforeAll: number | null;
-  afterAll: number | null;
-  closedByMergedFixes: number | null;
-  sources: string | null;
-}
-
-interface ServiceWait {
-  service: string;
-  count: number;
-  totalMs: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function firstString(data: Record<string, unknown>, keys: string[]): string | null {
-  for (const key of keys) {
-    const value = data[key];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
-  }
-  return null;
-}
-
-function firstNumber(data: Record<string, unknown>, keys: string[]): number | null {
-  for (const key of keys) {
-    const value = data[key];
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-  }
-  return null;
-}
-
-function eventData(event: { data?: unknown }): Record<string, unknown> {
-  return isRecord(event.data) ? event.data : {};
-}
-
-function extractMerged(events: LedgerEvent[]): MergedItem[] {
-  const merged = new Map<string, MergedItem>();
-  for (const event of events) {
-    if (event.kind !== "item.merged") continue;
-    const data = eventData(event);
-    const pr = isRecord(data.pr) ? data.pr : {};
-    const gate = isRecord(data.gate) ? data.gate : {};
-    const itemId = event.itemId ?? "unknown";
-    merged.set(itemId, {
-      itemId,
-      prNumber: firstNumber(data, ["prNumber", "number"]) ?? firstNumber(pr, ["number"]),
-      prUrl: firstString(data, ["prUrl", "pullRequestUrl"]) ?? firstString(pr, ["url"]),
-      gateUrl: firstString(data, ["gateUrl", "gateLink", "checkUrl"]) ?? firstString(gate, ["url"])
-    });
-  }
-  return [...merged.values()];
-}
-
-function extractNeedsYou(events: LedgerEvent[], runId: string): NeedsYouItem[] {
-  const needsYou = new Map<string, NeedsYouItem>();
-  for (const event of events) {
-    if (event.kind !== "item.needs-you") continue;
-    const data = eventData(event);
-    const itemId = event.itemId ?? "unknown";
-    const reason = firstString(data, ["reason", "message"]) ?? NOT_RECORDED;
-    const rawRepro = firstString(data, ["repro", "reproCommand", "command"]);
-    const repro = rawRepro === null ? `node src/cli.ts resume ${runId}` : rawRepro.replace(/\s+/g, " ").trim();
-    needsYou.set(itemId, { itemId, reason, repro });
-  }
-  return [...needsYou.values()];
-}
-
-function extractFailures(events: LedgerEvent[]): Failure[] {
-  const failures: Failure[] = [];
-  for (const event of events) {
-    const data = eventData(event);
-    if (event.kind === "step.finished") {
-      const error = firstString(data, ["error", "reason"]);
-      const findings = Array.isArray(data.findings)
-        ? data.findings.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
-        : [];
-      const failed = data.ok === false || error !== null || findings.length > 0;
-      if (!failed) continue;
-      const detail = error ?? (findings.length > 0 ? findings.join("; ") : "step failed");
-      failures.push({
-        itemId: event.itemId ?? "unknown",
-        attempt: typeof event.attempt === "number" ? event.attempt : null,
-        step: event.step ?? "unknown",
-        detail: detail.replace(/\s+/g, " ").trim()
-      });
-    } else if (event.kind === "crew.stopped") {
-      const error = firstString(data, ["error"]);
-      if (error !== null) {
-        failures.push({
-          itemId: event.itemId ?? "run",
-          attempt: null,
-          step: "crew.stopped",
-          detail: error.replace(/\s+/g, " ").trim()
-        });
-      }
-    }
-  }
-  return failures;
-}
-
-function extractLessons(events: LedgerEvent[]): string[] {
-  const seen = new Set<string>();
-  const lessons: string[] = [];
-  for (const event of events) {
-    if (event.kind !== "lesson.saved") continue;
-    const data = eventData(event);
-    const content = firstString(data, ["content", "reason"]);
-    if (content === null) continue;
-    const key = firstString(data, ["lessonId"]) ?? content;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    lessons.push(content);
-  }
-  return lessons;
-}
-
-function extractRepeated(events: LedgerEvent[]): RepeatedWork[] | null {
-  const counts = new Map<string, RepeatedWork>();
-  let complete = 0;
-  for (const event of events) {
-    if (event.kind !== "step.finished") continue;
-    if (event.itemId === undefined || typeof event.attempt !== "number" || event.step === undefined) continue;
-    complete += 1;
-    const key = `${event.itemId}\u0000${event.attempt}\u0000${event.step}`;
-    const existing = counts.get(key);
-    if (existing !== undefined) existing.count += 1;
-    else counts.set(key, { itemId: event.itemId, attempt: event.attempt, step: event.step, count: 1 });
-  }
-  if (complete === 0) return null;
-  return [...counts.values()]
-    .filter((entry) => entry.count > 1)
-    .sort((a, b) => a.itemId.localeCompare(b.itemId) || a.attempt - b.attempt || a.step.localeCompare(b.step));
-}
-
-function countCrashes(events: LedgerEvent[]): number | null {
-  const hasCrew = events.some(
-    (event) => event.kind === "crew.started" || event.kind === "crew.resumed" || event.kind === "crew.stopped"
-  );
-  if (!hasCrew) return null;
-  return events.filter((event) => event.kind === "crew.resumed").length;
-}
-
-function computeHours(events: LedgerEvent[]): number | null {
-  const times: number[] = [];
-  for (const event of events) {
-    const ms = Date.parse(event.ts);
-    if (Number.isFinite(ms)) times.push(ms);
-  }
-  if (times.length === 0) return null;
-  const min = Math.min(...times);
-  const max = Math.max(...times);
-  return Math.max(0, max - min) / 3_600_000;
-}
-
-function extractUsage(event: LedgerEvent): UsageTotals | null {
-  const data = eventData(event);
-  const usage = data.usage;
-  if (!isRecord(usage)) return null;
-  const inputTokens = usage.inputTokens;
-  const cachedInputTokens = usage.cachedInputTokens;
-  const outputTokens = usage.outputTokens;
-  if (
-    typeof inputTokens !== "number" ||
-    !Number.isFinite(inputTokens) ||
-    typeof cachedInputTokens !== "number" ||
-    !Number.isFinite(cachedInputTokens) ||
-    typeof outputTokens !== "number" ||
-    !Number.isFinite(outputTokens)
-  ) {
-    return null;
-  }
-  const costInr = typeof usage.costInr === "number" && Number.isFinite(usage.costInr) ? usage.costInr : null;
-  return { inputTokens, cachedInputTokens, outputTokens, costInr };
-}
-
-function sumUsage(events: LedgerEvent[]): UsageTotals | null {
-  let inputTokens = 0;
-  let cachedInputTokens = 0;
-  let outputTokens = 0;
-  let costInr = 0;
-  let count = 0;
-  let allCostsRecorded = true;
-  for (const event of events) {
-    const usage = extractUsage(event);
-    if (usage === null) continue;
-    count += 1;
-    inputTokens += usage.inputTokens;
-    cachedInputTokens += usage.cachedInputTokens;
-    outputTokens += usage.outputTokens;
-    if (usage.costInr === null) allCostsRecorded = false;
-    else costInr += usage.costInr;
-  }
-  if (count === 0) return null;
-  return { inputTokens, cachedInputTokens, outputTokens, costInr: allCostsRecorded ? costInr : null };
-}
-
-function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
-  const waits = new Map<string, ServiceWait>();
-  for (const event of events) {
-    if (event.kind !== "service.waiting") continue;
-    const data = eventData(event);
-    const service = firstString(data, ["service"]) ?? "unknown";
-    const waitMs = firstNumber(data, ["waitMs", "delayMs"]) ?? 0;
-    const existing = waits.get(service);
-    if (existing === undefined) {
-      waits.set(service, { service, count: 1, totalMs: Math.max(0, waitMs) });
-    } else {
-      existing.count += 1;
-      existing.totalMs += Math.max(0, waitMs);
-    }
-  }
-  return [...waits.values()].sort((a, b) => a.service.localeCompare(b.service));
-}
-
-function extractSonar(events: LedgerEvent[]): SonarCounts {
-  let before: number | null = null;
-  let after: number | null = null;
-  let beforeAll: number | null = null;
-  let afterAll: number | null = null;
-  let closedByMergedFixes: number | null = null;
-  let sources: string | null = null;
-  for (const event of events) {
-    const data = eventData(event);
-    const directBefore = firstNumber(data, ["sonarBefore", "sonarIssuesBefore"]);
-    if (directBefore !== null && before === null) before = directBefore;
-    const directAfter = firstNumber(data, ["sonarAfter", "sonarIssuesAfter"]);
-    if (directAfter !== null) after = directAfter;
-    const directBeforeAll = firstNumber(data, ["sonarBeforeAll", "sonarAllBefore", "sonarIssuesBeforeAll"]);
-    if (directBeforeAll !== null && beforeAll === null) beforeAll = directBeforeAll;
-    const directAfterAll = firstNumber(data, ["sonarAfterAll", "sonarAllAfter", "sonarIssuesAfterAll"]);
-    if (directAfterAll !== null) afterAll = directAfterAll;
-    const directClosed = firstNumber(data, [
-      "sonarClosedByMergedFixes",
-      "closedByMergedFixes",
-      "sonarClosedIssues"
-    ]);
-    if (directClosed !== null) closedByMergedFixes = directClosed;
-    const directSources = firstString(data, ["sonarSources", "sources"]);
-    if (directSources !== null && sources === null) sources = directSources;
-    const sonar = data.sonar;
-    if (isRecord(sonar)) {
-      const nestedBefore = firstNumber(sonar, ["before"]);
-      if (nestedBefore !== null && before === null) before = nestedBefore;
-      const nestedAfter = firstNumber(sonar, ["after"]);
-      if (nestedAfter !== null) after = nestedAfter;
-      const nestedBeforeAll = firstNumber(sonar, ["beforeAll"]);
-      if (nestedBeforeAll !== null && beforeAll === null) beforeAll = nestedBeforeAll;
-      const nestedAfterAll = firstNumber(sonar, ["afterAll"]);
-      if (nestedAfterAll !== null) afterAll = nestedAfterAll;
-      const nestedClosed = firstNumber(sonar, ["closedByMergedFixes"]);
-      if (nestedClosed !== null) closedByMergedFixes = nestedClosed;
-      const nestedSources = firstString(sonar, ["sources"]);
-      if (nestedSources !== null && sources === null) sources = nestedSources;
-    }
-    if (event.kind === "crew.started") {
-      const startedCount = firstNumber(data, ["sonarIssues", "sonarCount"]);
-      if (startedCount !== null && before === null) before = startedCount;
-      const startedAll = firstNumber(data, ["sonarIssuesAll", "sonarAll"]);
-      if (startedAll !== null && beforeAll === null) beforeAll = startedAll;
-    }
-    if (event.kind === "crew.stopped") {
-      const stoppedCount = firstNumber(data, ["sonarIssues", "sonarCount"]);
-      if (stoppedCount !== null) after = stoppedCount;
-      const stoppedAll = firstNumber(data, ["sonarIssuesAll", "sonarAll"]);
-      if (stoppedAll !== null) afterAll = stoppedAll;
-    }
-  }
-  return { before, after, beforeAll, afterAll, closedByMergedFixes, sources };
-}
-
-function sonarMismatchSentence(sonar: SonarCounts): string | null {
-  const before = sonar.before ?? sonar.beforeAll;
-  const after = sonar.after ?? sonar.afterAll;
-  const closed = sonar.closedByMergedFixes;
-  if (before === null || after === null || closed === null) return null;
-  const diff = before - after;
-  if (diff === closed) return null;
-  return `Before minus after (${diff}) differs from issues closed by merged fixes (${closed}).`;
-}
-
-function renderSonarSection(sonar: SonarCounts): string {
-  const sources = sonar.sources ?? NOT_RECORDED;
-  const lines = [
-    `- Open issues in ${sources} (all rules): before ${formatCount(sonar.beforeAll)}, after ${formatCount(sonar.afterAll)}`,
-    `- Open issues in ${sources} (allowed rules only): before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}`,
-    `- Issues closed by merged fixes: ${formatCount(sonar.closedByMergedFixes)}`
-  ];
-  const mismatch = sonarMismatchSentence(sonar);
-  if (mismatch !== null) lines.push("", mismatch);
-  return lines.join("\n");
-}
-
-function formatCount(value: number | null): string {
-  return value === null ? NOT_RECORDED : String(value);
-}
-
-function formatHours(hours: number | null): string {
-  return hours === null ? NOT_RECORDED : `${hours.toFixed(2)} h`;
-}
-
-function formatCost(cost: number | null): string {
-  return cost === null ? NOT_RECORDED : `${cost.toFixed(2)} INR`;
-}
-
-function formatTokens(value: number | null): string {
-  return value === null ? NOT_RECORDED : String(value);
-}
-
-function formatPr(item: MergedItem): string {
-  if (item.prUrl !== null) {
-    const label = item.prNumber === null ? "PR" : `#${item.prNumber}`;
-    return `[${label}](${item.prUrl})`;
-  }
-  if (item.prNumber !== null) return `#${item.prNumber} (link ${NOT_RECORDED})`;
-  return NOT_RECORDED;
-}
-
-function renderMerged(items: MergedItem[]): string {
-  if (items.length === 0) return "None recorded.";
-  return items
-    .map((item) => {
-      const gate = item.gateUrl === null ? `gate: ${NOT_RECORDED}` : `gate: [link](${item.gateUrl})`;
-      return `- \`${item.itemId}\` — PR ${formatPr(item)}; ${gate}`;
-    })
-    .join("\n");
-}
-
-function renderNeedsYou(items: NeedsYouItem[]): string {
-  if (items.length === 0) return "None recorded.";
-  return items
-    .map((item) => `- \`${item.itemId}\` — reason: ${item.reason}\n  Repro: \`${item.repro}\``)
-    .join("\n");
-}
-
-function renderFailures(failures: Failure[]): string {
-  if (failures.length === 0) return "None recorded.";
-  return failures
-    .map((failure) => {
-      const attempt = failure.attempt === null ? NOT_RECORDED : String(failure.attempt);
-      return `- \`${failure.itemId}\` attempt ${attempt} step \`${failure.step}\`: ${failure.detail}`;
-    })
-    .join("\n");
-}
-
-function renderLessons(lessons: string[]): string {
-  if (lessons.length === 0) return "None recorded.";
-  return lessons.map((lesson) => `- ${lesson}`).join("\n");
-}
-
-function renderServiceWaits(waits: ServiceWait[]): string {
-  if (waits.length === 0) return "None recorded.";
-  return waits
-    .map((wait) => {
-      const label = wait.count === 1 ? "wait" : "waits";
-      const minutes = (wait.totalMs / 60_000).toFixed(2);
-      return `- ${wait.service}: ${wait.count} ${label}, ${minutes} min`;
-    })
-    .join("\n");
-}
-
-function renderRepeated(repeated: RepeatedWork[] | null): string {
-  if (repeated === null) return NOT_RECORDED;
-  if (repeated.length === 0) return "None recorded.";
-  return repeated
-    .map((entry) => `- \`${entry.itemId}\` attempt ${entry.attempt} step \`${entry.step}\`: ${entry.count} step.finished events`)
-    .join("\n");
-}
-
-function resolveRunId(events: LedgerEvent[], runDir: string): string {
-  for (const event of events) {
-    if (typeof event.runId === "string" && event.runId.trim() !== "") return event.runId;
-  }
-  return basename(runDir);
-}
-
-function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
-  const runId = resolveRunId(events, runDir);
-  const merged = extractMerged(events);
-  const needsYou = extractNeedsYou(events, runId);
-  const failures = extractFailures(events);
-  const serviceWaits = extractServiceWaits(events);
-  const lessons = extractLessons(events);
-  const repeated = extractRepeated(events);
-  const crashes = countCrashes(events);
-  const hours = computeHours(events);
-  const usage = sumUsage(events);
-  const sonar = extractSonar(events);
-  const hasEvents = events.length > 0;
-  const mergedCount = hasEvents ? merged.length : null;
-  const needsYouCount = hasEvents ? needsYou.length : null;
-
-  const summaryBefore = sonar.before ?? sonar.beforeAll;
-  const summaryAfter = sonar.after ?? sonar.afterAll;
-  const summary = [
-    `Run ${runId}: merged ${formatCount(mergedCount)}, needs you ${formatCount(needsYouCount)}, crashes survived ${formatCount(crashes)}.`,
-    `Sonar issues: before ${formatCount(summaryBefore)}, after ${formatCount(summaryAfter)}.`,
-    `Unattended ${formatHours(hours)}; tokens ${formatTokens(usage?.inputTokens ?? null)} in / ${formatTokens(usage?.cachedInputTokens ?? null)} cached / ${formatTokens(usage?.outputTokens ?? null)} out; cost ${formatCost(usage?.costInr ?? null)}.`
-  ].join("\n");
-  const proofSection = renderBugsProven(events);
-
-  const parts = [`# Morning report — ${runId}`, "", summary, ""];
-  if (proofSection !== "") parts.push(proofSection, "");
-  parts.push(
-    "## Merged",
-    renderMerged(merged),
-    "",
-    "## Needs you",
-    renderNeedsYou(needsYou),
-    "",
-    "## What went wrong",
-    renderFailures(failures),
-    "",
-    "## Service waits",
-    renderServiceWaits(serviceWaits),
-    "",
-    "## Lessons learned tonight",
-    renderLessons(lessons),
-    "",
-    "## Sonar issues",
-    renderSonarSection(sonar),
-    "",
-    "## Tokens and cost",
-    `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
-    `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
-    `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
-    `- Cost: ${formatCost(usage?.costInr ?? null)}`,
-    "",
-    "## Hours unattended",
-    `- ${formatHours(hours)}`,
-    "",
-    "## Crashes survived",
-    `- ${formatCount(crashes)}`,
-    "",
-    "## Work repeated",
-    renderRepeated(repeated),
-    ""
-  );
-  return parts.join("\n");
-}
 
 /** Write runs/<runId>/MORNING.md from the run ledger and return its markdown. */
 export function writeMorningReport(runDir: string): string {
   const events = openLedger(runDir).read();
-  const markdown = buildMorningReport(runDir, events);
+  const runId = resolveRunId(events, runDir);
+  const markdown = buildMorningReport(events, runId);
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, "MORNING.md"), markdown, "utf8");
   return markdown;
@@ -643,180 +200,184 @@ function extractTargetRetry(shiftEvents: ShiftEvent[], repo: string): TargetRetr
   };
 }
 
-function renderTargetRetry(retry: TargetRetryInfo | null): string | null {
-  if (retry === null) return null;
-  if (!retry.finished) return "- Tried again: started, outcome not recorded";
+function retryOutcome(retry: TargetRetryInfo): string {
+  if (!retry.finished) return "The outcome is not recorded.";
   if (retry.status === "failed") {
-    return `- Tried again: failed${retry.error === null ? "" : ` (${retry.error})`}`;
+    if (retry.error === null) return "It failed again.";
+    const error = shortenDetail(cleanTranscript(retry.error));
+    return `It failed again (${error}).`;
   }
   const parts: string[] = [];
   if (retry.merged !== null) parts.push(`merged ${retry.merged}`);
   if (retry.needsYou !== null) parts.push(`needs you ${retry.needsYou}`);
-  return `- Tried again: finished${parts.length === 0 ? "" : ` (${parts.join(", ")})`}`;
+  if (parts.length === 0) return "The outcome is not recorded.";
+  return `It ${parts.join(", ")}.`;
+}
+
+function renderTargetRetry(retry: TargetRetryInfo | null): string | null {
+  if (retry === null) return null;
+  if (!retry.finished) return "The crew tried again; the outcome is not recorded.";
+  if (retry.status === "failed") {
+    if (retry.error === null) return "The crew tried again and it failed again.";
+    const error = shortenDetail(cleanTranscript(retry.error));
+    return `The crew tried again and it failed again (${error}).`;
+  }
+  const parts: string[] = [];
+  if (retry.merged !== null) parts.push(`merged ${retry.merged}`);
+  if (retry.needsYou !== null) parts.push(`needs you ${retry.needsYou}`);
+  if (parts.length === 0) return "The crew tried again; the outcome is not recorded.";
+  return `The crew tried again: ${parts.join(", ")}.`;
+}
+
+function failedTargetNames(shiftEvents: ShiftEvent[]): string[] {
+  const names: string[] = [];
+  for (let index = 0; index < shiftEvents.length; index += 1) {
+    const event = shiftEvents[index];
+    if (event === undefined || event.kind !== "target.failed") continue;
+    const repo = event.target !== undefined && event.target !== "" ? event.target : "target";
+    if (names.includes(repo)) continue;
+    const retried = shiftEvents.slice(index + 1).some((later) => {
+      if (later.target !== repo || later.kind !== "target.retry.finished") return false;
+      const data = eventData(later);
+      const status = firstString(data, ["status"]) ?? (data.ok === false ? "failed" : "finished");
+      return status !== "failed";
+    });
+    if (!retried) names.push(repo);
+  }
+  return names;
+}
+
+function renderTargetFailureEntries(shiftEvents: ShiftEvent[], targets: ShiftTargetInfo[]): string[] {
+  const repos = new Set<string>();
+  for (const event of shiftEvents) {
+    if (event.kind !== "target.failed" && event.kind !== "target.retry.started" && event.kind !== "target.retry.finished") continue;
+    if (event.target !== undefined && event.target !== "") repos.add(event.target);
+  }
+  const ordered = [
+    ...targets.map((target) => target.repo).filter((repo) => repos.has(repo)),
+    ...[...repos].filter((repo) => !targets.some((target) => target.repo === repo)).sort()
+  ];
+  const entries: string[] = [];
+  for (const repo of ordered) {
+    const failedEvent = shiftEvents.find((event) => event.kind === "target.failed" && event.target === repo);
+    const retry = extractTargetRetry(shiftEvents, repo);
+    if (failedEvent === undefined && retry === null) continue;
+    if (failedEvent === undefined) {
+      const outcome = retry === null ? null : retryOutcome(retry);
+      let line = `- **${repo}** was tried again.`;
+      if (outcome !== null) line += ` ${outcome}`;
+      entries.push(line);
+      continue;
+    }
+    const error = firstString(eventData(failedEvent), ["error", "reason"]) ?? NOT_RECORDED;
+    const detail = shortenDetail(cleanTranscript(error));
+    let line = `- **${repo}** stopped with an error: ${detail.endsWith(".") ? detail : `${detail}.`}`;
+    const retryText = renderTargetRetry(retry);
+    if (retryText !== null) line += ` ${retryText}`;
+    entries.push(line);
+  }
+  return entries;
+}
+
+interface ShiftTargetData {
+  repo: string;
+  events: LedgerEvent[];
+  context: StoryContext;
+  sonar: ReturnType<typeof extractSonar>;
 }
 
 function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): string {
   const shiftId = resolveShiftId(shiftEvents, shiftDir);
   const targets = shiftTargets(shiftEvents);
-  const merged: MergedItem[] = [];
-  const needsYou: NeedsYouItem[] = [];
-  const failures: Failure[] = [];
+  const data: ShiftTargetData[] = [];
   const repeated: RepeatedWork[] = [];
-  const sonarSections: string[] = [];
   const bugsLines: string[] = [];
   let provenCount = 0;
   let hasProofResults = false;
-  const allTimes: number[] = [];
   let totalEvents = 0;
-  let crashesSum = 0;
-  let crashesMissing = false;
-  let usageInput = 0;
-  let usageCached = 0;
-  let usageOutput = 0;
-  let usageCost = 0;
-  let usageCount = 0;
-  let usageCostMissing = false;
+  let failureCount = 0;
   for (const target of targets) {
     const events = readTargetLedger(target.runDir);
     totalEvents += events.length;
-    for (const event of events) {
-      const ms = Date.parse(event.ts);
-      if (Number.isFinite(ms)) allTimes.push(ms);
-    }
-    for (const item of extractMerged(events)) {
-      merged.push({ ...item, itemId: `${target.repo}/${item.itemId}` });
-    }
-    for (const item of extractNeedsYou(events, target.runId)) {
-      needsYou.push({
-        ...item,
-        itemId: `${target.repo}/${item.itemId}`,
-        links: linksForItem(events, item.itemId)
-      });
-    }
-    for (const failure of extractFailures(events)) {
-      const itemId = failure.itemId === "run" ? target.repo : `${target.repo}/${failure.itemId}`;
-      failures.push({ ...failure, itemId });
-    }
+    failureCount += extractFailures(events).length;
     const targetRepeated = extractRepeated(events);
     if (targetRepeated !== null) {
       for (const entry of targetRepeated) {
         repeated.push({ ...entry, itemId: `${target.repo}/${entry.itemId}` });
       }
     }
-    const crashes = countCrashes(events);
-    if (crashes === null) crashesMissing = true;
-    else crashesSum += crashes;
-    const usage = sumUsage(events);
-    if (usage !== null) {
-      usageCount += 1;
-      usageInput += usage.inputTokens;
-      usageCached += usage.cachedInputTokens;
-      usageOutput += usage.outputTokens;
-      if (usage.costInr === null) usageCostMissing = true;
-      else usageCost += usage.costInr;
-    }
-    const sonar = extractSonar(events);
     const bugs = collectBugsProven(events, target.repo);
     if (bugs.hasResults) hasProofResults = true;
     bugsLines.push(...bugs.lines);
     provenCount += bugs.provenCount;
-    const sectionLines = [`## ${target.repo}`, renderSonarSection(sonar)];
-    const retryLine = renderTargetRetry(extractTargetRetry(shiftEvents, target.repo));
-    if (retryLine !== null) sectionLines.push(retryLine);
-    sonarSections.push(sectionLines.join("\n"));
+    data.push({ repo: target.repo, events, context: storyContext(events), sonar: extractSonar(events) });
   }
-  for (const event of shiftEvents) {
-    if (event.kind !== "target.failed") continue;
-    const data = eventData(event);
-    const error = firstString(data, ["error", "reason"]) ?? NOT_RECORDED;
-    failures.push({
-      itemId: event.target ?? "target",
-      attempt: null,
-      step: "target.failed",
-      detail: error
-    });
-  }
+  const targetFailedEvents = shiftEvents.filter((event) => event.kind === "target.failed");
+  failureCount += targetFailedEvents.length;
+  const missingLedgers = data.filter((entry) => entry.events.length === 0).map((entry) => entry.repo);
+  const combined = combineStoryContexts(
+    data.map((entry) => entry.context),
+    { repos: data.map((entry) => entry.repo), failedTargets: failedTargetNames(shiftEvents), missingLedgers }
+  );
   const hasEvents = totalEvents > 0;
-  const mergedCount = hasEvents ? merged.length : null;
-  const needsYouCount = hasEvents ? needsYou.length : null;
-  const crashes = targets.length === 0 ? null : crashesMissing ? null : crashesSum;
-  const hours =
-    allTimes.length === 0
-      ? null
-      : Math.max(0, Math.max(...allTimes) - Math.min(...allTimes)) / 3_600_000;
-  const usage =
-    usageCount === 0
-      ? null
-      : {
-          inputTokens: usageInput,
-          cachedInputTokens: usageCached,
-          outputTokens: usageOutput,
-          costInr: usageCostMissing ? null : usageCost
-        };
-  const repeatedResult = totalEvents === 0 ? null : repeated;
-  const whatWentWrong =
-    failures.length === 0
-      ? "nothing recorded"
-      : `${failures.length} failure${failures.length === 1 ? "" : "s"}`;
+  const story = !hasEvents ? noWorkStory(combined.failedTargets) : buildStoryFromContext(combined);
+  const mergedCount = hasEvents ? combined.mergedCount : null;
+  const needsYouCount = hasEvents ? combined.needsYouCount : null;
   const provenSummary = hasEvents ? provenCount : null;
-  const summary = [
-    `Merged: ${formatCount(mergedCount)}.`,
-    `Needs you: ${formatCount(needsYouCount)}.`,
-    `What went wrong: ${whatWentWrong}.`,
-    `Bugs proven: ${formatCount(provenSummary)}.`
-  ].join("\n");
-  const needsYouText =
-    needsYou.length === 0
-      ? "None recorded."
-      : needsYou
-          .map((item) => {
-            const links =
-              item.links === undefined || item.links.length === 0
-                ? `link: ${NOT_RECORDED}`
-                : `links: ${item.links.map((url) => `[link](${url})`).join(", ")}`;
-            return `- \`${item.itemId}\` — reason: ${item.reason}; ${links}\n  Repro: \`${item.repro}\``;
-          })
-          .join("\n");
-  const repeatedText =
-    repeatedResult === null
-      ? NOT_RECORDED
-      : repeatedResult.length === 0
-        ? "None recorded."
-        : repeatedResult
-            .map(
-              (entry) =>
-                `- \`${entry.itemId}\` attempt ${entry.attempt} step \`${entry.step}\`: ${entry.count} step.finished events`
-            )
-            .join("\n");
-  const proofSection = hasProofResults ? ["## Bugs proven", "", ...bugsLines].join("\n") : "";
-  const parts = [`# Morning report — ${shiftId}`, "", summary, ""];
+  const crashes = combined.crashes;
+  const allEvents = data.flatMap((entry) => entry.events);
+  const usage = sumUsage(allEvents);
+  const runningValues = data
+    .map((entry) => computeRunningHours(entry.events))
+    .filter((value): value is number => value !== null);
+  const runningHours = runningValues.length === 0 ? null : runningValues.reduce((total, value) => total + value, 0);
+  const totalHours = computeHours(allEvents);
+  const whatWentWrong =
+    failureCount === 0 ? "nothing recorded" : `${failureCount} failure${failureCount === 1 ? "" : "s"}`;
+  const parts: string[] = [`# Morning report — ${shiftId}`, "", story, ""];
+  const mergedEntries = renderMergedEntriesFor(data.map((entry) => ({ events: entry.events, repo: entry.repo })));
+  if (mergedEntries.length > 0) parts.push("## Merged", "", ...mergedEntries, "");
+  const proofSection = renderBugsProvenSection({ lines: bugsLines, provenCount, hasResults: hasProofResults });
   if (proofSection !== "") parts.push(proofSection, "");
-  parts.push(
-    "## Needs you",
-    needsYouText,
-    "",
-    "## What went wrong",
-    renderFailures(failures),
-    "",
-    "## Repos",
-    sonarSections.length === 0 ? "None recorded." : sonarSections.join("\n\n"),
-    "",
-    "## Hours unattended",
-    `- ${formatHours(hours)}`,
-    "",
-    "## Crashes survived",
-    `- ${formatCount(crashes)}`,
-    "",
-    "## Work repeated",
-    repeatedText,
-    "",
-    "## Tokens and cost",
+  const wrongLines = [
+    ...data.flatMap((entry) => renderFailureEntries(entry.events, entry.repo)),
+    ...renderTargetFailureEntries(shiftEvents, targets),
+    ...data.flatMap((entry) => {
+      const line = renderCrashLine(entry.events, entry.repo);
+      return line === null ? [] : [line];
+    }),
+    ...data.flatMap((entry) => renderServiceWaitLines(entry.events, entry.repo))
+  ];
+  if (wrongLines.length > 0) parts.push("## What went wrong", "", ...wrongLines, "");
+  const needsHumanEntries = data.flatMap((entry) => renderNeedsHumanEntries(entry.events, entry.repo));
+  if (needsHumanEntries.length > 0) parts.push("## Needs a human", "", ...needsHumanEntries, "");
+  const lessonEntries = renderLessonEntriesFor(data.map((entry) => entry.events));
+  if (lessonEntries.length > 0) parts.push("## Lessons learned", "", ...lessonEntries, "");
+  const numberLines = [
+    `- Merged: ${formatCount(mergedCount)}`,
+    `- Needs you: ${formatCount(needsYouCount)}`,
+    `- What went wrong: ${whatWentWrong}`,
+    `- Bugs proven: ${formatCount(provenSummary)}`,
     `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
-    ""
-  );
+    `- Time the crew was running: ${formatHours(runningHours)}`,
+    `- Total time from first to last event: ${formatHours(totalHours)}`,
+    `- Crashes survived: ${formatCount(crashes)}`
+  ];
+  if (repeated.length > 0) {
+    numberLines.push("- Work repeated:");
+    for (const entry of repeated) {
+      numberLines.push(
+        `  - \`${entry.itemId}\` attempt ${entry.attempt} step \`${entry.step}\`: ${entry.count} step.finished events`
+      );
+    }
+  }
+  for (const entry of data) {
+    numberLines.push("", `### ${entry.repo}`, renderSonarSection(entry.sonar, { omitMissingSources: true }));
+  }
+  parts.push("## The numbers", "", ...numberLines, "");
   return parts.join("\n");
 }
 
