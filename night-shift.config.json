@@ -17,7 +17,7 @@
     "exclusions": "src/test/**"
   },
   "commands": {
-    "test": "npm test",
+    "test": "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false npm test'",
     "lint": "npm run lint"
   },
   "rules": {

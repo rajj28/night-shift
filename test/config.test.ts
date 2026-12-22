@@ -67,7 +67,10 @@ describe("loadConfig", () => {
     });
     expect(config.sonar.projectKey).toBe("rajj28_moment");
     expect(config.sonar.scan).toBe("crew");
-    expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(config.commands).toEqual({
+      test: "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false npm test'",
+      lint: "npm run lint"
+    });
     expect(config.limits.retries).toBe(2);
     expect(config.rules.allow).toEqual([
       "javascript:S7773",
@@ -239,7 +242,10 @@ describe("loadConfig", () => {
     expect(nodemailer.sonar.projectKey).toBe("rajj28_nodemailer");
     expect(nodemailer.sonar.sources).toBe("src");
     expect(nodemailer.sonar.exclusions).toBe("test/**");
-    expect(nodemailer.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(nodemailer.commands).toEqual({
+      test: "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm test'",
+      lint: "npm run lint"
+    });
     expect(nodemailer.rules.allow).toEqual([
       "typescript:S7773",
       "typescript:S8786",
