@@ -1,0 +1,231 @@
+import { describe, expect, it } from "vitest";
+import { createSonar } from "../src/sonar.ts";
+import type { Config } from "../src/types.ts";
+
+interface FetchCall {
+  url: string;
+  init: RequestInit | undefined;
+}
+
+type FetchHandler = (url: string, init?: RequestInit) => Response | Promise<Response>;
+
+function fakeFetch(handlers: FetchHandler[]): {
+  fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  calls: FetchCall[];
+} {
+  const calls: FetchCall[] = [];
+  let index = 0;
+  const fetchFn = async (url: string, init?: RequestInit): Promise<Response> => {
+    calls.push({ url, init });
+    const handler = handlers[index];
+    index += 1;
+    if (handler === undefined) throw new Error(`Unexpected fetch call: ${url}`);
+    return handler(url, init);
+  };
+  return { fetch: fetchFn, calls };
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers }
+  });
+}
+
+function testConfig(overrides: Partial<Config> = {}): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master", upstream: "expressjs/express" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express" },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: { allow: ["javascript:S1481", "javascript:S1854"] },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+        }
+      }
+    },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees" },
+    ...overrides
+  };
+}
+
+describe("createSonar", () => {
+  it("lists open issues on the configured branch filtered by the allowlist, paged", async () => {
+    const { fetch, calls } = fakeFetch([
+      () =>
+        jsonResponse({
+          total: 2,
+          issues: [
+            {
+              key: "issue-1",
+              rule: "javascript:S1481",
+              component: "rajj28_express:lib/a.js",
+              line: 12,
+              message: "Remove unused var",
+              status: "OPEN",
+              severity: "MAJOR",
+              type: "CODE_SMELL"
+            }
+          ]
+        }),
+      () =>
+        jsonResponse({
+          total: 2,
+          issues: [
+            {
+              key: "issue-2",
+              rule: "javascript:S1854",
+              component: "lib/b.js",
+              message: "Useless assignment",
+              status: "OPEN"
+            }
+          ]
+        })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "sonar-token", sleep: async () => {} });
+    const issues = await sonar.listIssues();
+    expect(issues).toEqual([
+      {
+        key: "issue-1",
+        rule: "javascript:S1481",
+        file: "lib/a.js",
+        line: 12,
+        message: "Remove unused var",
+        status: "OPEN",
+        severity: "MAJOR",
+        type: "CODE_SMELL"
+      },
+      {
+        key: "issue-2",
+        rule: "javascript:S1854",
+        file: "lib/b.js",
+        message: "Useless assignment",
+        status: "OPEN"
+      }
+    ]);
+    expect(calls).toHaveLength(2);
+    const first = new URL(calls[0]!.url);
+    expect(first.origin + first.pathname).toBe("https://sonarcloud.io/api/issues/search");
+    expect(first.searchParams.get("organization")).toBe("rajj28");
+    expect(first.searchParams.get("componentKeys")).toBe("rajj28_express");
+    expect(first.searchParams.get("branch")).toBe("master");
+    expect(first.searchParams.get("resolved")).toBe("false");
+    expect(first.searchParams.get("rules")).toBe("javascript:S1481,javascript:S1854");
+    expect(first.searchParams.get("ps")).toBe("500");
+    expect(first.searchParams.get("p")).toBe("1");
+    const second = new URL(calls[1]!.url);
+    expect(second.searchParams.get("p")).toBe("2");
+    expect(calls[0]!.init?.headers).toMatchObject({ Authorization: "Bearer sonar-token" });
+  });
+
+  it("returns no issues without calling Sonar when the allowlist is empty", async () => {
+    const { fetch, calls } = fakeFetch([]);
+    const sonar = createSonar(testConfig({ rules: { allow: [] } }), { fetch, token: "t" });
+    await expect(sonar.listIssues()).resolves.toEqual([]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fetches one issue by key", async () => {
+    const { fetch, calls } = fakeFetch([
+      () =>
+        jsonResponse({
+          total: 1,
+          issues: [
+            {
+              key: "issue-9",
+              rule: "javascript:S1481",
+              component: "rajj28_express:lib/c.js",
+              line: 3,
+              message: "m",
+              status: "OPEN"
+            }
+          ]
+        })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t" });
+    const issue = await sonar.getIssue("issue-9");
+    expect(issue).toEqual({
+      key: "issue-9",
+      rule: "javascript:S1481",
+      file: "lib/c.js",
+      line: 3,
+      message: "m",
+      status: "OPEN"
+    });
+    const url = new URL(calls[0]!.url);
+    expect(url.searchParams.get("issues")).toBe("issue-9");
+    expect(url.searchParams.get("organization")).toBe("rajj28");
+  });
+
+  it("throws when an issue key is not found", async () => {
+    const { fetch } = fakeFetch([() => jsonResponse({ total: 0, issues: [] })]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t" });
+    await expect(sonar.getIssue("missing")).rejects.toThrow(/not found/);
+  });
+
+  it("retries 429 and 5xx responses with backoff", async () => {
+    const delays: number[] = [];
+    const { fetch, calls } = fakeFetch([
+      () => new Response("rate limited", { status: 429, headers: { "retry-after": "1" } }),
+      () => new Response("server error", { status: 503 }),
+      () => jsonResponse({ total: 0, issues: [] })
+    ]);
+    const sonar = createSonar(testConfig(), {
+      fetch,
+      token: "t",
+      retries: 2,
+      baseDelayMs: 100,
+      sleep: async (ms) => {
+        delays.push(ms);
+      }
+    });
+    await expect(sonar.listIssues()).resolves.toEqual([]);
+    expect(calls).toHaveLength(3);
+    expect(delays).toEqual([1000, 200]);
+  });
+
+  it("does not retry non-retryable 4xx responses", async () => {
+    const delays: number[] = [];
+    const { fetch, calls } = fakeFetch([() => new Response("bad request", { status: 400 })]);
+    const sonar = createSonar(testConfig(), {
+      fetch,
+      token: "t",
+      retries: 3,
+      baseDelayMs: 100,
+      sleep: async (ms) => {
+        delays.push(ms);
+      }
+    });
+    await expect(sonar.listIssues()).rejects.toThrow(/HTTP 400/);
+    expect(calls).toHaveLength(1);
+    expect(delays).toEqual([]);
+  });
+
+  it("retries network failures", async () => {
+    const delays: number[] = [];
+    const { fetch, calls } = fakeFetch([
+      () => {
+        throw new Error("socket hang up");
+      },
+      () => jsonResponse({ total: 0, issues: [] })
+    ]);
+    const sonar = createSonar(testConfig(), {
+      fetch,
+      token: "t",
+      retries: 1,
+      baseDelayMs: 50,
+      sleep: async (ms) => {
+        delays.push(ms);
+      }
+    });
+    await expect(sonar.listIssues()).resolves.toEqual([]);
+    expect(calls).toHaveLength(2);
+    expect(delays).toEqual([50]);
+  });
+});
