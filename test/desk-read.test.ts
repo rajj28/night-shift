@@ -739,6 +739,34 @@ describe("readHeadline", () => {
     expect(readHeadline(dir, finishedAt)).toBe("The crew fixed two bugs in src/a.js and merged them.");
   });
 
+  it("keeps an ordinary Markdown link label", () => {
+    const dir = tempDir();
+    writeRaw(join(dir, "MORNING.md"), "# Morning report — run-1\n\nSee [the fix](https://example.com/pr/2) now.\n");
+    expect(readHeadline(dir, new Date().toISOString())).toBe("See the fix now.");
+  });
+
+  it("cleans a long run of open brackets in linear time", () => {
+    const dir = tempDir();
+    const hostile = "[".repeat(200_000);
+    writeRaw(join(dir, "MORNING.md"), `# Morning report — run-1\n\n${hostile}\n`);
+    const started = performance.now();
+    const result = readHeadline(dir, new Date().toISOString());
+    const elapsed = performance.now() - started;
+    expect(result).toBe(hostile);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("cleans a long run of empty link starts in linear time", () => {
+    const dir = tempDir();
+    const hostile = "[](".repeat(66_666) + "[]";
+    writeRaw(join(dir, "MORNING.md"), `# Morning report — run-1\n\n${hostile}\n`);
+    const started = performance.now();
+    const result = readHeadline(dir, new Date().toISOString());
+    const elapsed = performance.now() - started;
+    expect(result).toBe(hostile);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
   it("returns null for an old file, a missing file and a file with no paragraph", () => {
     const dir = tempDir();
     const path = join(dir, "MORNING.md");

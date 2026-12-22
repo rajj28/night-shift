@@ -210,4 +210,26 @@ describe("plainSlack", () => {
     expect(plainSlack("&lt;b&gt; &amp; *bold*")).toBe("<b> & *bold*");
     expect(plainSlack("&amp;lt;")).toBe("&lt;");
   });
+
+  it("keeps an ordinary Slack link label and url", () => {
+    expect(plainSlack("<https://github.com/x|the fix>")).toBe("the fix (https://github.com/x)");
+  });
+
+  it("handles a long run of open angle brackets in linear time", () => {
+    const hostile = "<a".repeat(100_000);
+    const started = performance.now();
+    const result = plainSlack(hostile);
+    const elapsed = performance.now() - started;
+    expect(result).toBe(hostile);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("handles a long run of partial Slack links in linear time", () => {
+    const hostile = "<a|b".repeat(50_000);
+    const started = performance.now();
+    const result = plainSlack(hostile);
+    const elapsed = performance.now() - started;
+    expect(result).toBe(hostile);
+    expect(elapsed).toBeLessThan(1000);
+  });
 });

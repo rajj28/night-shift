@@ -838,7 +838,7 @@ export function readHeadline(dir: string, finishedAt: string): string | null {
   }
   if (paragraphLines.length === 0) return null;
   let text = paragraphLines.join(" ");
-  text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+  text = text.replace(/\[([^[\]]*)\]\([^()]*\)/g, "$1");
   text = text.replace(/`/g, "");
   text = text.replace(/\s+/g, " ").trim();
   return text === "" ? null : text;

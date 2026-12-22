@@ -175,7 +175,7 @@ export function findingLabel(repo: string, rule: string, file: string): string {
 /** Turn a Slack message back into readable terminal text. */
 export function plainSlack(text: string): string {
   return text
-    .replace(/<([^|>]+)\|([^>]+)>/g, "$2 ($1)")
+    .replace(/<([^<|>]+)\|([^<>]+)>/g, "$2 ($1)")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&");
