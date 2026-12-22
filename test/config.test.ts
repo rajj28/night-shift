@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -259,7 +259,7 @@ describe("loadConfig", () => {
     expect(nodemailer.proof).toEqual({
       rules: ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
       file: "test/night-shift/{id}-test.ts",
-      command: "node --import tsx --test {file}",
+      command: "bash -c 'node scripts/build.js --generate-only && node --import tsx --test {file}'",
       hint: expect.stringContaining("node:test"),
       timeoutMs: 120000
     });
@@ -270,6 +270,23 @@ describe("loadConfig", () => {
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
     expect(nodemailer.paths.linkNodeModules).toBe(true);
+    expect(knex.paths.linkNodeModules).toBe(true);
+  });
+
+  it("accepts every night-shift config in the repository root", () => {
+    const files = readdirSync(process.cwd())
+      .filter((name) => /^night-shift.*\.json$/.test(name))
+      .sort();
+    expect(files).toContain("night-shift.config.json");
+    expect(files).toContain("night-shift.knex.json");
+    expect(files).toContain("night-shift.nodemailer.json");
+    for (const name of files) {
+      expect(() => loadConfig(join(process.cwd(), name))).not.toThrow();
+    }
+    const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
+    expect(nodemailer.proof?.command).toContain("--generate-only");
+    expect(nodemailer.paths.linkNodeModules).toBe(true);
+    const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
     expect(knex.paths.linkNodeModules).toBe(true);
   });
 
