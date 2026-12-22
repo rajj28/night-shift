@@ -25,8 +25,10 @@ import type {
   OmegaWorkflowStepLike,
   ToolDefinition
 } from "@future-agi/omega-core";
+import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
+import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
@@ -46,6 +48,7 @@ import type {
   PullRequest,
   Queue,
   ScanResult,
+  SonarIssue,
   StepName,
   Workspace,
   WorkspacePort
@@ -682,10 +685,14 @@ async function readSonarCounts(deps: CrewDeps): Promise<SonarCounts> {
   return counts;
 }
 
+function countsWereRead(counts: SonarCounts): boolean {
+  return counts.allowed !== undefined && counts.all !== undefined;
+}
+
 async function waitForStableSonarCounts(
   deps: CrewDeps,
   options: CrewOptions
-): Promise<{ counts: SonarCounts; elapsedMs: number }> {
+): Promise<{ counts: SonarCounts; elapsedMs: number; settled: boolean }> {
   const sleep = options.sleep ?? defaultSleep;
   let previous = await readSonarCounts(deps);
   let elapsedMs = 0;
@@ -694,12 +701,17 @@ async function waitForStableSonarCounts(
     await sleep(waitMs);
     elapsedMs += waitMs;
     const current = await readSonarCounts(deps);
-    if (current.allowed === previous.allowed && current.all === previous.all) {
-      return { counts: current, elapsedMs };
+    if (
+      countsWereRead(previous) &&
+      countsWereRead(current) &&
+      current.allowed === previous.allowed &&
+      current.all === previous.all
+    ) {
+      return { counts: current, elapsedMs, settled: true };
     }
     previous = current;
   }
-  return { counts: previous, elapsedMs };
+  return { counts: previous, elapsedMs, settled: false };
 }
 
 async function countClosedByMergedFixes(deps: CrewDeps): Promise<number | undefined> {
@@ -720,16 +732,20 @@ async function countClosedByMergedFixes(deps: CrewDeps): Promise<number | undefi
   }
   if (keys.size === 0) return 0;
   let closed = 0;
-  let failed = false;
   for (const key of keys) {
+    let issue: SonarIssue;
     try {
-      const issue = await deps.sonar.getIssue(key);
-      if (issue.status.toUpperCase() === "CLOSED") closed += 1;
+      issue = await deps.sonar.getIssue(key);
     } catch {
-      failed = true;
+      try {
+        issue = await deps.sonar.getIssue(key);
+      } catch {
+        return undefined;
+      }
     }
+    if (issue.status.toUpperCase() === "CLOSED") closed += 1;
   }
-  return failed && closed === 0 ? undefined : closed;
+  return closed;
 }
 
 async function scanBase(deps: CrewDeps, runId: string, options: CrewOptions): Promise<void> {
@@ -778,6 +794,7 @@ async function scanBase(deps: CrewDeps, runId: string, options: CrewOptions): Pr
     const settled = await waitForStableSonarCounts(deps, options);
     data.settleMs = settled.elapsedMs;
     data.settleSeconds = Math.round(settled.elapsedMs / 10) / 100;
+    data.settled = settled.settled;
     if (settled.counts.allowed !== undefined) data.sonarIssues = settled.counts.allowed;
     if (settled.counts.all !== undefined) data.sonarIssuesAll = settled.counts.all;
   }
@@ -1368,7 +1385,7 @@ function handleWorkflowEvent(
   }
 }
 
-function buildPrBody(item: Item): string {
+function buildPrBody(item: Item, proof: ProofRecord | null): string {
   const lines = [
     `Night-shift item: \`${item.id}\``,
     "",
@@ -1379,6 +1396,23 @@ function buildPrBody(item: Item): string {
   ];
   for (const message of item.messages) {
     lines.push(`- Line ${message.line}: ${message.message}`);
+  }
+  if (proof !== null) {
+    lines.push("", "## Proof", "");
+    if ("noProof" in proof) {
+      lines.push(`NO-PROOF: ${proof.noProof}`);
+    } else {
+      lines.push(
+        `Test file: \`${proof.file}\``,
+        "",
+        "fails on the old code:",
+        "```",
+        proof.oldOutput,
+        "```",
+        "",
+        "passes on the fix."
+      );
+    }
   }
   lines.push("", `Night-Shift-Item: ${item.id}`);
   return lines.join("\n");
@@ -1464,7 +1498,7 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
   if (diff.trim() === "") {
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
-  const result = checkDiff(diff, item, deps.config.limits);
+  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof);
   return {
     ok: result.ok,
     findings: result.findings,
@@ -1484,6 +1518,24 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
     timedOut: boolean;
     receiptStatus?: string;
   }[] = [];
+  let proof: ProofRecord | undefined;
+  if (deps.config.proof !== undefined && deps.config.proof.rules.includes(item.rule)) {
+    const codeSummary = codeSummaryFor(deps.ledger, item.id, ctx.attempt);
+    const proofResult = await checkProof({
+      config: deps.config,
+      item,
+      workspace: deps.workspace,
+      ...(codeSummary !== undefined ? { codeSummary } : {}),
+      timeoutMs: deps.config.proof.timeoutMs ?? DEFAULT_PROOF_TIMEOUT_MS
+    });
+    if (proofResult.proof !== undefined) proof = proofResult.proof;
+    if (!proofResult.ok) {
+      findings.push(...proofResult.findings);
+      const data: StepResult = { ok: false, findings, commands };
+      if (proof !== undefined) data.proof = proof;
+      return data;
+    }
+  }
   const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
     (command) => command.trim() !== ""
   );
@@ -1509,7 +1561,9 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       break;
     }
   }
-  return { ok: findings.length === 0, findings, commands };
+  const data: StepResult = { ok: findings.length === 0, findings, commands };
+  if (proof !== undefined) data.proof = proof;
+  return data;
 }
 
 async function pushStep(ctx: StepContext): Promise<StepResult> {
@@ -1537,11 +1591,12 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   const base = deps.config.target.branch;
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
+    const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
     pr = await deps.forge.createPullRequest({
       branch,
       base,
       title: `Fix ${item.rule} in ${item.file}`,
-      body: buildPrBody(item)
+      body: buildPrBody(item, proof)
     });
   }
   const result: StepResult = {
@@ -1894,6 +1949,7 @@ async function markMerged(
   if (typeof content.gateUrl === "string") data.gateUrl = content.gateUrl;
   if (typeof content.headSha === "string") data.sha = content.headSha;
   data.issueKeys = [...item.issueKeys];
+  data.messages = item.messages;
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -1927,7 +1983,7 @@ async function markNeedsYou(
     attempt: item.attempts,
     agent: agentName,
     kind: "item.needs-you",
-    data: { reason, repro: `node src/cli.ts resume ${runId}` }
+    data: { reason, repro: `node src/cli.ts resume ${runId}`, messages: item.messages }
   });
   updateItem(deps.queue, item.id, { status: "needs-you", reason });
   logHandoff(deps, runId, agentName, "dispatcher", item.id, item.attempts, {
@@ -2062,7 +2118,8 @@ async function processItem(
   let current = activateItem(deps, item);
   logHandoff(deps, runId, "dispatcher", "investigator", current.id, current.attempts, {
     rule: current.rule,
-    file: current.file
+    file: current.file,
+    messages: current.messages
   });
   while (true) {
     const attempt = current.attempts;
@@ -2229,6 +2286,7 @@ async function logCrewStart(
     team: team.id,
     sonarSources: deps.config.sonar.sources ?? "src"
   };
+  if (deps.config.proof !== undefined) data.repo = deps.config.target.repo;
   if (counts.allowed !== undefined) {
     data.sonarBefore = counts.allowed;
     data.sonarIssues = counts.allowed;
@@ -2394,7 +2452,12 @@ function chainWorkspace(workspace: WorkspacePort): WorkspacePort {
     },
     commit: (item, message) => workspace.commit(item, message),
     push: (item) => workspace.push(item),
-    cleanup: (item) => workspace.cleanup(item)
+    cleanup: (item) => workspace.cleanup(item),
+    prepareProof: (item) => workspace.prepareProof(item),
+    copyProofFile: (item, relativePath) => workspace.copyProofFile(item, relativePath),
+    runProof: (item, command, timeoutMs) => workspace.runProof(item, command, timeoutMs),
+    cleanupProof: (item) => workspace.cleanupProof(item),
+    proofFileExists: (item, relativePath) => workspace.proofFileExists(item, relativePath)
   };
 }
 

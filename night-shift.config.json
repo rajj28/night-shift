@@ -63,6 +63,12 @@
       }
     }
   },
+  "proof": {
+    "rules": ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
+    "file": "src/test/moment/night-shift-{id}.js",
+    "command": "node -e \"const f=process.argv[1];const p=f.slice(9,-3);require('child_process').execFileSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'})\" {file}",
+    "hint": "QUnit tests: import { module, test } from '../qunit'; import moment from '../../moment'; use module('...'); test('...', function (assert) { assert.equal(...); });"
+  },
   "paths": {
     "stateDir": "state",
     "runsDir": "runs",

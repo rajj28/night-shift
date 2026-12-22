@@ -250,6 +250,26 @@ class FakeWorkspace implements WorkspacePort {
   async cleanup(): Promise<void> {
     // Nothing to clean up in the fake.
   }
+
+  async prepareProof(item: Item): Promise<Workspace> {
+    return this.prepare(item);
+  }
+
+  async copyProofFile(): Promise<void> {
+    // Nothing to copy in the fake.
+  }
+
+  async runProof(): Promise<CommandResult> {
+    return { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+  }
+
+  async cleanupProof(): Promise<void> {
+    // Nothing to clean up in the fake.
+  }
+
+  async proofFileExists(): Promise<boolean> {
+    return false;
+  }
 }
 
 class FakeCoder implements CoderPort {

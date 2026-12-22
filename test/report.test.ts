@@ -358,10 +358,11 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     const lines = markdown.split("\n");
     expect(lines[0]).toBe("# Morning report — shift-1");
-    expect(lines.slice(2, 5)).toEqual([
+    expect(lines.slice(2, 6)).toEqual([
       "Merged: 1.",
       "Needs you: 1.",
-      "What went wrong: 2 failures."
+      "What went wrong: 2 failures.",
+      "Bugs proven: 0."
     ]);
     expect(markdown).toContain("## Needs you");
     expect(markdown).toContain("`moment/item-2` — reason: test failed; link: not recorded");
@@ -392,6 +393,140 @@ describe("writeMorningReport", () => {
     expect(log).toContain("| knex | dispatcher | target knex failed: clone missing | - |");
   });
 
+  it("places the combined Bugs proven section right after the shift summary covering all repos", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-bugs");
+    const momentDir = join(root, "shift-bugs-moment");
+    const knexDir = join(root, "shift-bugs-knex");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-01-01T22:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-bugs",
+        data: {
+          targets: [
+            { repo: "moment", runId: "shift-bugs-moment", runDir: momentDir },
+            { repo: "knex", runId: "shift-bugs-knex", runDir: knexDir }
+          ]
+        }
+      })}\n`
+    );
+    writeLedger(momentDir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-1",
+        attempt: 1,
+        to: "investigator",
+        data: {
+          rule: "javascript:S2259",
+          file: "src/lib/a.js",
+          messages: [{ line: 1, message: "use Number" }]
+        }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "pr",
+        kind: "step.finished",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
+      }),
+      event({ itemId: "item-1", kind: "item.merged" })
+    ]);
+    writeLedger(knexDir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "knex" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-2",
+        attempt: 1,
+        to: "investigator",
+        data: {
+          rule: "javascript:S930",
+          file: "lib/b.js",
+          messages: [{ line: 2, message: "remove extra argument" }]
+        }
+      }),
+      event({
+        itemId: "item-2",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-2.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    const lines = markdown.split("\n");
+    expect(lines.slice(2, 6)).toEqual([
+      "Merged: 1.",
+      "Needs you: 0.",
+      "What went wrong: nothing recorded.",
+      "Bugs proven: 2."
+    ]);
+    expect(lines[6]).toBe("");
+    expect(lines[7]).toBe("## Bugs proven");
+    expect(markdown).toContain(
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+    );
+    expect(markdown).toContain(
+      "- knex: `lib/b.js` — remove extra argument (javascript:S930) — proven but not merged"
+    );
+  });
+
+  it("says in the shift log when Sonar counts did not settle", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-settle");
+    const momentDir = join(root, "shift-settle-moment");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-01-01T22:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-settle",
+        data: { targets: [{ repo: "moment", runId: "shift-settle-moment", runDir: momentDir }] }
+      })}\n`
+    );
+    writeLedger(momentDir, [
+      event({
+        ts: "2026-01-01T22:00:00.000Z",
+        agent: "dispatcher",
+        kind: "scan.finished",
+        data: { scanKind: "branch", result: "success", settleMs: 60000, settled: false }
+      })
+    ]);
+    writeShiftReport(shiftDir);
+    const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
+    expect(log).toContain("counts not settled after 60.00 s");
+  });
+
   it("shows not recorded in a shift report when ledgers are missing", () => {
     const root = tempDir();
     const shiftDir = join(root, "shift-empty");
@@ -409,6 +544,7 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("Merged: not recorded.");
     expect(markdown).toContain("Needs you: not recorded.");
+    expect(markdown).toContain("Bugs proven: not recorded.");
     expect(markdown).toContain(
       "## moment\n- Open issues in not recorded (all rules): before not recorded, after not recorded\n- Open issues in not recorded (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
     );
@@ -546,5 +682,85 @@ describe("writeMorningReport", () => {
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("started retry for target moment");
     expect(log).toContain("finished retry for target moment (merged 2, needs you 0)");
+  });
+
+  it("places the Bugs proven section right after the summary and lists proven and unproven items", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-1",
+        attempt: 1,
+        to: "investigator",
+        data: {
+          rule: "javascript:S2259",
+          file: "src/lib/a.js",
+          messages: [{ line: 1, message: "use Number" }]
+        }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "pr",
+        kind: "step.finished",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
+      }),
+      event({ itemId: "item-1", kind: "item.merged" }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-2",
+        attempt: 1,
+        to: "investigator",
+        data: { rule: "javascript:S3923", file: "src/lib/b.js" }
+      }),
+      event({
+        itemId: "item-2",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: { ok: true, proof: { noProof: "cannot observe from outside" } }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+    const lines = markdown.split("\n");
+    expect(lines.slice(2, 5)).toEqual([
+      "Run run-1: merged 1, needs you 0, crashes survived 0.",
+      "Sonar issues: before not recorded, after not recorded.",
+      "Unattended 0.00 h; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
+    ]);
+    expect(lines[5]).toBe("");
+    expect(lines[6]).toBe("## Bugs proven");
+    expect(markdown).toContain(
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+    );
+    expect(markdown).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
+  });
+
+  it("omits the Bugs proven section when there are no proof results", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started" }),
+      event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: true } })
+    ]);
+    expect(writeMorningReport(dir)).not.toContain("## Bugs proven");
   });
 });

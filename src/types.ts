@@ -124,6 +124,14 @@ export interface TirionConfig {
   profiles: Record<string, TirionProfile>;
 }
 
+export interface ProofConfig {
+  rules: string[];
+  file: string;
+  command: string;
+  hint: string;
+  timeoutMs?: number;
+}
+
 export interface PathsConfig {
   stateDir: string;
   runsDir: string;
@@ -139,6 +147,7 @@ export interface Config {
   rules: RulesConfig;
   limits: LimitsConfig;
   tirion: TirionConfig;
+  proof?: ProofConfig;
   paths: PathsConfig;
 }
 
@@ -293,6 +302,16 @@ export interface WorkspacePort {
   push(item: Item): Promise<PushResult>;
   /** Remove the item's worktree while keeping its branch. */
   cleanup(item: Item): Promise<void>;
+  /** Create or reuse a temporary worktree at the base commit for proof checks. */
+  prepareProof(item: Item): Promise<Workspace>;
+  /** Copy one file from the item's worktree into the proof worktree. */
+  copyProofFile(item: Item, relativePath: string): Promise<void>;
+  /** Run a command in the proof worktree with a timeout. */
+  runProof(item: Item, command: string, timeoutMs: number): Promise<CommandResult>;
+  /** Remove the proof worktree. */
+  cleanupProof(item: Item): Promise<void>;
+  /** True when the file exists in the item's worktree. */
+  proofFileExists(item: Item, relativePath: string): Promise<boolean>;
 }
 
 export interface TokenUsage {

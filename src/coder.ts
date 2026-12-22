@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sanitizeLesson } from "./lessons.ts";
+import { proofFileFor } from "./proof.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
@@ -143,15 +144,50 @@ function buildTask(request: CoderRequest, config: Config): string {
   if (note !== undefined) {
     lines.push("", "## Rule note", "", note);
   }
-  lines.push(
-    "",
-    "## Instructions",
-    "",
-    `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
-    "",
-    "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
-    ""
-  );
+  const proof = config.proof;
+  const isProof = proof !== undefined && proof.rules.includes(item.rule);
+  if (isProof) {
+    const proofFile = proofFileFor(proof, item.id);
+    lines.push(
+      "",
+      "## Proof test",
+      "",
+      "Do two things in one go:",
+      `1. Make the smallest fix in \`${item.file}\`.`,
+      "2. Create one new test file at `" + proofFile + "`.",
+      "",
+      "The test must fail on the old code because of this bug and pass on the fixed code.",
+      `Use the repo's own test style: ${proof.hint}`,
+      "Use only public behaviour. Do not use the network, the clock or random values."
+    );
+    if (item.rule === "S8786" || item.rule.endsWith(":S8786")) {
+      lines.push(
+        "For S8786, the test must run an input on which the old expression takes at least 2 seconds and the new one under 200 ms, and fail above 1 second."
+      );
+    }
+    lines.push(
+      "If the old behaviour cannot be shown to be wrong from outside, write no test (remove any existing file at that path) and end your final message with a line `NO-PROOF: <reason in one sentence>`."
+    );
+    lines.push(
+      "",
+      "## Instructions",
+      "",
+      `Edit only \`${item.file}\` and create only the new test file at \`${proofFile}\`; change only the faulty behaviour the test shows, keep everything else the same. Do not touch other tests or config.`,
+      "",
+      "Only edit those files. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
+      ""
+    );
+  } else {
+    lines.push(
+      "",
+      "## Instructions",
+      "",
+      `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
+      "",
+      "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
+      ""
+    );
+  }
   return lines.join("\n");
 }
 

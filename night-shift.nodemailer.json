@@ -63,6 +63,12 @@
       }
     }
   },
+  "proof": {
+    "rules": ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
+    "file": "test/night-shift/{id}-test.ts",
+    "command": "node --import tsx --test {file}",
+    "hint": "node:test with tsx: import { describe, it } from 'node:test'; import assert from 'node:assert/strict'; import the module from '../../src/.../index.js'; use describe/it and assert.*"
+  },
   "paths": {
     "stateDir": "state/nodemailer",
     "runsDir": "runs",

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
+import { collectBugsProven, renderBugsProven } from "./proof.ts";
 import type { LedgerEvent } from "./types.ts";
 
 const NOT_RECORDED = "not recorded";
@@ -442,12 +443,11 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     `Sonar issues: before ${formatCount(summaryBefore)}, after ${formatCount(summaryAfter)}.`,
     `Unattended ${formatHours(hours)}; tokens ${formatTokens(usage?.inputTokens ?? null)} in / ${formatTokens(usage?.cachedInputTokens ?? null)} cached / ${formatTokens(usage?.outputTokens ?? null)} out; cost ${formatCost(usage?.costInr ?? null)}.`
   ].join("\n");
+  const proofSection = renderBugsProven(events);
 
-  return [
-    `# Morning report — ${runId}`,
-    "",
-    summary,
-    "",
+  const parts = [`# Morning report — ${runId}`, "", summary, ""];
+  if (proofSection !== "") parts.push(proofSection, "");
+  parts.push(
     "## Merged",
     renderMerged(merged),
     "",
@@ -481,7 +481,8 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     "## Work repeated",
     renderRepeated(repeated),
     ""
-  ].join("\n");
+  );
+  return parts.join("\n");
 }
 
 /** Write runs/<runId>/MORNING.md from the run ledger and return its markdown. */
@@ -662,6 +663,9 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
   const failures: Failure[] = [];
   const repeated: RepeatedWork[] = [];
   const sonarSections: string[] = [];
+  const bugsLines: string[] = [];
+  let provenCount = 0;
+  let hasProofResults = false;
   const allTimes: number[] = [];
   let totalEvents = 0;
   let crashesSum = 0;
@@ -712,6 +716,10 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
       else usageCost += usage.costInr;
     }
     const sonar = extractSonar(events);
+    const bugs = collectBugsProven(events, target.repo);
+    if (bugs.hasResults) hasProofResults = true;
+    bugsLines.push(...bugs.lines);
+    provenCount += bugs.provenCount;
     const sectionLines = [`## ${target.repo}`, renderSonarSection(sonar)];
     const retryLine = renderTargetRetry(extractTargetRetry(shiftEvents, target.repo));
     if (retryLine !== null) sectionLines.push(retryLine);
@@ -750,10 +758,12 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
     failures.length === 0
       ? "nothing recorded"
       : `${failures.length} failure${failures.length === 1 ? "" : "s"}`;
+  const provenSummary = hasEvents ? provenCount : null;
   const summary = [
     `Merged: ${formatCount(mergedCount)}.`,
     `Needs you: ${formatCount(needsYouCount)}.`,
-    `What went wrong: ${whatWentWrong}.`
+    `What went wrong: ${whatWentWrong}.`,
+    `Bugs proven: ${formatCount(provenSummary)}.`
   ].join("\n");
   const needsYouText =
     needsYou.length === 0
@@ -778,11 +788,10 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
                 `- \`${entry.itemId}\` attempt ${entry.attempt} step \`${entry.step}\`: ${entry.count} step.finished events`
             )
             .join("\n");
-  return [
-    `# Morning report — ${shiftId}`,
-    "",
-    summary,
-    "",
+  const proofSection = hasProofResults ? ["## Bugs proven", "", ...bugsLines].join("\n") : "";
+  const parts = [`# Morning report — ${shiftId}`, "", summary, ""];
+  if (proofSection !== "") parts.push(proofSection, "");
+  parts.push(
     "## Needs you",
     needsYouText,
     "",
@@ -807,7 +816,8 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
     ""
-  ].join("\n");
+  );
+  return parts.join("\n");
 }
 
 function formatLocalTime(date: Date): string {
@@ -881,7 +891,17 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const result = firstString(data, ["result"]) ?? (data.ok === true ? "success" : "finished");
       const reason = firstString(data, ["reason"]);
       const settleMs = firstNumber(data, ["settleMs"]);
-      const settle = settleMs === null ? "" : `, settled in ${(settleMs / 1000).toFixed(2)} s`;
+      const settled = data.settled;
+      let settle = "";
+      if (settleMs !== null) {
+        const seconds = (settleMs / 1000).toFixed(2);
+        settle =
+          settled === false
+            ? `, counts not settled after ${seconds} s`
+            : `, settled in ${seconds} s`;
+      } else if (settled === false) {
+        settle = ", counts not settled";
+      }
       return `finished ${kind} scan: ${result}${settle}${reason === null ? "" : ` (${reason})`}`;
     }
     default:

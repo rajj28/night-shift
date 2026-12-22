@@ -499,4 +499,68 @@ describe("createTirionCoder", () => {
     expect(result.summary).toBe("Tirion timed out");
     expect(result.serviceProblem).toBeUndefined();
   });
+
+  it("asks for the fix and a proof test in one go for a proof item", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    config.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test and assert."
+    };
+    const item = makeItem();
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("## Proof test");
+    expect(task).toContain("test/proof/rule-file.test.js");
+    expect(task).toContain("Use node:test and assert.");
+    expect(task).toContain("fail on the old code");
+    expect(task).toContain("pass on the fixed code");
+    expect(task).toContain("public behaviour");
+    expect(task).toContain("network, the clock or random values");
+    expect(task).toContain("NO-PROOF:");
+    expect(task).toContain("Edit only `file.js` and create only the new test file");
+    expect(task).toContain(
+      "change only the faulty behaviour the test shows, keep everything else the same."
+    );
+    expect(task).not.toContain("Keep behaviour the same");
+    expect(task).not.toContain("For S8786");
+  });
+
+  it("adds the S8786 timing requirement to the proof task", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    config.proof = {
+      rules: ["javascript:S8786"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test and assert."
+    };
+    const item = makeItem("s8786-file");
+    item.rule = "javascript:S8786";
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("at least 2 seconds");
+    expect(task).toContain("under 200 ms");
+    expect(task).toContain("fail above 1 second");
+  });
 });

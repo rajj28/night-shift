@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkDiff } from "../src/guard.ts";
-import type { Item, LimitsConfig } from "../src/types.ts";
+import type { Item, LimitsConfig, ProofConfig } from "../src/types.ts";
 
 function item(file = "lib/foo.js"): Item {
   return {
@@ -29,6 +29,28 @@ function diffFor(file: string, added: string[] = [], removed: string[] = []): st
     ...added.map((line) => `+${line}`)
   ];
   return `${lines.join("\n")}\n`;
+}
+
+function newFileDiff(file: string, added: string[]): string {
+  const lines = [
+    `diff --git a/${file} b/${file}`,
+    "new file mode 100644",
+    "--- /dev/null",
+    `+++ b/${file}`,
+    `@@ -0,0 +1,${added.length} @@`,
+    ...added.map((line) => `+${line}`)
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+function proofConfig(overrides: Partial<ProofConfig> = {}): ProofConfig {
+  return {
+    rules: ["javascript:S1481"],
+    file: "test/proof/{id}.test.js",
+    command: "node --test {file}",
+    hint: "Use node:test.",
+    ...overrides
+  };
 }
 
 describe("checkDiff", () => {
@@ -203,5 +225,72 @@ describe("checkDiff", () => {
     expect(result.ok).toBe(true);
     expect(result.changedLines).toBe(2);
     expect(result.files).toEqual(["lib/foo.js"]);
+  });
+
+  it("allows one new proof file with an assertion and does not count it towards maxChangedLines", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const proofLines = ["import test from 'node:test';", "test('proof', () => {", "  assert.equal(1, 1);", "});"];
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"], ["var x = 1;"])}${newFileDiff(proofFile, proofLines)}`;
+    const result = checkDiff(diff, item(), limits(2), proofConfig());
+    expect(result.ok).toBe(true);
+    expect(result.findings).toEqual([]);
+    expect(result.files).toEqual(["lib/foo.js", proofFile]);
+    expect(result.changedLines).toBe(6);
+  });
+
+  it("rejects a proof file that is not new", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${diffFor(proofFile, ["assert.equal(1, 1);"])}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain(`proof file must be a new file: ${proofFile}`);
+  });
+
+  it("rejects a proof file with no assertion", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${newFileDiff(proofFile, ["const x = 1;"])}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain(`proof file has no assertion: ${proofFile}`);
+  });
+
+  it("rejects a proof file longer than 80 lines", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const lines = Array.from({ length: 81 }, (_, index) =>
+      index === 0 ? "assert.equal(1, 1);" : `// line ${index}`
+    );
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${newFileDiff(proofFile, lines)}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContain(`proof file has 81 lines, limit is 80`);
+  });
+
+  it("rejects a proof file with .skip, .only, .todo or analysis suppressions", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${newFileDiff(proofFile, [
+      "assert.equal(1, 1);",
+      "it.skip('x', () => {});",
+      "// NOSONAR"
+    ])}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig());
+    expect(result.ok).toBe(false);
+    expect(result.findings.some((finding) => finding.includes("adds .skip/.only/.todo"))).toBe(true);
+    expect(result.findings.some((finding) => finding.includes("adds analysis suppression"))).toBe(true);
+  });
+
+  it("rejects a third file even for a proof item", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${newFileDiff(proofFile, ["assert.equal(1, 1);"])}${diffFor("lib/bar.js", ["const y = 2;"])}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig());
+    expect(result.ok).toBe(false);
+    expect(result.findings.some((finding) => finding.includes("file outside item: lib/bar.js"))).toBe(true);
+  });
+
+  it("still rejects an extra file for a non-proof item", () => {
+    const proofFile = "test/proof/javascript-s1481-lib-foo-js.test.js";
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"])}${newFileDiff(proofFile, ["assert.equal(1, 1);"])}`;
+    const result = checkDiff(diff, item(), limits(), proofConfig({ rules: ["javascript:S9999"] }));
+    expect(result.ok).toBe(false);
+    expect(result.findings.some((finding) => finding.includes("file outside item"))).toBe(true);
   });
 });

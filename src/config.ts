@@ -6,6 +6,7 @@ import type {
   LimitsConfig,
   PathsConfig,
   PricingConfig,
+  ProofConfig,
   RulesConfig,
   SonarConfig,
   SonarScanMode,
@@ -156,6 +157,35 @@ function parseTirion(value: unknown): TirionConfig {
   return { modelProfile, profiles };
 }
 
+function isSafeRelativePath(value: string): boolean {
+  if (value.startsWith("/") || value.startsWith("\\")) return false;
+  if (/^[A-Za-z]:/.test(value)) return false;
+  return !value.split(/[\\/]+/).includes("..");
+}
+
+export const DEFAULT_PROOF_TIMEOUT_MS = 120_000;
+
+function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
+  const raw = requireRecord(value, "proof");
+  const proofRules = requireStringArray(raw.rules, "proof.rules");
+  for (const rule of proofRules) {
+    if (!rules.allow.includes(rule)) {
+      fail(`proof.rules entry "${rule}" must be in rules.allow`);
+    }
+  }
+  const file = requireString(raw.file, "proof.file");
+  if (!file.includes("{id}")) fail("proof.file must contain {id}");
+  if (!isSafeRelativePath(file)) fail("proof.file must be a relative path without ..");
+  const command = requireString(raw.command, "proof.command");
+  if (!command.includes("{file}")) fail("proof.command must contain {file}");
+  const hint = requireString(raw.hint, "proof.hint");
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_PROOF_TIMEOUT_MS
+      : requireNumber(raw.timeoutMs, "proof.timeoutMs", 1);
+  return { rules: proofRules, file, command, hint, timeoutMs };
+}
+
 function parsePaths(value: unknown): PathsConfig {
   const raw = requireRecord(value, "paths");
   return {
@@ -175,14 +205,17 @@ export function loadConfig(path: string): Config {
     throw new Error(`Cannot read config ${path}: ${(error as Error).message}`);
   }
   const raw = requireRecord(parsed, "config");
+  const rules = parseRules(raw.rules);
+  const proof = raw.proof === undefined ? undefined : parseProof(raw.proof, rules);
   return {
     target: parseTarget(raw.target),
     github: parseGithub(raw.github),
     sonar: parseSonar(raw.sonar),
     commands: parseCommands(raw.commands),
-    rules: parseRules(raw.rules),
+    rules,
     limits: parseLimits(raw.limits),
     tirion: parseTirion(raw.tirion),
+    ...(proof !== undefined ? { proof } : {}),
     paths: parsePaths(raw.paths)
   };
 }

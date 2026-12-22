@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { defineHarness } from "@future-agi/omega-sdk";
 import { readSecret } from "./config.ts";
 import type {
@@ -117,6 +117,24 @@ function workspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
     path: resolve(repoRoot, config.paths.worktreesDir, item.id),
     baseBranch: config.target.branch
   };
+}
+
+function proofWorkspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  return {
+    itemId: `${item.id}-proof`,
+    branch: `proof/${item.id}`,
+    path: resolve(repoRoot, config.paths.worktreesDir, `${item.id}-proof`),
+    baseBranch: config.target.branch
+  };
+}
+
+function safeJoin(root: string, relativePath: string): string {
+  const base = resolve(root);
+  const target = resolve(base, relativePath);
+  if (target !== base && !target.startsWith(`${base}${sep}`)) {
+    throw new Error(`Path escapes worktree: ${relativePath}`);
+  }
+  return target;
 }
 
 function authEnv(): NodeJS.ProcessEnv {
@@ -283,21 +301,20 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
   };
 }
 
-async function run(
+async function runInWorkspace(
   config: Config,
-  repoRoot: string,
   item: Item,
+  workspacePath: string,
   command: string,
   timeoutMs: number
 ): Promise<CommandResult> {
-  const workspace = workspaceFor(config, repoRoot, item);
   const tokens = tokenize(command);
   const program = tokens[0];
   if (program === undefined) throw new Error("Command is empty");
   const args = tokens.slice(1);
   let captured: CommandResult | undefined;
   const provider = createWorktreeProvider({
-    workspacePath: workspace.path,
+    workspacePath,
     itemId: item.id,
     timeoutMs,
     onResult: (result) => {
@@ -325,6 +342,28 @@ async function run(
   } finally {
     await harness.stop();
   }
+}
+
+async function run(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  command: string,
+  timeoutMs: number
+): Promise<CommandResult> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  return runInWorkspace(config, item, workspace.path, command, timeoutMs);
+}
+
+async function runProof(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  command: string,
+  timeoutMs: number
+): Promise<CommandResult> {
+  const workspace = proofWorkspaceFor(config, repoRoot, item);
+  return runInWorkspace(config, item, workspace.path, command, timeoutMs);
 }
 
 async function commit(config: Config, repoRoot: string, item: Item, message: string): Promise<CommitResult> {
@@ -358,16 +397,58 @@ async function push(config: Config, repoRoot: string, item: Item): Promise<PushR
   return { branch: workspace.branch, sha, pushed: true };
 }
 
-async function cleanup(config: Config, repoRoot: string, item: Item): Promise<void> {
-  const workspace = workspaceFor(config, repoRoot, item);
-  if (existsSync(workspace.path)) {
-    const result = await runFile("git", ["worktree", "remove", "--force", workspace.path], {
+async function removeWorktree(repoRoot: string, path: string): Promise<void> {
+  if (existsSync(path)) {
+    const result = await runFile("git", ["worktree", "remove", "--force", path], {
       cwd: repoRoot,
       timeoutMs: GIT_TIMEOUT_MS
     });
-    if (result.exitCode !== 0) rmSync(workspace.path, { recursive: true, force: true });
+    if (result.exitCode !== 0) rmSync(path, { recursive: true, force: true });
   }
   await runFile("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
+}
+
+async function cleanup(config: Config, repoRoot: string, item: Item): Promise<void> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  await removeWorktree(repoRoot, workspace.path);
+}
+
+async function prepareProof(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
+  const workspace = proofWorkspaceFor(config, repoRoot, item);
+  await fetchOrigin(repoRoot, workspace.baseBranch);
+  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
+  await git(repoRoot, ["worktree", "prune"]);
+  await removeWorktree(repoRoot, workspace.path);
+  mkdirSync(dirname(workspace.path), { recursive: true });
+  await git(repoRoot, ["worktree", "add", "--detach", workspace.path, baseRef]);
+  return workspace;
+}
+
+async function copyProofFile(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  relativePath: string
+): Promise<void> {
+  const source = safeJoin(workspaceFor(config, repoRoot, item).path, relativePath);
+  const target = safeJoin(proofWorkspaceFor(config, repoRoot, item).path, relativePath);
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(source, target);
+}
+
+async function cleanupProof(config: Config, repoRoot: string, item: Item): Promise<void> {
+  const workspace = proofWorkspaceFor(config, repoRoot, item);
+  await removeWorktree(repoRoot, workspace.path);
+}
+
+async function proofFileExists(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  relativePath: string
+): Promise<boolean> {
+  const path = safeJoin(workspaceFor(config, repoRoot, item).path, relativePath);
+  return existsSync(path) && statSync(path).isFile();
 }
 
 /** Create the workspace port backed by git worktrees in the current repository. */
@@ -380,6 +461,11 @@ export function createWorkspace(config: Config, options: WorkspaceOptions = {}):
     run: (item, command, timeoutMs) => run(config, repoRoot(), item, command, timeoutMs),
     commit: (item, message) => commit(config, repoRoot(), item, message),
     push: (item) => push(config, repoRoot(), item),
-    cleanup: (item) => cleanup(config, repoRoot(), item)
+    cleanup: (item) => cleanup(config, repoRoot(), item),
+    prepareProof: (item) => prepareProof(config, repoRoot(), item),
+    copyProofFile: (item, relativePath) => copyProofFile(config, repoRoot(), item, relativePath),
+    runProof: (item, command, timeoutMs) => runProof(config, repoRoot(), item, command, timeoutMs),
+    cleanupProof: (item) => cleanupProof(config, repoRoot(), item),
+    proofFileExists: (item, relativePath) => proofFileExists(config, repoRoot(), item, relativePath)
   };
 }

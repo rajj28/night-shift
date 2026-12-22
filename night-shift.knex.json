@@ -67,6 +67,12 @@
       }
     }
   },
+  "proof": {
+    "rules": ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+    "file": "test/unit/night-shift/{id}.js",
+    "command": "npx mocha --exit {file}",
+    "hint": "Mocha tests: const { expect } = require('chai'); describe('...', () => { it('...', () => { expect(...).to.equal(...); }); }); require the module under test from ../../../lib/..."
+  },
   "paths": {
     "stateDir": "state/knex",
     "runsDir": "runs",
