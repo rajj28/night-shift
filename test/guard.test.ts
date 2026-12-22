@@ -459,4 +459,19 @@ describe("checkDiff", () => {
       expect(result.ok, line).toBe(false);
     }
   });
+
+  it("handles 50,000-character hostile inputs quickly", () => {
+    const cases = [
+      `const x = 1;${' '.repeat(50_000)}y`,
+      `require${' '.repeat(50_000)}('http')`,
+      `try { x(); } catch${' '.repeat(50_000)}(e) {}`,
+      `const x = 1;${'\u0000'.repeat(50_000)}`
+    ];
+    for (const line of cases) {
+      const started = Date.now();
+      const result = checkDiff(diffFor("lib/foo.js", [line]), item(), limits());
+      expect(result.ok).toBe(false);
+      expect(Date.now() - started).toBeLessThan(200);
+    }
+  });
 });

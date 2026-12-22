@@ -719,3 +719,20 @@ describe("briefSection and validateBrief", () => {
     expect(validateBrief(missing)).toBeUndefined();
   });
 });
+
+describe("code fence parsing", () => {
+  it("handles a 50,000-character fence quickly", async () => {
+    const root = setupSource();
+    const model = functionModel({
+      respond: () => "```json" + " ".repeat(50_000) + JSON.stringify(BRIEF) + "```"
+    });
+    const started = Date.now();
+    const result = await createOmegaInvestigator(makeConfig(root), { provider: model }).investigate({
+      item: makeItem(),
+      workspace: makeWorkspace(root)
+    });
+    expect(result.ok).toBe(true);
+    expect(result.brief).toEqual(BRIEF);
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+});

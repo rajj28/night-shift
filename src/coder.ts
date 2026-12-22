@@ -4,6 +4,7 @@ import { runTracked, type TrackedResult } from "./children.ts";
 import { briefSection } from "./investigator.ts";
 import { sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
+import { matchesStatusPattern } from "./http.ts";
 import { childEnv } from "./worktree.ts";
 import type { CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
 
@@ -15,7 +16,6 @@ const NOT_COMPLETED_NOTE =
 
 const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i,
-  /\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|402|403|429|5\d\d)\b/i,
   /\b(?:401|402|403|429)\s+(?:unauthorized|payment required|forbidden|too many requests)\b/i,
   /\b5\d\d\s+(?:internal server error|bad gateway|service unavailable|gateway timeout)\b/i,
   /rate.?limit|too many requests|quota|credit|insufficient|payment required|unauthorized|forbidden|invalid api key|api key|authentication|provider|unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|socket hang up|network|connection refused|connection reset|service unavailable|overloaded|timed out|timeout/i
@@ -197,6 +197,7 @@ function usageHasTokens(usage: TirionTurnUsage | undefined): boolean {
 }
 
 function isTirionServiceText(text: string): boolean {
+  if (matchesStatusPattern(text)) return true;
   return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
 }
 

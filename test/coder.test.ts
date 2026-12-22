@@ -761,4 +761,20 @@ describe("createTirionCoder", () => {
     const entries = readFileSync(logFile, "utf8").trim().split("\n");
     expect(entries).toHaveLength(2);
   });
+
+  it("classifies a status code after a long whitespace run as a service problem", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_NO_USAGE = "1";
+    process.env.STUB_TIRION_ERROR = `status${" ".repeat(50_000)}401`;
+    const item = makeItem();
+    const result = await createTirionCoder(makeConfig(root)).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(result.serviceProblem).toBe(true);
+  });
 });

@@ -16,6 +16,13 @@ interface QueueFile {
   items: Item[];
 }
 
+/** Compare two strings by UTF-16 code units, for Array.prototype.sort. */
+export function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function cloneItem(item: Item): Item {
   return structuredClone(item);
 }
@@ -84,7 +91,7 @@ export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
       if (group === undefined) byFile.set(file, [issue]);
       else group.push(issue);
     }
-    for (const file of [...byFile.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (const file of [...byFile.keys()].sort(compareStrings)) {
       const group = byFile.get(file) ?? [];
       items.push({
         id: itemId(rule, file),

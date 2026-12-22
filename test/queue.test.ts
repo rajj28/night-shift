@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
+import { compareStrings, heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
 import type { Config, Item, SonarIssue } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -340,5 +340,17 @@ describe("issuesToItems", () => {
       config()
     );
     expect(items.map((entry) => entry.file)).toEqual(["src/lib/A.js", "src/lib/B.js", "src/lib/a.js"]);
+  });
+});
+
+describe("compareStrings", () => {
+  it("orders by code units and handles equal and hostile strings", () => {
+    expect(["b", "A", "a"].sort(compareStrings)).toEqual(["A", "a", "b"]);
+    expect(compareStrings("a", "a")).toBe(0);
+    expect(compareStrings("", "a")).toBe(-1);
+    const hostile = "a".repeat(50_000);
+    const started = Date.now();
+    expect(compareStrings(hostile, `${hostile}b`)).toBe(-1);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 });

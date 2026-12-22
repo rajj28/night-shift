@@ -491,4 +491,14 @@ describe("createLessons", () => {
     const reopened = createLessons(config, { store: recallStore([old]) });
     expect(await reopened.recall(rule)).toEqual([]);
   });
+
+  it("flags status codes and handles a 50,000-character hostile reason quickly", () => {
+    expect(isInfrastructureProblem("gate", "status 429")).toBe(true);
+    expect(isInfrastructureProblem("gate", "status code 503")).toBe(true);
+    expect(isInfrastructureProblem("gate", "status 500")).toBe(false);
+    const hostile = `status${" ".repeat(50_000)}x`;
+    const started = Date.now();
+    expect(isInfrastructureProblem("gate", hostile)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(200);
+  });
 });

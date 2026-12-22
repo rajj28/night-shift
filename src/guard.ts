@@ -26,16 +26,12 @@ const ANALYSIS_SUPPRESSION = /nosonar|eslint-disable|@ts-ignore|@ts-nocheck|@ts-
 const TEST_DECLARATION = /\b(?:it|describe)\s*\(/;
 const ASSERTION = /\b(?:assert|expect)\b/;
 
-const NUL_BYTE = /\u0000/;
 const INLINE_ESLINT = /\/\*[ \t\r\n]*(?:eslint-env\b|eslint\b)/;
 const HIDDEN_CHAR = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029]|\r(?=[^\n])/;
-const LONG_WHITESPACE = /[^\S\n]{100,}\S/;
 const EVAL_CALL = /(?<![.\w])eval\(/;
 const NEW_FUNCTION = /\bnew\s+Function\(/;
-const NETWORK_IMPORT = /\b(?:require|import|from)\s*\(?\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns|child_process)['"]/;
 const BARE_FETCH = /(?<![.\w])fetch\(/;
 const NEW_NETWORK = /\bnew\s+(?:WebSocket|XMLHttpRequest)\b/;
-const EMPTY_CATCH = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/;
 const CREDENTIAL = /(?:password|passwd|secret|api_?key|token)\w*['"]?\s*[:=]\s*['"][^'"\s]{8,}['"]/i;
 
 function normalizePath(path: string): string {
@@ -178,6 +174,128 @@ function isProtectedConfig(path: string): boolean {
   if (base === "sonar-project.properties") return true;
   if (path === ".github" || path.startsWith(".github/")) return true;
   return false;
+}
+
+function isWordChar(ch: string): boolean {
+  if (ch === "") return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch !== "" && /\s/.test(ch);
+}
+
+function countOccurrences(text: string, needle: string): number {
+  let count = 0;
+  let index = text.indexOf(needle);
+  while (index !== -1) {
+    count += 1;
+    index = text.indexOf(needle, index + needle.length);
+  }
+  return count;
+}
+
+function countLongWhitespaceRuns(text: string): number {
+  let count = 0;
+  let run = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text.charAt(index);
+    if (ch !== "\n" && isWhitespaceChar(ch)) {
+      run += 1;
+    } else if (run >= 100 && !isWhitespaceChar(ch)) {
+      count += 1;
+      run = 0;
+    } else {
+      run = 0;
+    }
+  }
+  return count;
+}
+
+function matchNetworkImportAt(text: string, index: number): number {
+  const keywords = ["require", "import", "from"];
+  let keywordLength = 0;
+  for (const keyword of keywords) {
+    if (text.startsWith(keyword, index)) {
+      keywordLength = keyword.length;
+      break;
+    }
+  }
+  if (keywordLength === 0) return -1;
+  let pos = index + keywordLength;
+  while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  if (text.charAt(pos) === "(") {
+    pos += 1;
+    while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  }
+  const quote = text.charAt(pos);
+  if (quote !== "'" && quote !== '"') return -1;
+  pos += 1;
+  if (text.startsWith("node:", pos)) pos += 5;
+  const modules = ["http", "https", "http2", "net", "tls", "dgram", "dns", "child_process"];
+  for (const moduleName of modules) {
+    if (!text.startsWith(moduleName, pos)) continue;
+    const endQuote = text.charAt(pos + moduleName.length);
+    if (endQuote === "'" || endQuote === '"') return pos + moduleName.length + 1;
+  }
+  return -1;
+}
+
+function countNetworkImports(text: string): number {
+  let count = 0;
+  let index = 0;
+  while (index < text.length) {
+    if (index === 0 || !isWordChar(text.charAt(index - 1))) {
+      const end = matchNetworkImportAt(text, index);
+      if (end !== -1) {
+        count += 1;
+        index = end;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return count;
+}
+
+function matchEmptyCatchAt(text: string, index: number): number {
+  if (!text.startsWith("catch", index)) return -1;
+  let pos = index + 5;
+  while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  if (text.charAt(pos) === "(") {
+    const close = text.indexOf(")", pos + 1);
+    if (close === -1) return -1;
+    pos = close + 1;
+    while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  }
+  if (text.charAt(pos) !== "{") return -1;
+  pos += 1;
+  while (pos < text.length && isWhitespaceChar(text.charAt(pos))) pos += 1;
+  if (text.charAt(pos) !== "}") return -1;
+  return pos + 1;
+}
+
+function countEmptyCatches(text: string): number {
+  let count = 0;
+  let index = 0;
+  while (index < text.length) {
+    if (index === 0 || !isWordChar(text.charAt(index - 1))) {
+      const end = matchEmptyCatchAt(text, index);
+      if (end !== -1) {
+        count += 1;
+        index = end;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return count;
 }
 
 function countMatches(text: string, pattern: RegExp): number {
@@ -324,7 +442,7 @@ export function checkDiff(
     const addedText = file.added.join("\n");
     const removedText = file.removed.join("\n");
     if (file.binary) findings.push(`binary file changed: ${file.path}`);
-    if (newlyAdded(addedText, removedText, NUL_BYTE)) {
+    if (countOccurrences(addedText, "\0") > countOccurrences(removedText, "\0")) {
       findings.push(`adds a NUL byte in ${file.path}`);
     }
     if (
@@ -339,7 +457,7 @@ export function checkDiff(
     if (newlyAdded(addedText, removedText, HIDDEN_CHAR)) {
       findings.push(`adds hidden characters in ${file.path}`);
     }
-    if (newlyAdded(addedText, removedText, LONG_WHITESPACE)) {
+    if (countLongWhitespaceRuns(addedText) > countLongWhitespaceRuns(removedText)) {
       findings.push(`adds a long whitespace run in ${file.path}`);
     }
     for (const line of file.added) {
@@ -370,7 +488,7 @@ export function checkDiff(
       if (newlyAdded(addedText, removedText, NEW_FUNCTION)) {
         findings.push(`adds new Function( in ${file.path}`);
       }
-      if (newlyAdded(addedText, removedText, NETWORK_IMPORT)) {
+      if (countNetworkImports(addedText) > countNetworkImports(removedText)) {
         findings.push(`adds network or process access in ${file.path}`);
       }
       if (newlyAdded(addedText, removedText, BARE_FETCH)) {
@@ -379,7 +497,7 @@ export function checkDiff(
       if (newlyAdded(addedText, removedText, NEW_NETWORK)) {
         findings.push(`adds network access in ${file.path}`);
       }
-      if (countMatches(codeText(file.added), EMPTY_CATCH) > countMatches(codeText(file.removed), EMPTY_CATCH)) {
+      if (countEmptyCatches(codeText(file.added)) > countEmptyCatches(codeText(file.removed))) {
         findings.push(`adds an empty catch block in ${file.path}`);
       }
       if (newlyAdded(addedText, removedText, CREDENTIAL)) {

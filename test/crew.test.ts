@@ -2733,4 +2733,16 @@ describe("createCrew", () => {
       );
     expect(handoffsAfter).toHaveLength(1);
   });
+
+  it("strips trailing slashes from the Sonar host in the gate link", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.sonar.hostUrl = "https://sonarcloud.io///";
+    await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const gateEvent = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "gate");
+    expect(String(gateEvent?.data?.gateUrl)).toBe(
+      "https://sonarcloud.io/project/issues?id=rajj28_express"
+    );
+  });
 });

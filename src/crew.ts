@@ -27,6 +27,7 @@ import type {
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
+import { stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
@@ -1048,7 +1049,7 @@ function gitBinary(): string {
   for (const candidate of ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"]) {
     if (existsSync(candidate)) return candidate;
   }
-  return "git";
+  throw new Error("git not found at /usr/bin/git, /usr/local/bin/git or /bin/git");
 }
 
 function gitOutput(cwd: string, args: string[]): Promise<string> {
@@ -1765,7 +1766,7 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   if (pr === null) {
     return { ok: false, findings: ["pull request not found"], error: "pull request not found" };
   }
-  const gateUrl = `${deps.config.sonar.hostUrl.replace(/\/+$/, "")}/project/issues?id=${encodeURIComponent(deps.config.sonar.projectKey)}`;
+  const gateUrl = `${stripTrailingSlashes(deps.config.sonar.hostUrl)}/project/issues?id=${encodeURIComponent(deps.config.sonar.projectKey)}`;
   if (pr.merged) {
     return {
       ok: true,

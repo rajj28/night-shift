@@ -116,18 +116,7 @@ function equalsIgnoreCase(text: string, index: number, word: string): boolean {
   return text.slice(index, index + word.length).toLowerCase() === word;
 }
 
-function matchesStatusDigits(text: string, index: number): boolean {
-  const three = text.slice(index, index + 3);
-  if (three === "401" || three === "402" || three === "403" || three === "429") return true;
-  if (three.length !== 3 || three.charAt(0) !== "5") return false;
-  return isDigit(three.charAt(1)) && isDigit(three.charAt(2));
-}
-
-/**
- * Match the old /\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|402|403|429|5\d\d)\b/i
- * pattern without any backtracking.
- */
-export function matchesStatusPattern(text: string): boolean {
+function matchesStatusWith(text: string, isCode: (three: string) => boolean): boolean {
   for (let index = 0; index + 6 <= text.length; index += 1) {
     if (index > 0 && isWordChar(text.charAt(index - 1))) continue;
     if (!equalsIgnoreCase(text, index, "status")) continue;
@@ -143,10 +132,30 @@ export function matchesStatusPattern(text: string): boolean {
       pos += 1;
       while (pos < text.length && isWhitespace(text.charAt(pos))) pos += 1;
     }
-    if (!matchesStatusDigits(text, pos)) continue;
+    const three = text.slice(pos, pos + 3);
+    if (three.length !== 3 || !isCode(three)) continue;
     const after = pos + 3;
     if (after < text.length && isWordChar(text.charAt(after))) continue;
     return true;
   }
   return false;
+}
+
+function isCoderStatus(three: string): boolean {
+  if (three === "401" || three === "402" || three === "403" || three === "429") return true;
+  return three.charAt(0) === "5" && isDigit(three.charAt(1)) && isDigit(three.charAt(2));
+}
+
+/**
+ * Match the old /\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|402|403|429|5\d\d)\b/i
+ * pattern without any backtracking.
+ */
+export function matchesStatusPattern(text: string): boolean {
+  return matchesStatusWith(text, isCoderStatus);
+}
+
+/** Match the old status pattern with an explicit set of three-digit codes. */
+export function matchesStatusCodes(text: string, codes: readonly string[]): boolean {
+  const set = new Set(codes);
+  return matchesStatusWith(text, (three) => set.has(three));
 }

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
+import { compareStrings } from "./queue.ts";
 import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
 import { collectBugsProven } from "./proof.ts";
 import {
@@ -256,7 +257,7 @@ function renderTargetFailureEntries(shiftEvents: ShiftEvent[], targets: ShiftTar
   }
   const ordered = [
     ...targets.map((target) => target.repo).filter((repo) => repos.has(repo)),
-    ...[...repos].filter((repo) => !targets.some((target) => target.repo === repo)).sort()
+    ...[...repos].filter((repo) => !targets.some((target) => target.repo === repo)).sort(compareStrings)
   ];
   const entries: string[] = [];
   for (const repo of ordered) {

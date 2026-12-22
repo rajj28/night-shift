@@ -208,4 +208,11 @@ describe("acquireStateLock", () => {
     second.release();
     expect(existsSync(join(dir, "lock.json"))).toBe(false);
   });
+
+  it("returns null for invalid pids and an identity for the current process", () => {
+    expect(processIdentity(0)).toBeNull();
+    expect(processIdentity(-1)).toBeNull();
+    const identity = processIdentity(process.pid);
+    expect(identity?.pid).toBe(process.pid);
+  });
 });
