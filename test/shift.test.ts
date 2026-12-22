@@ -571,16 +571,16 @@ describe("loadShiftConfig", () => {
     const loaded = loadShiftConfig(join(process.cwd(), "shift.json"));
     expect(loaded.config.nightHours).toBe(8);
     expect(loaded.config.targets).toEqual([
+      "night-shift.mathjs.json",
       "night-shift.nodemailer.json",
-      "night-shift.knex.json",
       "night-shift.config.json",
-      "night-shift.mathjs.json"
+      "night-shift.knex.json"
     ]);
     expect(loaded.targets.map((target) => target.config.target.repo)).toEqual([
+      "mathjs",
       "nodemailer",
-      "knex",
       "moment",
-      "mathjs"
+      "knex"
     ]);
   });
 });

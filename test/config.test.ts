@@ -296,14 +296,11 @@ describe("loadConfig", () => {
     });
     expect(mathjs.commands.lint).toContain("--no-eslintrc");
     expect(mathjs.rules.allow).toEqual([
-      "javascript:S7773",
-      "javascript:S7767",
       "javascript:S5850",
       "javascript:S8786"
     ]);
     expect(mathjs.rules.include).toEqual(["src/"]);
     expect(mathjs.rules.exclude).toEqual(["test/"]);
-    expect(mathjs.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
     for (const rule of Object.keys(mathjs.rules.notes ?? {})) {
       expect(mathjs.rules.allow).toContain(rule);
     }
@@ -319,7 +316,8 @@ describe("loadConfig", () => {
       expect(mathjs.rules.allow).toContain(rule);
     }
     expect(mathjs.reports?.map((report) => report.number)).toEqual([
-      3829, 3854, 3765, 3777, 3888, 3813, 3787
+      3829, 3854, 3765, 3777, 3888, 3813, 3787,
+      3883, 3729, 3754, 3862, 3849, 3890, 1724, 3820, 3766
     ]);
     expect(mathjs.reports?.[0]).toEqual({
       number: 3829,

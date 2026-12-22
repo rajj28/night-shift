@@ -22,8 +22,6 @@
   },
   "rules": {
     "allow": [
-      "javascript:S7773",
-      "javascript:S7767",
       "javascript:S5850",
       "javascript:S8786"
     ],
@@ -32,10 +30,7 @@
     ],
     "exclude": [
       "test/"
-    ],
-    "notes": {
-      "javascript:S7767": "~~x turns NaN, undefined and null into 0, but Math.trunc does not turn NaN or undefined into 0. Only replace it where the value is always a finite number, or keep the 0 fallback."
-    }
+    ]
   },
   "limits": {
     "retries": 2,
@@ -115,6 +110,69 @@
       "title": "mod returns a negative remainder for positive numbers",
       "file": "src/plain/number/arithmetic.js",
       "symptom": "math.mod(1999999999999, 1000000000000) returns -1 (correct: 999999999999) and math.mod(1e17, 7) returns 0 (correct: 5). Both inputs are exact integers. The sign rule for negative numbers and the results for fractions such as mod(8.2, 3) must not change."
+    },
+    {
+      "number": 3883,
+      "project": "mathjs",
+      "title": "corr returns Infinity for perfectly correlated Unix timestamps",
+      "file": "src/function/statistics/corr.js",
+      "symptom": "math.corr([1700000000, 1700000001, 1700000002], [10, 20, 30]) returns Infinity; the correct value is 1. math.corr of those timestamps with themselves returns NaN; the correct value is 1. Subtracting a constant from the timestamps gives the right answer, so large values lose their variance."
+    },
+    {
+      "number": 3729,
+      "project": "mathjs",
+      "title": "Engineering notation returns 0 for BigNumbers of 1e324 and above",
+      "file": "src/utils/bignumber/formatter.js",
+      "symptom": "math.format(math.bignumber('1e324'), { notation: 'engineering' }) returns '0e+324'; correct is '1e+324'. For '1.23e324' it returns '0e+324'; correct is '1.23e+324'. Very small BigNumbers such as '1e-400' must be right too."
+    },
+    {
+      "number": 3754,
+      "project": "mathjs",
+      "title": "Hyperbolic functions overflow or lose precision",
+      "file": "src/plain/number/trigonometry.js",
+      "symptom": "for plain numbers coth(400) returns NaN, correct 1; csch(1e-17) returns Infinity, correct 1e17; acsch(-1e-8) returns -Infinity, correct -19.113827924512311; acoth(1e15) returns 1.110223024625156e-15, correct 1e-15; asech(1e-200) returns Infinity, correct 461.21016577936908."
+    },
+    {
+      "number": 3862,
+      "project": "mathjs",
+      "title": "Parser.set accepts the reserved word end and breaks later evaluations",
+      "file": "src/expression/Parser.js",
+      "symptom": "parser.set('end', 5) returns 5, and then every parser.evaluate, even '1 + 1', throws 'Scope contains an illegal symbol, \"end\" is a reserved keyword'. set must throw an error for a reserved keyword and leave the parser usable."
+    },
+    {
+      "number": 3849,
+      "project": "mathjs",
+      "title": "psi and hp are rounded in the 11th digit",
+      "file": "src/type/unit/Unit.js",
+      "symptom": "math.unit(1, 'psi').toNumber('Pa') returns 6894.75729276459; the exact value (lbf per square inch) is 6894.757293168361. math.unit(1, 'hp').toNumber('W') returns 745.6998715386; the exact value (550 ft lbf/s) is 745.6998715822702."
+    },
+    {
+      "number": 3890,
+      "project": "mathjs",
+      "title": "dotDivide of a sparse by a dense matrix returns 0 instead of NaN",
+      "file": "src/function/arithmetic/dotDivide.js",
+      "symptom": "math.dotDivide(math.sparse([[0, 0, 0, 2]]), math.matrix([[0, NaN, -1, 4]])) returns 0 for the first two entries; 0/0 and 0/NaN are NaN, and every other combination of sparse and dense returns NaN there. Correct is NaN, NaN, 0, 0.5."
+    },
+    {
+      "number": 1724,
+      "project": "mathjs",
+      "title": "rationalize fails on 1/(x^-2)",
+      "file": "src/function/algebra/rationalize.js",
+      "symptom": "math.rationalize('1/(x^-2)') throws 'There is a non-integer exponent'; the correct result is x ^ 2. math.rationalize('1/(x^-1)') already gives x."
+    },
+    {
+      "number": 3820,
+      "project": "mathjs",
+      "title": "Boolean words merge with the LaTeX command before them",
+      "file": "src/expression/node/OperatorNode.js",
+      "symptom": "math.parse('true and false').toTex() returns true\\wedgefalse and math.parse('not true').toTex() returns \\negtrue; LaTeX reads \\wedgefalse and \\negtrue as unknown commands. The output must keep the command and the word apart, and output that is already valid should not change."
+    },
+    {
+      "number": 3766,
+      "project": "mathjs",
+      "title": "zeta is inaccurate between -9.5 and about -3",
+      "file": "src/function/special/zeta.js",
+      "symptom": "zeta(-6) returns 0.000108 and zeta(-8) returns 0.1003, both must be 0; zeta(-7.5) returns 0.02228, correct 0.00326903957260022; zeta(-9.0686) returns 3.2065, correct -0.00775027580602894."
     }
   ],
   "investigator": {

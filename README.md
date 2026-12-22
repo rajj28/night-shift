@@ -4,7 +4,7 @@
 
 night-shift is a tech debt night crew. It reads the open SonarQube issues of a repository, fixes the safe ones one file and one rule at a time, and merges only what SonarQube passes.
 
-The default shift in `shift.json` covers four forks, in this order: nodemailer (`night-shift.nodemailer.json`), knex (`night-shift.knex.json`), moment (`night-shift.config.json`) and mathjs (`night-shift.mathjs.json`). The moment config targets github.com/rajj28/moment, branch `develop`, SonarQube project `rajj28_moment`. The mathjs config targets github.com/rajj28/mathjs, branch `develop`, SonarQube project `rajj28_mathjs`.
+The default shift in `shift.json` covers four forks, in this order: mathjs (`night-shift.mathjs.json`), nodemailer (`night-shift.nodemailer.json`), moment (`night-shift.config.json`) and knex (`night-shift.knex.json`). The moment config targets github.com/rajj28/moment, branch `develop`, SonarQube project `rajj28_moment`. The mathjs config targets github.com/rajj28/mathjs, branch `develop`, SonarQube project `rajj28_mathjs`.
 
 ## The crew
 
