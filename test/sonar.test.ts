@@ -228,4 +228,45 @@ describe("createSonar", () => {
     expect(calls).toHaveLength(2);
     expect(delays).toEqual([50]);
   });
+
+  it("counts open issues for all rules and for the allowlist", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => jsonResponse({ total: 42, issues: [] }),
+      () => jsonResponse({ total: 7, issues: [] })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t" });
+
+    await expect(sonar.countIssues?.({ allRules: true })).resolves.toBe(42);
+    await expect(sonar.countIssues?.({ allRules: false })).resolves.toBe(7);
+
+    const allUrl = new URL(calls[0]!.url);
+    expect(allUrl.searchParams.get("rules")).toBeNull();
+    expect(allUrl.searchParams.get("ps")).toBe("1");
+    const allowedUrl = new URL(calls[1]!.url);
+    expect(allowedUrl.searchParams.get("rules")).toBe("javascript:S1481,javascript:S1854");
+  });
+
+  it("lists all rules when allRules is true", async () => {
+    const { fetch, calls } = fakeFetch([
+      () =>
+        jsonResponse({
+          total: 1,
+          issues: [
+            {
+              key: "issue-1",
+              rule: "javascript:S1",
+              component: "rajj28_express:lib/a.js",
+              message: "m",
+              status: "OPEN"
+            }
+          ]
+        })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t" });
+
+    const issues = await sonar.listIssues({ allRules: true });
+
+    expect(issues).toHaveLength(1);
+    expect(new URL(calls[0]!.url).searchParams.get("rules")).toBeNull();
+  });
 });

@@ -17,18 +17,18 @@
     "exclusions": "test/**"
   },
   "commands": {
-    "test": "npm run test:unit-only",
+    "test": "npm run test:unit-only && npm run test:sqlite",
     "lint": "npm run lint"
   },
   "rules": {
     "allow": [
-      "javascript:S7772",
-      "javascript:S7781",
       "javascript:S7773",
-      "javascript:S7718",
-      "javascript:S7786",
-      "javascript:S7755",
-      "javascript:S7746"
+      "javascript:S7737",
+      "javascript:S8786",
+      "javascript:S930",
+      "javascript:S3403",
+      "javascript:S7767",
+      "javascript:S2871"
     ],
     "include": [
       "lib/"
@@ -37,9 +37,13 @@
       "test/"
     ],
     "notes": {
-      "javascript:S7781": "replaceAll needs a global regex or a string; keep the same matches and flags when replacing replace().",
-      "javascript:S7755": ".at() differs from [length - n] for array-likes and strings without .at, and for assignments; only replace reads where the value is a real array or string.",
-      "javascript:S7718": "Number.parseInt is not affected by a local or global parseInt override; only replace the global parseInt and leave shadowed or reassigned parseInt alone."
+      "javascript:S7773": "Number.isNaN and Number.isFinite do not convert their argument, so replace the globals only where the value is already a number.",
+      "javascript:S7737": "A default object literal creates a new object per call, so a shared constant would let callers mutate it.",
+      "javascript:S8786": "Rewriting a regular expression to avoid backtracking can change what it matches; keep the same matches and flags.",
+      "javascript:S930": "Extra arguments are visible through arguments or rest parameters, so only remove them when the callee cannot read them.",
+      "javascript:S3403": "Replacing === with == changes coercion, so only remove or fix the comparison when the two sides can never be equal.",
+      "javascript:S7767": "~~x turns NaN, undefined and null into 0, but Math.trunc does not; only replace it where the value is always a finite number, or keep the 0 fallback.",
+      "javascript:S2871": "sort() compares as strings by default, so a numeric compare changes the order; keep the existing ordering."
     }
   },
   "limits": {

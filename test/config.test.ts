@@ -120,22 +120,30 @@ describe("loadConfig", () => {
     expect(knex.sonar.projectKey).toBe("rajj28_knex");
     expect(knex.sonar.sources).toBe("lib");
     expect(knex.sonar.exclusions).toBe("test/**");
-    expect(knex.commands).toEqual({ test: "npm run test:unit-only", lint: "npm run lint" });
+    expect(knex.commands).toEqual({
+      test: "npm run test:unit-only && npm run test:sqlite",
+      lint: "npm run lint"
+    });
     expect(knex.rules.allow).toEqual([
-      "javascript:S7772",
-      "javascript:S7781",
       "javascript:S7773",
-      "javascript:S7718",
-      "javascript:S7786",
-      "javascript:S7755",
-      "javascript:S7746"
+      "javascript:S7737",
+      "javascript:S8786",
+      "javascript:S930",
+      "javascript:S3403",
+      "javascript:S7767",
+      "javascript:S2871"
     ]);
     expect(knex.rules.include).toEqual(["lib/"]);
     expect(knex.rules.exclude).toEqual(["test/"]);
-    expect(knex.rules.notes?.["javascript:S7781"]).toContain("replaceAll");
-    expect(knex.rules.notes?.["javascript:S7755"]).toContain(".at()");
-    expect(knex.rules.notes?.["javascript:S7718"]).toContain("parseInt");
-    expect(knex.rules.notes?.["javascript:S7772"]).toBeUndefined();
+    expect(knex.rules.notes?.["javascript:S7773"]).toContain("Number.isNaN");
+    expect(knex.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
+    expect(knex.rules.notes?.["javascript:S2871"]).toContain("sort()");
+    expect(knex.rules.notes?.["javascript:S7781"]).toBeUndefined();
+    expect(knex.rules.notes?.["javascript:S7755"]).toBeUndefined();
+    expect(knex.rules.notes?.["javascript:S7718"]).toBeUndefined();
+    for (const rule of Object.keys(knex.rules.notes ?? {})) {
+      expect(knex.rules.allow).toContain(rule);
+    }
     expect(knex.paths.stateDir).toBe("state/knex");
     expect(knex.paths.targetDir).toBe("../knex-fork");
 
@@ -147,24 +155,25 @@ describe("loadConfig", () => {
       upstream: "nodemailer/nodemailer"
     });
     expect(nodemailer.sonar.projectKey).toBe("rajj28_nodemailer");
-    expect(nodemailer.sonar.sources).toBe("lib");
+    expect(nodemailer.sonar.sources).toBe("src");
     expect(nodemailer.sonar.exclusions).toBe("test/**");
     expect(nodemailer.commands).toEqual({ test: "npm test", lint: "npm run lint" });
     expect(nodemailer.rules.allow).toEqual([
-      "javascript:S7772",
-      "javascript:S7781",
-      "javascript:S7758",
-      "javascript:S7755",
-      "javascript:S7718",
-      "javascript:S7773",
-      "javascript:S7776",
-      "javascript:S7763"
+      "typescript:S7773",
+      "typescript:S8786",
+      "typescript:S2310",
+      "typescript:S6324",
+      "typescript:S6861"
     ]);
-    expect(nodemailer.rules.include).toEqual(["lib/"]);
+    expect(nodemailer.rules.include).toEqual(["src/"]);
     expect(nodemailer.rules.exclude).toEqual(["test/"]);
-    expect(nodemailer.rules.notes?.["javascript:S7758"]).toContain("surrogate");
-    expect(nodemailer.rules.notes?.["javascript:S7763"]).toContain("includes");
-    expect(nodemailer.rules.notes?.["javascript:S7776"]).toBeUndefined();
+    expect(nodemailer.rules.notes?.["typescript:S7773"]).toContain("Number.isNaN");
+    expect(nodemailer.rules.notes?.["typescript:S6861"]).toContain("exported setters");
+    expect(nodemailer.rules.notes?.["javascript:S7758"]).toBeUndefined();
+    expect(nodemailer.rules.notes?.["javascript:S7763"]).toBeUndefined();
+    for (const rule of Object.keys(nodemailer.rules.notes ?? {})) {
+      expect(nodemailer.rules.allow).toContain(rule);
+    }
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
   });

@@ -128,7 +128,9 @@ describe("writeMorningReport", () => {
       "Sonar issues: before not recorded, after not recorded.",
       "Unattended not recorded; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
     ]);
-    expect(markdown).toContain("## Sonar issues\n- Before: not recorded\n- After: not recorded");
+    expect(markdown).toContain(
+      "## Sonar issues\n- Open issues in not recorded (all rules): before not recorded, after not recorded\n- Open issues in not recorded (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
+    );
     expect(markdown).toContain(
       "## Tokens and cost\n- Input tokens: not recorded\n- Cached input tokens: not recorded\n- Output tokens: not recorded\n- Cost: not recorded"
     );
@@ -313,7 +315,12 @@ describe("writeMorningReport", () => {
         .join("\n") + "\n"
     );
     writeLedger(momentDir, [
-      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 10 } }),
+      event({
+        ts: "2026-01-01T22:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.started",
+        data: { sonarBefore: 10, sonarBeforeAll: 15, sonarSources: "src" }
+      }),
       event({ ts: "2026-01-01T22:01:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.started" }),
       event({ ts: "2026-01-01T22:02:00.000Z", itemId: "item-1", attempt: 1, step: "investigate", kind: "step.finished", data: { ok: true } }),
       event({ ts: "2026-01-01T22:03:00.000Z", itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: false, error: "npm test exited 1" } }),
@@ -326,11 +333,26 @@ describe("writeMorningReport", () => {
       event({ ts: "2026-01-01T22:10:00.000Z", itemId: "item-2", attempt: 1, step: "gate", agent: "gatekeeper", kind: "scan.finished", data: { scanKind: "pull-request", result: "success" } }),
       event({ ts: "2026-01-01T22:11:00.000Z", agent: "dispatcher", kind: "handoff", to: "night-editor", data: { merged: 1, needsYou: 1 } }),
       event({ ts: "2026-01-01T22:12:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
-      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 7 } })
+      event({
+        ts: "2026-01-01T23:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.stopped",
+        data: { sonarAfter: 7, sonarAfterAll: 11, sonarClosedByMergedFixes: 3 }
+      })
     ]);
     writeLedger(knexDir, [
-      event({ ts: "2026-01-01T23:00:01.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 5 } }),
-      event({ ts: "2026-01-01T23:00:02.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 5 } })
+      event({
+        ts: "2026-01-01T23:00:01.000Z",
+        agent: "dispatcher",
+        kind: "crew.started",
+        data: { sonarBefore: 5, sonarBeforeAll: 5, sonarSources: "lib" }
+      }),
+      event({
+        ts: "2026-01-01T23:00:02.000Z",
+        agent: "dispatcher",
+        kind: "crew.stopped",
+        data: { sonarAfter: 5, sonarAfterAll: 5, sonarClosedByMergedFixes: 0 }
+      })
     ]);
 
     const markdown = writeShiftReport(shiftDir);
@@ -344,8 +366,12 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("## Needs you");
     expect(markdown).toContain("`moment/item-2` — reason: test failed; link: not recorded");
     expect(markdown).toContain("## Repos");
-    expect(markdown).toContain("## moment\n- Sonar issues: before 10, after 7");
-    expect(markdown).toContain("## knex\n- Sonar issues: before 5, after 5");
+    expect(markdown).toContain(
+      "## moment\n- Open issues in src (all rules): before 15, after 11\n- Open issues in src (allowed rules only): before 10, after 7\n- Issues closed by merged fixes: 3"
+    );
+    expect(markdown).toContain(
+      "## knex\n- Open issues in lib (all rules): before 5, after 5\n- Open issues in lib (allowed rules only): before 5, after 5\n- Issues closed by merged fixes: 0"
+    );
     expect(markdown).toContain("## Hours unattended\n- 1.00 h");
     expect(markdown).toContain("## Crashes survived\n- 1");
     expect(markdown).toContain("`moment/item-1` attempt 1 step `code`: 2 step.finished events");
@@ -383,7 +409,9 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("Merged: not recorded.");
     expect(markdown).toContain("Needs you: not recorded.");
-    expect(markdown).toContain("## moment\n- Sonar issues: before not recorded, after not recorded");
+    expect(markdown).toContain(
+      "## moment\n- Open issues in not recorded (all rules): before not recorded, after not recorded\n- Open issues in not recorded (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
+    );
     expect(markdown).toContain("## Hours unattended\n- not recorded");
     expect(markdown).toContain("## Crashes survived\n- not recorded");
     expect(markdown).toContain("## Work repeated\nnot recorded");
@@ -416,5 +444,107 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("- Cached input tokens: 30");
     expect(markdown).toContain("- Output tokens: 50");
     expect(markdown).toContain("- Cost: not recorded");
+  });
+
+  it("labels all-rules and allowed-rules counts and explains a mismatch with closed fixes", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({
+        ts: "2026-01-01T22:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.started",
+        data: { sonarBefore: 12, sonarBeforeAll: 20, sonarSources: "src" }
+      }),
+      event({
+        ts: "2026-01-01T23:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.stopped",
+        data: { sonarAfter: 9, sonarAfterAll: 15, sonarClosedByMergedFixes: 2 }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- Open issues in src (all rules): before 20, after 15");
+    expect(markdown).toContain("- Open issues in src (allowed rules only): before 12, after 9");
+    expect(markdown).toContain("- Issues closed by merged fixes: 2");
+    expect(markdown).toContain("Before minus after (3) differs from issues closed by merged fixes (2).");
+  });
+
+  it("does not add a mismatch sentence when before minus after equals closed fixes", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({
+        ts: "2026-01-01T22:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.started",
+        data: { sonarBefore: 12, sonarBeforeAll: 20, sonarSources: "src" }
+      }),
+      event({
+        ts: "2026-01-01T23:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.stopped",
+        data: { sonarAfter: 9, sonarAfterAll: 15, sonarClosedByMergedFixes: 3 }
+      })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- Issues closed by merged fixes: 3");
+    expect(markdown).not.toContain("differs from issues closed by merged fixes");
+  });
+
+  it("reports that a failed target was tried again and how that ended", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-retry");
+    const momentDir = join(root, "shift-retry-moment");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      [
+        {
+          ts: "2026-01-01T22:00:00.000Z",
+          kind: "shift.started",
+          shiftId: "shift-retry",
+          data: { targets: [{ repo: "moment", runId: "shift-retry-moment", runDir: momentDir }] }
+        },
+        {
+          ts: "2026-01-01T22:10:00.000Z",
+          kind: "target.failed",
+          shiftId: "shift-retry",
+          target: "moment",
+          runId: "shift-retry-moment",
+          data: { error: "clone missing" }
+        },
+        {
+          ts: "2026-01-01T22:20:00.000Z",
+          kind: "target.retry.started",
+          shiftId: "shift-retry",
+          target: "moment",
+          runId: "shift-retry-moment"
+        },
+        {
+          ts: "2026-01-01T22:30:00.000Z",
+          kind: "target.retry.finished",
+          shiftId: "shift-retry",
+          target: "moment",
+          runId: "shift-retry-moment",
+          data: { status: "finished", merged: 2, needsYou: 0 }
+        }
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n"
+    );
+    writeLedger(momentDir, [
+      event({ ts: "2026-01-01T22:20:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({ ts: "2026-01-01T22:30:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("`moment` attempt not recorded step `target.failed`: clone missing");
+    expect(markdown).toContain("- Tried again: finished (merged 2, needs you 0)");
+    const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
+    expect(log).toContain("started retry for target moment");
+    expect(log).toContain("finished retry for target moment (merged 2, needs you 0)");
   });
 });

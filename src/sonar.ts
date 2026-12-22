@@ -1,5 +1,5 @@
 import { readSecret } from "./config.ts";
-import type { Config, SonarIssue, SonarPort } from "./types.ts";
+import type { Config, SonarCountOptions, SonarIssue, SonarPort } from "./types.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -148,22 +148,26 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
     return issue;
   }
 
-  async function listIssues(): Promise<SonarIssue[]> {
-    const rules = config.rules.allow;
-    if (rules.length === 0) return [];
+  function searchParams(options: SonarCountOptions, pageSize: string, page: number): Record<string, string> {
+    const params: Record<string, string> = {
+      organization: config.sonar.organization,
+      componentKeys: config.sonar.projectKey,
+      branch: config.target.branch,
+      resolved: "false",
+      ps: pageSize,
+      p: String(page)
+    };
+    if (options.allRules !== true) params.rules = config.rules.allow.join(",");
+    return params;
+  }
+
+  async function listIssues(options: SonarCountOptions = {}): Promise<SonarIssue[]> {
+    if (options.allRules !== true && config.rules.allow.length === 0) return [];
     const issues: SonarIssue[] = [];
     let page = 1;
     let total = Number.POSITIVE_INFINITY;
     while (issues.length < total) {
-      const url = buildUrl({
-        organization: config.sonar.organization,
-        componentKeys: config.sonar.projectKey,
-        branch: config.target.branch,
-        resolved: "false",
-        rules: rules.join(","),
-        ps: "500",
-        p: String(page)
-      });
+      const url = buildUrl(searchParams(options, "500", page));
       const data = await requestJson<SonarSearchResponse>(url, { method: "GET", headers }, requestOptions);
       const pageIssues = data.issues ?? [];
       for (const raw of pageIssues) issues.push(mapIssue(raw));
@@ -172,6 +176,14 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
       page += 1;
     }
     return issues;
+  }
+
+  async function countIssues(options: SonarCountOptions = {}): Promise<number> {
+    if (options.allRules !== true && config.rules.allow.length === 0) return 0;
+    const url = buildUrl(searchParams(options, "1", 1));
+    const data = await requestJson<SonarSearchResponse>(url, { method: "GET", headers }, requestOptions);
+    if (typeof data.total === "number") return data.total;
+    return data.issues?.length ?? 0;
   }
 
   async function getIssue(key: string): Promise<SonarIssue> {
@@ -186,5 +198,5 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
     return mapIssue(raw);
   }
 
-  return { listIssues, getIssue };
+  return { listIssues, countIssues, getIssue };
 }

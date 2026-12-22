@@ -134,6 +134,7 @@ class FakeForge implements ForgePort {
   mergeCalls: { number: number; sha: string }[] = [];
   headSha = "";
   failGetRepo?: Error;
+  failGetRepoOnce?: Error;
   onMerge?: () => void;
 
   constructor(name: string) {
@@ -147,6 +148,11 @@ class FakeForge implements ForgePort {
   }
 
   async getRepo(): Promise<RepoInfo> {
+    if (this.failGetRepoOnce !== undefined) {
+      const error = this.failGetRepoOnce;
+      this.failGetRepoOnce = undefined;
+      throw error;
+    }
     if (this.failGetRepo !== undefined) throw this.failGetRepo;
     return { ...this.repo };
   }
@@ -825,6 +831,164 @@ describe("runShift", () => {
     expect(paths).toEqual([join(moment.stateDir, "STOP"), join(knex.stateDir, "STOP")]);
     expect(existsSync(paths[0] ?? "")).toBe(true);
     expect(existsSync(paths[1] ?? "")).toBe(true);
+  });
+
+  it("retries a failed target once with crew.resume when at least 20 minutes are left", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 1, [moment, knex]);
+    const clock = createClock();
+    moment.forge.failGetRepoOnce = new Error("temporary failure");
+
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-retry",
+      now: clock.now,
+      ports: portsFor([moment, knex]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.status).toBe("finished");
+    expect(result.targets[0]?.merged).toHaveLength(2);
+    expect(result.targets[1]?.status).toBe("finished");
+    expect(moment.coder.calls).toHaveLength(2);
+    const shiftDir = join(root, "runs", "shift-retry");
+    const events = readShiftEvents(shiftDir);
+    expect(events.some((event) => event.kind === "target.failed" && event.target === "moment")).toBe(true);
+    expect(events.some((event) => event.kind === "target.retry.started" && event.target === "moment")).toBe(true);
+    expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
+    const morning = readFileSync(join(shiftDir, "MORNING.md"), "utf8");
+    expect(morning).toContain("`moment` attempt not recorded step `target.failed`: temporary failure");
+    expect(morning).toContain("- Tried again: finished (merged 2, needs you 0)");
+  });
+
+  it("does not retry a failed target when less than 20 minutes are left", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 0.3, [moment, knex]);
+    const clock = createClock();
+    moment.forge.failGetRepoOnce = new Error("temporary failure");
+
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-no-retry",
+      now: clock.now,
+      ports: portsFor([moment, knex]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.status).toBe("failed");
+    const events = readShiftEvents(join(root, "runs", "shift-no-retry"));
+    expect(events.some((event) => event.kind === "target.retry.started")).toBe(false);
+    const morning = readFileSync(join(root, "runs", "shift-no-retry", "MORNING.md"), "utf8");
+    expect(morning).not.toContain("Tried again");
+  });
+
+  it("retries a failed target on a restarted shift", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 1, [moment, knex]);
+    const clock = createClock();
+    const shiftId = "shift-restart-retry";
+    const shiftDir = join(root, "runs", shiftId);
+    const momentRunDir = join(root, "runs", `${shiftId}-moment`);
+    const knexRunDir = join(root, "runs", `${shiftId}-knex`);
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      [
+        {
+          ts: clock.now().toISOString(),
+          kind: "shift.started",
+          shiftId,
+          data: {
+            nightEnd: new Date(clock.now().getTime() + 3_600_000).toISOString(),
+            nightHours: 1,
+            targets: [
+              { repo: "moment", runId: `${shiftId}-moment`, runDir: momentRunDir },
+              { repo: "knex", runId: `${shiftId}-knex`, runDir: knexRunDir }
+            ]
+          }
+        },
+        {
+          ts: clock.now().toISOString(),
+          kind: "target.started",
+          shiftId,
+          target: "moment",
+          runId: `${shiftId}-moment`
+        },
+        {
+          ts: clock.now().toISOString(),
+          kind: "target.failed",
+          shiftId,
+          target: "moment",
+          runId: `${shiftId}-moment`,
+          data: { error: "temporary failure" }
+        },
+        {
+          ts: clock.now().toISOString(),
+          kind: "target.started",
+          shiftId,
+          target: "knex",
+          runId: `${shiftId}-knex`
+        },
+        {
+          ts: clock.now().toISOString(),
+          kind: "target.finished",
+          shiftId,
+          target: "knex",
+          runId: `${shiftId}-knex`,
+          data: { merged: 0, needsYou: 0 }
+        }
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n"
+    );
+
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId,
+      now: clock.now,
+      ports: portsFor([moment, knex]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.status).toBe("finished");
+    expect(result.targets[0]?.merged).toHaveLength(2);
+    expect(moment.coder.calls).toHaveLength(2);
+    const events = readShiftEvents(shiftDir);
+    expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
+    expect(events.some((event) => event.kind === "target.retry.finished" && event.target === "moment")).toBe(true);
+  });
+
+  it("only the last target that still has a turn waits when its queue is empty", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 0.4, [moment, knex]);
+    const clock = createClock();
+    moment.forge.failGetRepoOnce = new Error("moment failed");
+    knex.forge.failGetRepoOnce = new Error("knex failed");
+
+    await runShift({
+      shiftConfigPath,
+      shiftId: "shift-wait",
+      now: clock.now,
+      ports: portsFor([moment, knex]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    const momentStopped = readLedger(join(root, "runs", "shift-wait-moment"))
+      .filter((event) => event.kind === "crew.stopped")
+      .at(-1);
+    const knexStopped = readLedger(join(root, "runs", "shift-wait-knex"))
+      .filter((event) => event.kind === "crew.stopped")
+      .at(-1);
+    expect(momentStopped?.data).toMatchObject({ reason: "queue empty" });
+    expect(knexStopped?.data?.reason).toBeUndefined();
   });
 });
 

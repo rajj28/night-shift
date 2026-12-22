@@ -86,6 +86,8 @@ export type ShiftEventKind =
   | "target.started"
   | "target.finished"
   | "target.failed"
+  | "target.retry.started"
+  | "target.retry.finished"
   | "shift.resumed"
   | "shift.finished";
 
@@ -160,6 +162,8 @@ interface ExecResult {
   stderr: string;
   timedOut: boolean;
 }
+
+const RETRY_MIN_REMAINING_MS = 20 * 60 * 1000;
 
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
@@ -518,6 +522,8 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
   const terminal = new Set<string>();
   const started = new Set<string>();
   const failedTargets = new Map<string, string>();
+  const retryStarted = new Set<string>();
+  const retryFinished = new Set<string>();
   for (const event of events) {
     if (event.target === undefined) continue;
     if (event.kind === "target.finished" || event.kind === "target.failed") terminal.add(event.target);
@@ -526,11 +532,30 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
       const data = isRecord(event.data) ? event.data : {};
       failedTargets.set(event.target, typeof data.error === "string" ? data.error : "failed");
     }
+    if (event.kind === "target.retry.started") retryStarted.add(event.target);
+    if (event.kind === "target.retry.finished") retryFinished.add(event.target);
   }
   const results: ShiftTargetResult[] = [];
+  const setResult = (result: ShiftTargetResult): void => {
+    const index = results.findIndex((entry) => entry.repo === result.repo);
+    if (index === -1) results.push(result);
+    else results[index] = result;
+  };
   let stopped = false;
   let finishReason = "all targets finished";
   const secrets = secretsFromEnv();
+  const firstPassRemaining = loaded.targets.filter(
+    (target) => !terminal.has(target.config.target.repo)
+  );
+  const lastFirstPassRepo =
+    firstPassRemaining[firstPassRemaining.length - 1]?.config.target.repo;
+  const hasPendingRetry = (): boolean => {
+    if (nightEndMs - now().getTime() < RETRY_MIN_REMAINING_MS) return false;
+    return loaded.targets.some((target) => {
+      const repo = target.config.target.repo;
+      return failedTargets.has(repo) && !retryFinished.has(repo);
+    });
+  };
   for (let index = 0; index < loaded.targets.length; index += 1) {
     const target = loaded.targets[index];
     if (target === undefined) continue;
@@ -550,7 +575,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
         stopped: false
       };
       if (failedError !== undefined) skipped.error = failedError;
-      results.push(skipped);
+      setResult(skipped);
       continue;
     }
     if (stopFileInAnyTarget(loaded)) {
@@ -562,7 +587,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
       finishReason = "night ended";
       break;
     }
-    const isLast = index === loaded.targets.length - 1;
+    const isLast = repo === lastFirstPassRepo && !hasPendingRetry();
     const resumeTarget = started.has(repo);
     if (!resumeTarget) {
       appendShiftEvent(shiftDir, {
@@ -606,7 +631,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
         stopped: result.stopped
       };
       if (result.stopReason !== undefined) targetResult.stopReason = result.stopReason;
-      results.push(targetResult);
+      setResult(targetResult);
       if (result.stopReason === "STOP file found") {
         stopped = true;
         finishReason = "STOP file found";
@@ -614,6 +639,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
       }
     } catch (error) {
       const redacted = redactText(errorMessage(error), secrets);
+      failedTargets.set(repo, redacted);
       appendShiftEvent(shiftDir, {
         ts: now().toISOString(),
         kind: "target.failed",
@@ -622,7 +648,7 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
         runId,
         data: { error: redacted }
       });
-      results.push({
+      setResult({
         repo,
         runId,
         status: "failed",
@@ -631,6 +657,100 @@ export async function runShift(options: ShiftOptions = {}): Promise<ShiftResult>
         stopped: false,
         error: redacted
       });
+    }
+  }
+  if (!stopped && finishReason !== "night ended") {
+    const retryCandidates = loaded.targets.filter((target) => {
+      const repo = target.config.target.repo;
+      return failedTargets.has(repo) && !retryFinished.has(repo);
+    });
+    const lastRetryRepo = retryCandidates[retryCandidates.length - 1]?.config.target.repo;
+    for (const target of retryCandidates) {
+      const config = target.config;
+      const repo = config.target.repo;
+      const runId = `${shiftId}-${repo}`;
+      const runDir = resolve(process.cwd(), config.paths.runsDir, runId);
+      if (stopFileInAnyTarget(loaded)) {
+        stopped = true;
+        finishReason = "STOP file found";
+        break;
+      }
+      if (now().getTime() >= nightEndMs) {
+        finishReason = "night ended";
+        break;
+      }
+      if (nightEndMs - now().getTime() < RETRY_MIN_REMAINING_MS) break;
+      const isLast = repo === lastRetryRepo;
+      if (!retryStarted.has(repo)) {
+        appendShiftEvent(shiftDir, {
+          ts: now().toISOString(),
+          kind: "target.retry.started",
+          shiftId,
+          target: repo,
+          runId,
+          data: { repo, runId }
+        });
+      }
+      const ports = portsForTarget(options, config, target.configPath);
+      const deps = buildDepsForTarget(config, runId, options, ports);
+      const crewOptions: CrewOptions = {
+        ...options.crewOptions,
+        nightEnd: new Date(nightEndMs),
+        whenEmpty: isLast ? "wait" : "finish"
+      };
+      const crew = createCrew(deps, crewOptions);
+      try {
+        const result: CrewResult = await crew.resume(runId);
+        appendShiftEvent(shiftDir, {
+          ts: now().toISOString(),
+          kind: "target.retry.finished",
+          shiftId,
+          target: repo,
+          runId,
+          data: {
+            status: "finished",
+            merged: result.merged.length,
+            needsYou: result.needsYou.length,
+            stopped: result.stopped,
+            stopReason: result.stopReason ?? null
+          }
+        });
+        const targetResult: ShiftTargetResult = {
+          repo,
+          runId,
+          status: "finished",
+          merged: result.merged,
+          needsYou: result.needsYou,
+          stopped: result.stopped
+        };
+        if (result.stopReason !== undefined) targetResult.stopReason = result.stopReason;
+        setResult(targetResult);
+        if (result.stopReason === "STOP file found") {
+          stopped = true;
+          finishReason = "STOP file found";
+          break;
+        }
+      } catch (error) {
+        const redacted = redactText(errorMessage(error), secrets);
+        appendShiftEvent(shiftDir, {
+          ts: now().toISOString(),
+          kind: "target.retry.finished",
+          shiftId,
+          target: repo,
+          runId,
+          data: { status: "failed", error: redacted }
+        });
+        const summary = ledgerSummary(runDir);
+        setResult({
+          repo,
+          runId,
+          status: "failed",
+          merged: summary.merged,
+          needsYou: summary.needsYou,
+          stopped: false,
+          error: redacted
+        });
+      }
     }
   }
   appendShiftEvent(shiftDir, {
@@ -710,8 +830,16 @@ export function shiftStatus(options: ShiftStatusOptions = {}): ShiftStatus {
     const stopped = lastCrew !== undefined && lastCrew.kind === "crew.stopped";
     const lastEvent = ledgerEvents[ledgerEvents.length - 1];
     const targetEvents = events.filter((event) => event.target === repo);
+    const retryFinishedEvent = [...targetEvents]
+      .reverse()
+      .find((event) => event.kind === "target.retry.finished");
+    const retryStartedEvent = targetEvents.some((event) => event.kind === "target.retry.started");
     let status: ShiftTargetStatus["status"] = "pending";
-    if (targetEvents.some((event) => event.kind === "target.finished")) status = "finished";
+    if (retryFinishedEvent !== undefined) {
+      const data = isRecord(retryFinishedEvent.data) ? retryFinishedEvent.data : {};
+      status = data.status === "failed" ? "failed" : "finished";
+    } else if (retryStartedEvent) status = "running";
+    else if (targetEvents.some((event) => event.kind === "target.finished")) status = "finished";
     else if (targetEvents.some((event) => event.kind === "target.failed")) status = "failed";
     else if (targetEvents.some((event) => event.kind === "target.started")) status = "running";
     const queue = openQueue(resolve(process.cwd(), target.config.paths.stateDir));

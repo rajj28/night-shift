@@ -33,6 +33,7 @@ import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import type {
   AgentName,
   CheckRun,
+  CommandResult,
   Config,
   Crew,
   CrewDeps,
@@ -46,7 +47,8 @@ import type {
   Queue,
   ScanResult,
   StepName,
-  Workspace
+  Workspace,
+  WorkspacePort
 } from "./types.ts";
 
 const STEP_NAMES: readonly StepName[] = [
@@ -173,6 +175,8 @@ const NETWORK_MESSAGE_PATTERNS: readonly RegExp[] = [
 const SERVICE_BACKOFF_BASE_MS = 30_000;
 const SERVICE_BACKOFF_MAX_MS = 10 * 60 * 1000;
 const PR_HEAD_TIMEOUT_MS = 5 * 60 * 1000;
+const SONAR_SETTLE_INTERVAL_MS = 5_000;
+const SONAR_SETTLE_TIMEOUT_MS = 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -650,20 +654,87 @@ function scanFinishedData(result: ScanResult, extra: Record<string, unknown>): R
   return data;
 }
 
-async function scanBaseIfNeeded(deps: CrewDeps, runId: string): Promise<void> {
+interface SonarCounts {
+  allowed?: number;
+  all?: number;
+}
+
+async function readSonarCounts(deps: CrewDeps): Promise<SonarCounts> {
+  const counts: SonarCounts = {};
+  try {
+    if (typeof deps.sonar.countIssues === "function") {
+      counts.allowed = await deps.sonar.countIssues({ allRules: false });
+    } else {
+      counts.allowed = (await deps.sonar.listIssues()).length;
+    }
+  } catch {
+    // A count failure is recorded as missing, not fatal.
+  }
+  try {
+    if (typeof deps.sonar.countIssues === "function") {
+      counts.all = await deps.sonar.countIssues({ allRules: true });
+    } else {
+      counts.all = counts.allowed;
+    }
+  } catch {
+    // Leave the all-rules count missing.
+  }
+  return counts;
+}
+
+async function waitForStableSonarCounts(
+  deps: CrewDeps,
+  options: CrewOptions
+): Promise<{ counts: SonarCounts; elapsedMs: number }> {
+  const sleep = options.sleep ?? defaultSleep;
+  let previous = await readSonarCounts(deps);
+  let elapsedMs = 0;
+  while (elapsedMs < SONAR_SETTLE_TIMEOUT_MS) {
+    const waitMs = Math.min(SONAR_SETTLE_INTERVAL_MS, SONAR_SETTLE_TIMEOUT_MS - elapsedMs);
+    await sleep(waitMs);
+    elapsedMs += waitMs;
+    const current = await readSonarCounts(deps);
+    if (current.allowed === previous.allowed && current.all === previous.all) {
+      return { counts: current, elapsedMs };
+    }
+    previous = current;
+  }
+  return { counts: previous, elapsedMs };
+}
+
+async function countClosedByMergedFixes(deps: CrewDeps): Promise<number | undefined> {
+  const keys = new Set<string>();
+  for (const event of deps.ledger.read()) {
+    if (event.kind !== "item.merged") continue;
+    const data = isRecord(event.data) ? event.data : {};
+    const rawKeys = Array.isArray(data.issueKeys) ? data.issueKeys : [];
+    for (const key of rawKeys) {
+      if (typeof key === "string" && key !== "") keys.add(key);
+    }
+    if (rawKeys.length === 0 && event.itemId !== undefined) {
+      const item = deps.queue.get(event.itemId);
+      if (item !== null) {
+        for (const key of item.issueKeys) keys.add(key);
+      }
+    }
+  }
+  if (keys.size === 0) return 0;
+  let closed = 0;
+  let failed = false;
+  for (const key of keys) {
+    try {
+      const issue = await deps.sonar.getIssue(key);
+      if (issue.status.toUpperCase() === "CLOSED") closed += 1;
+    } catch {
+      failed = true;
+    }
+  }
+  return failed && closed === 0 ? undefined : closed;
+}
+
+async function scanBase(deps: CrewDeps, runId: string, options: CrewOptions): Promise<void> {
   if (deps.config.sonar.scan !== "crew") return;
   if (deps.scan === undefined) return;
-  const events = deps.ledger.read();
-  const lastMerge = lastEventIndex(events, (event) => event.kind === "item.merged");
-  if (lastMerge === -1) return;
-  const lastBaseScan = lastEventIndex(
-    events,
-    (event) =>
-      event.kind === "scan.finished" &&
-      isRecord(event.data) &&
-      event.data.scanKind === "branch"
-  );
-  if (lastBaseScan > lastMerge) return;
   const base = deps.config.target.branch;
   let sha = "";
   try {
@@ -702,11 +773,54 @@ async function scanBaseIfNeeded(deps: CrewDeps, runId: string): Promise<void> {
       result.service = "sonarqube";
     }
   }
-  logScanFinished(
-    deps,
-    runId,
-    scanFinishedData(result, { scanKind: "branch", base })
+  const data = scanFinishedData(result, { scanKind: "branch", base });
+  if (result.ok) {
+    const settled = await waitForStableSonarCounts(deps, options);
+    data.settleMs = settled.elapsedMs;
+    data.settleSeconds = Math.round(settled.elapsedMs / 10) / 100;
+    if (settled.counts.allowed !== undefined) data.sonarIssues = settled.counts.allowed;
+    if (settled.counts.all !== undefined) data.sonarIssuesAll = settled.counts.all;
+  }
+  logScanFinished(deps, runId, data);
+}
+
+async function scanBaseAtStartIfNeeded(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions
+): Promise<void> {
+  if (deps.config.sonar.scan !== "crew") return;
+  if (deps.scan === undefined) return;
+  const events = deps.ledger.read();
+  const alreadyScanned = events.some(
+    (event) =>
+      event.kind === "scan.finished" &&
+      isRecord(event.data) &&
+      event.data.scanKind === "branch"
   );
+  if (alreadyScanned) return;
+  await scanBase(deps, runId, options);
+}
+
+async function scanBaseAfterMergeIfNeeded(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions
+): Promise<void> {
+  if (deps.config.sonar.scan !== "crew") return;
+  if (deps.scan === undefined) return;
+  const events = deps.ledger.read();
+  const lastMerge = lastEventIndex(events, (event) => event.kind === "item.merged");
+  if (lastMerge === -1) return;
+  const lastBaseScan = lastEventIndex(
+    events,
+    (event) =>
+      event.kind === "scan.finished" &&
+      isRecord(event.data) &&
+      event.data.scanKind === "branch"
+  );
+  if (lastBaseScan > lastMerge) return;
+  await scanBase(deps, runId, options);
 }
 
 function finishedResult(
@@ -948,15 +1062,6 @@ async function prepareTarget(deps: CrewDeps): Promise<void> {
     );
   }
   await ensureWorktreesExcluded(targetDir, deps.config.paths.worktreesDir);
-}
-
-async function safeSonarCount(deps: CrewDeps): Promise<number | undefined> {
-  try {
-    const issues = await deps.sonar.listIssues();
-    return issues.length;
-  } catch {
-    return undefined;
-  }
 }
 
 async function refreshQueueFromSonar(deps: CrewDeps, runId: string): Promise<number> {
@@ -1788,6 +1893,7 @@ async function markMerged(
   if (typeof content.prUrl === "string") data.prUrl = content.prUrl;
   if (typeof content.gateUrl === "string") data.gateUrl = content.gateUrl;
   if (typeof content.headSha === "string") data.sha = content.headSha;
+  data.issueKeys = [...item.issueKeys];
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2063,7 +2169,7 @@ async function runLoop(
     }
     const item = claimNext(deps.queue);
     if (item === null) {
-      await scanBaseIfNeeded(deps, runId);
+      await scanBaseAfterMergeIfNeeded(deps, runId, options);
       const added = await refreshQueueFromSonar(deps, runId);
       if (added > 0) continue;
       if (options.whenEmpty === "finish") {
@@ -2118,12 +2224,16 @@ async function logCrewStart(
     });
     return;
   }
-  const sonarCount = await safeSonarCount(deps);
-  const data: Record<string, unknown> = { team: team.id };
-  if (sonarCount !== undefined) {
-    data.sonarBefore = sonarCount;
-    data.sonarIssues = sonarCount;
+  const counts = await readSonarCounts(deps);
+  const data: Record<string, unknown> = {
+    team: team.id,
+    sonarSources: deps.config.sonar.sources ?? "src"
+  };
+  if (counts.allowed !== undefined) {
+    data.sonarBefore = counts.allowed;
+    data.sonarIssues = counts.allowed;
   }
+  if (counts.all !== undefined) data.sonarBeforeAll = counts.all;
   deps.ledger.append({
     ts: now().toISOString(),
     runId,
@@ -2140,12 +2250,13 @@ async function logCrewError(
   now: () => Date
 ): Promise<void> {
   const message = errorMessage(error);
-  const sonarAfter = await safeSonarCount(deps);
+  const counts = await readSonarCounts(deps);
   const data: Record<string, unknown> = { error: shortReason(message) };
-  if (sonarAfter !== undefined) {
-    data.sonarAfter = sonarAfter;
-    data.sonarIssues = sonarAfter;
+  if (counts.allowed !== undefined) {
+    data.sonarAfter = counts.allowed;
+    data.sonarIssues = counts.allowed;
   }
+  if (counts.all !== undefined) data.sonarAfterAll = counts.all;
   deps.ledger.append({
     ts: now().toISOString(),
     runId,
@@ -2162,13 +2273,16 @@ async function finishRun(
   loop: LoopResult,
   now: () => Date
 ): Promise<CrewResult> {
-  await scanBaseIfNeeded(deps, runId);
-  const sonarAfter = await safeSonarCount(deps);
+  await scanBaseAfterMergeIfNeeded(deps, runId, options);
+  const counts = await readSonarCounts(deps);
+  const closedByMergedFixes = await countClosedByMergedFixes(deps);
   const data: Record<string, unknown> = {};
-  if (sonarAfter !== undefined) {
-    data.sonarAfter = sonarAfter;
-    data.sonarIssues = sonarAfter;
+  if (counts.allowed !== undefined) {
+    data.sonarAfter = counts.allowed;
+    data.sonarIssues = counts.allowed;
   }
+  if (counts.all !== undefined) data.sonarAfterAll = counts.all;
+  if (closedByMergedFixes !== undefined) data.sonarClosedByMergedFixes = closedByMergedFixes;
   if (loop.stopReason !== undefined) data.reason = loop.stopReason;
   if (loop.maxItemsReached) data.maxItems = options.maxItems;
   deps.ledger.append({
@@ -2221,6 +2335,7 @@ async function runNight(
   const injectedStart = now().getTime();
   const nightNow = (): number =>
     Math.max(now().getTime(), injectedStart + (Date.now() - realStart));
+  await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
   await refreshQueueFromSonar(deps, runId);
   const lessons = lessonsFor(deps, runId);
@@ -2235,11 +2350,60 @@ async function runNight(
   return finishRun(deps, runId, options, loop, now);
 }
 
+function splitCommandChain(command: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index] ?? "";
+    if (quote !== null) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "&" && command[index + 1] === "&") {
+      parts.push(current.trim());
+      current = "";
+      index += 1;
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current.trim());
+  return parts.filter((part) => part !== "");
+}
+
+function chainWorkspace(workspace: WorkspacePort): WorkspacePort {
+  return {
+    prepare: (item) => workspace.prepare(item),
+    diff: (item) => workspace.diff(item),
+    async run(item, command, timeoutMs): Promise<CommandResult> {
+      const parts = splitCommandChain(command);
+      if (parts.length <= 1) return workspace.run(item, command, timeoutMs);
+      let last: CommandResult = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      for (const part of parts) {
+        last = await workspace.run(item, part, timeoutMs);
+        if (last.exitCode !== 0 || last.timedOut) return last;
+      }
+      return last;
+    },
+    commit: (item, message) => workspace.commit(item, message),
+    push: (item) => workspace.push(item),
+    cleanup: (item) => workspace.cleanup(item)
+  };
+}
+
 /** Create the night-shift crew backed by the given ports. */
 export function createCrew(deps: CrewDeps, options: CrewOptions = {}): Crew {
   const team = crewTeam();
+  const chained: CrewDeps = { ...deps, workspace: chainWorkspace(deps.workspace) };
   return {
-    run: (runId) => runNight(deps, runId, options, team, false),
-    resume: (runId) => runNight(deps, runId, options, team, true)
+    run: (runId) => runNight(chained, runId, options, team, false),
+    resume: (runId) => runNight(chained, runId, options, team, true)
   };
 }

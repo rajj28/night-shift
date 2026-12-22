@@ -104,6 +104,7 @@ class FakeSonar implements SonarPort {
   getIssueCalls: string[] = [];
   onList?: () => void;
   getIssueError?: (key: string) => unknown;
+  countIssues?: (options?: { allRules?: boolean }) => Promise<number>;
 
   constructor(issues: SonarIssue[]) {
     this.issues = issues;
@@ -143,6 +144,7 @@ class FakeForge implements ForgePort {
   checkStatus: CheckRun["status"] = "completed";
   checkConclusion: string | null = "success";
   checkRunsFor?: (sha: string) => CheckRun[];
+  onMerge?: () => void;
   shared: Shared;
 
   constructor(shared: Shared) {
@@ -208,6 +210,7 @@ class FakeForge implements ForgePort {
     if (pr.headSha !== sha) return { merged: false, message: "head sha mismatch" };
     pr.merged = true;
     pr.state = "closed";
+    this.onMerge?.();
     return { merged: true, sha };
   }
 }
@@ -1139,12 +1142,15 @@ describe("createCrew", () => {
       result: "success",
       scanKind: "pull-request"
     });
-    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
+    expect(h.scan.branchCalls).toEqual([
+      { base: "master", sha: "base-sha" },
+      { base: "master", sha: "base-sha" }
+    ]);
     const branchFinished = events.filter(
       (event) => event.kind === "scan.finished" && event.data?.scanKind === "branch"
     );
-    expect(branchFinished).toHaveLength(1);
-    expect(branchFinished[0]?.data).toMatchObject({
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished[1]?.data).toMatchObject({
       sha: "base-sha",
       seconds: 1,
       result: "success",
@@ -1275,7 +1281,7 @@ describe("createCrew", () => {
     expect(h.coder.calls).toHaveLength(2);
     expect(h.queue.get("javascript-s7773-src-lib-a-js")?.reason).toBe("SonarQube never reported");
     expect(h.queue.get("javascript-s6861-src-lib-b-js")?.status).toBe("merged");
-    expect(h.scan.branchCalls).toHaveLength(1);
+    expect(h.scan.branchCalls).toHaveLength(2);
   });
 
   it("keeps a completed non-success check as a bad fix in crew mode", async () => {
@@ -1396,22 +1402,27 @@ describe("createCrew", () => {
     const result = await crew.run(h.runId);
 
     expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
-    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
-    expect(order.slice(-2)).toEqual(["branch-scan", "sonar-list"]);
+    expect(h.scan.branchCalls).toEqual([
+      { base: "master", sha: "base-sha" },
+      { base: "master", sha: "base-sha" }
+    ]);
+    expect(order.filter((entry) => entry === "branch-scan")).toHaveLength(2);
+    expect(order.lastIndexOf("branch-scan")).toBeLessThan(order.lastIndexOf("sonar-list"));
     const branchFinished = h.ledger
       .read()
       .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
-    expect(branchFinished).toHaveLength(1);
-    expect(branchFinished[0]?.data).toMatchObject({
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished[1]?.data).toMatchObject({
       sha: "base-sha",
       seconds: 1,
       result: "success",
       scanKind: "branch",
-      base: "master"
+      base: "master",
+      settleMs: 5000
     });
   });
 
-  it("does not scan the base branch when no item merged", async () => {
+  it("scans the base branch at the start even when no item merged", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
     h.config.sonar.scan = "crew";
     h.forge.checkRunsFor = (sha) => [
@@ -1427,8 +1438,8 @@ describe("createCrew", () => {
     const crew = createCrew(h.deps, crewOptions(h, 1));
     await crew.run(h.runId);
 
-    expect(h.scan.resolveCalls).toHaveLength(0);
-    expect(h.scan.branchCalls).toHaveLength(0);
+    expect(h.scan.resolveCalls).toEqual(["master"]);
+    expect(h.scan.branchCalls).toEqual([{ base: "master", sha: "base-sha" }]);
   });
 
   it("does not scan in automatic mode", async () => {
@@ -1463,8 +1474,8 @@ describe("createCrew", () => {
     const branchFinished = h.ledger
       .read()
       .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
-    expect(branchFinished).toHaveLength(1);
-    expect(branchFinished[0]?.data?.result).toBe("service-problem");
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished.every((event) => event.data?.result === "service-problem")).toBe(true);
   });
 
   it("logs a base branch scan service problem from the scan port", async () => {
@@ -1493,11 +1504,137 @@ describe("createCrew", () => {
     const result = await crew.run(h.runId);
 
     expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
-    expect(h.scan.branchCalls).toHaveLength(1);
+    expect(h.scan.branchCalls).toHaveLength(2);
+    const branchFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
+    expect(branchFinished).toHaveLength(2);
+    expect(branchFinished.every((event) => event.data?.result === "service-problem")).toBe(true);
+  });
+
+  it("waits for two Sonar counts 5 seconds apart after a base scan and logs how long it took", async () => {
+    const h = setupHarness({ issues: [] });
+    h.config.sonar.scan = "crew";
+    const sequence = [434, 434, 432, 432, 432, 432, 432, 432, 432, 432];
+    let countCalls = 0;
+    h.sonar.countIssues = async () => {
+      const value = sequence[Math.min(countCalls, sequence.length - 1)] ?? 0;
+      countCalls += 1;
+      return value;
+    };
+    const sleeps: number[] = [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 0),
+      whenEmpty: "finish",
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await h.sleep(ms);
+      }
+    });
+    await crew.run(h.runId);
+
     const branchFinished = h.ledger
       .read()
       .filter((event) => event.kind === "scan.finished" && event.data?.scanKind === "branch");
     expect(branchFinished).toHaveLength(1);
-    expect(branchFinished[0]?.data?.result).toBe("service-problem");
+    expect(branchFinished[0]?.data).toMatchObject({
+      settleMs: 10000,
+      settleSeconds: 10,
+      sonarIssues: 432,
+      sonarIssuesAll: 432
+    });
+    expect(sleeps.filter((ms) => ms === 5000)).toHaveLength(2);
+    const started = h.ledger.read().find((event) => event.kind === "crew.started");
+    expect(started?.data).toMatchObject({ sonarBefore: 432, sonarBeforeAll: 432 });
+  });
+
+  it("scans the base branch before the before count and queue fill, and keeps the original before count on resume", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.sonar.scan = "crew";
+    const order: string[] = [];
+    h.scan.onBranchScan = () => order.push("branch-scan");
+    h.sonar.onList = () => order.push("sonar-list");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(order[0]).toBe("branch-scan");
+    const events = h.ledger.read();
+    const branchIndex = events.findIndex(
+      (event) => event.kind === "scan.finished" && event.data?.scanKind === "branch"
+    );
+    const startedIndex = events.findIndex((event) => event.kind === "crew.started");
+    const handoffIndex = events.findIndex(
+      (event) => event.kind === "handoff" && event.data?.added !== undefined
+    );
+    expect(branchIndex).toBeGreaterThanOrEqual(0);
+    expect(branchIndex).toBeLessThan(startedIndex);
+    expect(startedIndex).toBeLessThan(handoffIndex);
+
+    const h2 = setupHarness({ issues: [] });
+    h2.config.sonar.scan = "crew";
+    h2.ledger.append({
+      ts: h2.now().toISOString(),
+      runId: h2.runId,
+      agent: "dispatcher",
+      kind: "crew.started",
+      data: { sonarBefore: 10, sonarBeforeAll: 20, sonarSources: "src" }
+    });
+    h2.ledger.append({
+      ts: h2.now().toISOString(),
+      runId: h2.runId,
+      agent: "dispatcher",
+      kind: "scan.finished",
+      data: { scanKind: "branch", result: "success", sha: "base-sha", seconds: 1, base: "master" }
+    });
+    const crew2 = createCrew(h2.deps, { ...crewOptions(h2, 0), whenEmpty: "finish" });
+    await crew2.resume(h2.runId);
+
+    const startedEvents = h2.ledger.read().filter((event) => event.kind === "crew.started");
+    expect(startedEvents).toHaveLength(1);
+    expect(startedEvents[0]?.data).toMatchObject({ sonarBefore: 10, sonarBeforeAll: 20 });
+    expect(h2.scan.branchCalls).toHaveLength(0);
+  });
+
+  it("counts issues closed by merged fixes from merged item issue keys", async () => {
+    const h = setupHarness({ issues: defaultIssues() });
+    h.forge.onMerge = () => {
+      if (h.forge.mergeCalls.length >= 2) {
+        for (const issue of h.sonar.issues) issue.status = "CLOSED";
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 2));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toHaveLength(2);
+    const mergedEvents = h.ledger.read().filter((event) => event.kind === "item.merged");
+    expect(mergedEvents[0]?.data?.issueKeys).toEqual(["k1"]);
+    expect(mergedEvents[1]?.data?.issueKeys).toEqual(["k2"]);
+    const stopped = h.ledger.read().find((event) => event.kind === "crew.stopped");
+    expect(stopped?.data).toMatchObject({ sonarClosedByMergedFixes: 2 });
+  });
+
+  it("runs && command chains one command at a time", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.commands.test = "npm run test:unit-only && npm run test:sqlite";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const commands = h.workspace.runCalls.map((call) => call.command);
+    expect(commands).toContain("npm run test:unit-only");
+    expect(commands).toContain("npm run test:sqlite");
+    expect(commands).not.toContain("npm run test:unit-only && npm run test:sqlite");
+  });
+
+  it("stops a && command chain when the first command fails", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.config.commands.test = "first && second";
+    h.workspace.runResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const commands = h.workspace.runCalls.map((call) => call.command);
+    expect(commands).toContain("first");
+    expect(commands).not.toContain("second");
   });
 });

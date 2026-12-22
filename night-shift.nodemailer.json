@@ -13,7 +13,7 @@
     "organization": "rajj28",
     "projectKey": "rajj28_nodemailer",
     "scan": "crew",
-    "sources": "lib",
+    "sources": "src",
     "exclusions": "test/**"
   },
   "commands": {
@@ -22,27 +22,24 @@
   },
   "rules": {
     "allow": [
-      "javascript:S7772",
-      "javascript:S7781",
-      "javascript:S7758",
-      "javascript:S7755",
-      "javascript:S7718",
-      "javascript:S7773",
-      "javascript:S7776",
-      "javascript:S7763"
+      "typescript:S7773",
+      "typescript:S8786",
+      "typescript:S2310",
+      "typescript:S6324",
+      "typescript:S6861"
     ],
     "include": [
-      "lib/"
+      "src/"
     ],
     "exclude": [
       "test/"
     ],
     "notes": {
-      "javascript:S7781": "replaceAll needs a global regex or a string; keep the same matches and flags when replacing replace().",
-      "javascript:S7755": ".at() differs from [length - n] for array-likes and strings without .at, and for assignments; only replace reads where the value is a real array or string.",
-      "javascript:S7758": "codePointAt differs from charCodeAt for surrogate pairs; leave it when the code works on UTF-16 units.",
-      "javascript:S7718": "Number.parseInt is not affected by a local or global parseInt override; only replace the global parseInt and leave shadowed or reassigned parseInt alone.",
-      "javascript:S7763": "includes differs from indexOf: Array#includes uses SameValueZero (NaN matches, holes are undefined) and String#includes throws on a RegExp. Only replace indexOf checks where those cases cannot occur."
+      "typescript:S7773": "Number.isNaN and Number.isFinite do not convert their argument, so replace the globals only where the value is already a number.",
+      "typescript:S8786": "Rewriting a regular expression to avoid backtracking can change what it matches; keep the same matches and flags.",
+      "typescript:S2310": "Moving the counter change out of the loop body can change how many times the loop runs.",
+      "typescript:S6324": "Use an escape for the same control character; a different character changes what the regular expression matches.",
+      "typescript:S6861": "Only change var or let to const when the binding is never reassigned anywhere, including through exported setters."
     }
   },
   "limits": {

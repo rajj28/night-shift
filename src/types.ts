@@ -153,9 +153,16 @@ export interface SonarIssue {
   type?: string;
 }
 
+export interface SonarCountOptions {
+  /** Count or list every rule instead of only the configured allowlist. */
+  allRules?: boolean;
+}
+
 export interface SonarPort {
   /** List open issues for the configured Sonar project. */
-  listIssues(): Promise<SonarIssue[]>;
+  listIssues(options?: SonarCountOptions): Promise<SonarIssue[]>;
+  /** Count open issues without fetching every issue, when the backend supports it. */
+  countIssues?(options?: SonarCountOptions): Promise<number>;
   /** Fetch one issue by key. */
   getIssue(key: string): Promise<SonarIssue>;
 }

@@ -1236,7 +1236,7 @@ async function runShiftPlugScenario(seed: number): Promise<{ ok: boolean; workdi
   writeFileSync(
     join(workdir, "shift.json"),
     JSON.stringify(
-      { nightHours: 0.002, targets: ["config-express.json", "config-moment.json"] },
+      { nightHours: 0.005, targets: ["config-express.json", "config-moment.json"] },
       null,
       2
     )

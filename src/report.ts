@@ -43,6 +43,10 @@ interface UsageTotals {
 interface SonarCounts {
   before: number | null;
   after: number | null;
+  beforeAll: number | null;
+  afterAll: number | null;
+  closedByMergedFixes: number | null;
+  sources: string | null;
 }
 
 interface ServiceWait {
@@ -126,7 +130,7 @@ function extractFailures(events: LedgerEvent[]): Failure[] {
         detail: detail.replace(/\s+/g, " ").trim()
       });
     } else if (event.kind === "crew.stopped") {
-      const error = firstString(data, ["error", "reason"]);
+      const error = firstString(data, ["error"]);
       if (error !== null) {
         failures.push({
           itemId: event.itemId ?? "run",
@@ -257,29 +261,79 @@ function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
 function extractSonar(events: LedgerEvent[]): SonarCounts {
   let before: number | null = null;
   let after: number | null = null;
+  let beforeAll: number | null = null;
+  let afterAll: number | null = null;
+  let closedByMergedFixes: number | null = null;
+  let sources: string | null = null;
   for (const event of events) {
     const data = eventData(event);
     const directBefore = firstNumber(data, ["sonarBefore", "sonarIssuesBefore"]);
     if (directBefore !== null && before === null) before = directBefore;
     const directAfter = firstNumber(data, ["sonarAfter", "sonarIssuesAfter"]);
     if (directAfter !== null) after = directAfter;
+    const directBeforeAll = firstNumber(data, ["sonarBeforeAll", "sonarAllBefore", "sonarIssuesBeforeAll"]);
+    if (directBeforeAll !== null && beforeAll === null) beforeAll = directBeforeAll;
+    const directAfterAll = firstNumber(data, ["sonarAfterAll", "sonarAllAfter", "sonarIssuesAfterAll"]);
+    if (directAfterAll !== null) afterAll = directAfterAll;
+    const directClosed = firstNumber(data, [
+      "sonarClosedByMergedFixes",
+      "closedByMergedFixes",
+      "sonarClosedIssues"
+    ]);
+    if (directClosed !== null) closedByMergedFixes = directClosed;
+    const directSources = firstString(data, ["sonarSources", "sources"]);
+    if (directSources !== null && sources === null) sources = directSources;
     const sonar = data.sonar;
     if (isRecord(sonar)) {
       const nestedBefore = firstNumber(sonar, ["before"]);
       if (nestedBefore !== null && before === null) before = nestedBefore;
       const nestedAfter = firstNumber(sonar, ["after"]);
       if (nestedAfter !== null) after = nestedAfter;
+      const nestedBeforeAll = firstNumber(sonar, ["beforeAll"]);
+      if (nestedBeforeAll !== null && beforeAll === null) beforeAll = nestedBeforeAll;
+      const nestedAfterAll = firstNumber(sonar, ["afterAll"]);
+      if (nestedAfterAll !== null) afterAll = nestedAfterAll;
+      const nestedClosed = firstNumber(sonar, ["closedByMergedFixes"]);
+      if (nestedClosed !== null) closedByMergedFixes = nestedClosed;
+      const nestedSources = firstString(sonar, ["sources"]);
+      if (nestedSources !== null && sources === null) sources = nestedSources;
     }
     if (event.kind === "crew.started") {
       const startedCount = firstNumber(data, ["sonarIssues", "sonarCount"]);
       if (startedCount !== null && before === null) before = startedCount;
+      const startedAll = firstNumber(data, ["sonarIssuesAll", "sonarAll"]);
+      if (startedAll !== null && beforeAll === null) beforeAll = startedAll;
     }
     if (event.kind === "crew.stopped") {
       const stoppedCount = firstNumber(data, ["sonarIssues", "sonarCount"]);
       if (stoppedCount !== null) after = stoppedCount;
+      const stoppedAll = firstNumber(data, ["sonarIssuesAll", "sonarAll"]);
+      if (stoppedAll !== null) afterAll = stoppedAll;
     }
   }
-  return { before, after };
+  return { before, after, beforeAll, afterAll, closedByMergedFixes, sources };
+}
+
+function sonarMismatchSentence(sonar: SonarCounts): string | null {
+  const before = sonar.before ?? sonar.beforeAll;
+  const after = sonar.after ?? sonar.afterAll;
+  const closed = sonar.closedByMergedFixes;
+  if (before === null || after === null || closed === null) return null;
+  const diff = before - after;
+  if (diff === closed) return null;
+  return `Before minus after (${diff}) differs from issues closed by merged fixes (${closed}).`;
+}
+
+function renderSonarSection(sonar: SonarCounts): string {
+  const sources = sonar.sources ?? NOT_RECORDED;
+  const lines = [
+    `- Open issues in ${sources} (all rules): before ${formatCount(sonar.beforeAll)}, after ${formatCount(sonar.afterAll)}`,
+    `- Open issues in ${sources} (allowed rules only): before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}`,
+    `- Issues closed by merged fixes: ${formatCount(sonar.closedByMergedFixes)}`
+  ];
+  const mismatch = sonarMismatchSentence(sonar);
+  if (mismatch !== null) lines.push("", mismatch);
+  return lines.join("\n");
 }
 
 function formatCount(value: number | null): string {
@@ -381,9 +435,11 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
   const mergedCount = hasEvents ? merged.length : null;
   const needsYouCount = hasEvents ? needsYou.length : null;
 
+  const summaryBefore = sonar.before ?? sonar.beforeAll;
+  const summaryAfter = sonar.after ?? sonar.afterAll;
   const summary = [
     `Run ${runId}: merged ${formatCount(mergedCount)}, needs you ${formatCount(needsYouCount)}, crashes survived ${formatCount(crashes)}.`,
-    `Sonar issues: before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}.`,
+    `Sonar issues: before ${formatCount(summaryBefore)}, after ${formatCount(summaryAfter)}.`,
     `Unattended ${formatHours(hours)}; tokens ${formatTokens(usage?.inputTokens ?? null)} in / ${formatTokens(usage?.cachedInputTokens ?? null)} cached / ${formatTokens(usage?.outputTokens ?? null)} out; cost ${formatCost(usage?.costInr ?? null)}.`
   ].join("\n");
 
@@ -408,8 +464,7 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     renderLessons(lessons),
     "",
     "## Sonar issues",
-    `- Before: ${formatCount(sonar.before)}`,
-    `- After: ${formatCount(sonar.after)}`,
+    renderSonarSection(sonar),
     "",
     "## Tokens and cost",
     `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
@@ -554,6 +609,51 @@ function linkFromData(data: Record<string, unknown>): string {
   return "";
 }
 
+interface TargetRetryInfo {
+  started: boolean;
+  finished: boolean;
+  status: string | null;
+  merged: number | null;
+  needsYou: number | null;
+  error: string | null;
+}
+
+function extractTargetRetry(shiftEvents: ShiftEvent[], repo: string): TargetRetryInfo | null {
+  let started = false;
+  let finishedEvent: ShiftEvent | null = null;
+  for (const event of shiftEvents) {
+    if (event.target !== repo) continue;
+    if (event.kind === "target.retry.started") started = true;
+    if (event.kind === "target.retry.finished") finishedEvent = event;
+  }
+  if (!started && finishedEvent === null) return null;
+  if (finishedEvent === null) {
+    return { started, finished: false, status: null, merged: null, needsYou: null, error: null };
+  }
+  const data = eventData(finishedEvent);
+  const status = firstString(data, ["status"]) ?? (data.ok === false ? "failed" : "finished");
+  return {
+    started,
+    finished: true,
+    status,
+    merged: firstNumber(data, ["merged"]),
+    needsYou: firstNumber(data, ["needsYou"]),
+    error: firstString(data, ["error", "reason"])
+  };
+}
+
+function renderTargetRetry(retry: TargetRetryInfo | null): string | null {
+  if (retry === null) return null;
+  if (!retry.finished) return "- Tried again: started, outcome not recorded";
+  if (retry.status === "failed") {
+    return `- Tried again: failed${retry.error === null ? "" : ` (${retry.error})`}`;
+  }
+  const parts: string[] = [];
+  if (retry.merged !== null) parts.push(`merged ${retry.merged}`);
+  if (retry.needsYou !== null) parts.push(`needs you ${retry.needsYou}`);
+  return `- Tried again: finished${parts.length === 0 ? "" : ` (${parts.join(", ")})`}`;
+}
+
 function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): string {
   const shiftId = resolveShiftId(shiftEvents, shiftDir);
   const targets = shiftTargets(shiftEvents);
@@ -612,9 +712,10 @@ function buildShiftMorningReport(shiftDir: string, shiftEvents: ShiftEvent[]): s
       else usageCost += usage.costInr;
     }
     const sonar = extractSonar(events);
-    sonarSections.push(
-      `## ${target.repo}\n- Sonar issues: before ${formatCount(sonar.before)}, after ${formatCount(sonar.after)}`
-    );
+    const sectionLines = [`## ${target.repo}`, renderSonarSection(sonar)];
+    const retryLine = renderTargetRetry(extractTargetRetry(shiftEvents, target.repo));
+    if (retryLine !== null) sectionLines.push(retryLine);
+    sonarSections.push(sectionLines.join("\n"));
   }
   for (const event of shiftEvents) {
     if (event.kind !== "target.failed") continue;
@@ -779,7 +880,9 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
       const result = firstString(data, ["result"]) ?? (data.ok === true ? "success" : "finished");
       const reason = firstString(data, ["reason"]);
-      return `finished ${kind} scan: ${result}${reason === null ? "" : ` (${reason})`}`;
+      const settleMs = firstNumber(data, ["settleMs"]);
+      const settle = settleMs === null ? "" : `, settled in ${(settleMs / 1000).toFixed(2)} s`;
+      return `finished ${kind} scan: ${result}${settle}${reason === null ? "" : ` (${reason})`}`;
     }
     default:
       return event.kind;
@@ -810,6 +913,21 @@ function describeShiftEvent(event: ShiftEvent): string {
     case "target.failed": {
       const error = firstString(data, ["error", "reason"]) ?? NOT_RECORDED;
       return `target ${event.target ?? ""} failed: ${error}`.trim();
+    }
+    case "target.retry.started":
+      return `started retry for target ${event.target ?? ""}`.trim();
+    case "target.retry.finished": {
+      const status = firstString(data, ["status"]) ?? (data.ok === false ? "failed" : "finished");
+      if (status === "failed") {
+        const error = firstString(data, ["error", "reason"]) ?? NOT_RECORDED;
+        return `retry for target ${event.target ?? ""} failed: ${error}`.trim();
+      }
+      const mergedCount = firstNumber(data, ["merged"]);
+      const needsYouCount = firstNumber(data, ["needsYou"]);
+      const parts: string[] = [];
+      if (mergedCount !== null) parts.push(`merged ${mergedCount}`);
+      if (needsYouCount !== null) parts.push(`needs you ${needsYouCount}`);
+      return `finished retry for target ${event.target ?? ""}${parts.length === 0 ? "" : ` (${parts.join(", ")})`}`.trim();
     }
     default:
       return event.kind;
