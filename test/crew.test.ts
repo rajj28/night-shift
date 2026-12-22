@@ -1232,6 +1232,49 @@ describe("createCrew", () => {
     expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "code")).toHaveLength(1);
   });
 
+  it("logs one service.waiting and one service.recovered for a long outage", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let refusals = 0;
+    h.coder.resultFor = () => {
+      if (refusals < 8) {
+        refusals += 1;
+        return {
+          ok: false,
+          summary: "provider request failed: HTTP 402",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "provider request failed: HTTP 402"
+        };
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const events = h.ledger.read();
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(8);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([
+      30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000
+    ]);
+    const recovered = events.filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({
+      service: "tirion",
+      waits: 8,
+      waitedMs: 30000 + 60000 + 120000 + 240000 + 480000 + 600000 * 3
+    });
+    const logLines = readFileSync(join(h.runDir, "night.log"), "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "");
+    expect(logLines.filter((line) => line.includes("service.waiting"))).toHaveLength(1);
+    expect(logLines.filter((line) => line.includes("service.recovered"))).toHaveLength(1);
+  });
+
   it("stops waiting on STOP and resumes the same step without burning a try", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });
     let failed = false;
@@ -2506,6 +2549,56 @@ describe("createCrew", () => {
     expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
     expect(h.forge.mergeCalls).toHaveLength(1);
     expect(h.ledger.read().some((event) => event.kind === "crew.resumed")).toBe(true);
+  });
+
+  it("waits for the network at the start and then runs the night", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    const originalGetRepo = h.forge.getRepo.bind(h.forge);
+    h.forge.getRepo = async () => {
+      failures += 1;
+      if (failures <= 2) {
+        throw Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+      }
+      return originalGetRepo();
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const events = h.ledger.read();
+    expect(events.filter((event) => event.kind === "crew.started")).toHaveLength(1);
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(false);
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(2);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([30000, 60000]);
+    expect(waits.every((event) => event.itemId === undefined && event.agent === "dispatcher")).toBe(true);
+    expect(waits.map((event) => event.data?.service)).toEqual(["github", "github"]);
+    const recovered = events.filter((event) => event.kind === "service.recovered");
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.data).toMatchObject({ service: "github", waits: 2, waitedMs: 90000 });
+  });
+
+  it("fails the start when STOP appears during the network wait", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.getRepo = async () => {
+      throw Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+    };
+    let stopWritten = false;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (!stopWritten) {
+        stopWritten = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    await expect(crew.run(h.runId)).rejects.toThrow(/fetch failed/);
+    const events = h.ledger.read();
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.started")).toBe(false);
+    expect(events.filter((event) => event.kind === "service.waiting")).toHaveLength(1);
   });
 
   it("logs crew.started with the before count when resuming after a kill during the opening scan", async () => {

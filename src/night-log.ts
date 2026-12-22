@@ -61,7 +61,7 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
   if (safe < 1000) return `${Math.round(safe)} ms`;
   const totalSeconds = Math.round(safe / 1000);
