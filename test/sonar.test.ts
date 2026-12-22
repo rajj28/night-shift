@@ -269,4 +269,208 @@ describe("createSonar", () => {
     expect(issues).toHaveLength(1);
     expect(new URL(calls[0]!.url).searchParams.get("rules")).toBeNull();
   });
+
+  it("fetches pull request findings with the right URLs and keeps only ERROR conditions", async () => {
+    const { fetch, calls } = fakeFetch([
+      () =>
+        jsonResponse({
+          total: 25,
+          issues: [
+            {
+              key: "pr-issue-1",
+              rule: "javascript:S1481",
+              component: "rajj28_express:lib/a.js",
+              line: 12,
+              message: "Remove unused var",
+              status: "OPEN",
+              severity: "MAJOR",
+              type: "CODE_SMELL"
+            }
+          ]
+        }),
+      () =>
+        jsonResponse({
+          projectStatus: {
+            conditions: [
+              {
+                status: "ERROR",
+                metricKey: "new_coverage",
+                actualValue: "72.5",
+                errorThreshold: "80",
+                comparator: "LT"
+              },
+              {
+                status: "OK",
+                metricKey: "new_bugs",
+                actualValue: "0",
+                errorThreshold: "0",
+                comparator: "GT"
+              },
+              {
+                status: "ERROR",
+                metricKey: "duplicated_lines_density",
+                actualValue: "5.1",
+                errorThreshold: "3",
+                comparator: "GT"
+              }
+            ]
+          }
+        })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "sonar-token", sleep: async () => {} });
+
+    const findings = await sonar.pullRequestFindings?.(42);
+
+    expect(findings).toEqual({
+      issues: [
+        {
+          key: "pr-issue-1",
+          rule: "javascript:S1481",
+          file: "lib/a.js",
+          line: 12,
+          message: "Remove unused var",
+          status: "OPEN",
+          severity: "MAJOR",
+          type: "CODE_SMELL"
+        }
+      ],
+      totalIssues: 25,
+      conditions: [
+        {
+          metric: "new_coverage",
+          actual: "72.5",
+          threshold: "80",
+          comparator: "LT"
+        },
+        {
+          metric: "duplicated_lines_density",
+          actual: "5.1",
+          threshold: "3",
+          comparator: "GT"
+        }
+      ]
+    });
+    expect(calls).toHaveLength(2);
+    const issuesUrl = new URL(calls[0]!.url);
+    expect(issuesUrl.origin + issuesUrl.pathname).toBe("https://sonarcloud.io/api/issues/search");
+    expect(issuesUrl.searchParams.get("organization")).toBe("rajj28");
+    expect(issuesUrl.searchParams.get("componentKeys")).toBe("rajj28_express");
+    expect(issuesUrl.searchParams.get("pullRequest")).toBe("42");
+    expect(issuesUrl.searchParams.get("resolved")).toBe("false");
+    expect(issuesUrl.searchParams.get("ps")).toBe("20");
+    expect(issuesUrl.searchParams.get("p")).toBe("1");
+    expect(issuesUrl.searchParams.get("rules")).toBeNull();
+    expect(issuesUrl.searchParams.get("branch")).toBeNull();
+    const statusUrl = new URL(calls[1]!.url);
+    expect(statusUrl.origin + statusUrl.pathname).toBe(
+      "https://sonarcloud.io/api/qualitygates/project_status"
+    );
+    expect(statusUrl.searchParams.get("projectKey")).toBe("rajj28_express");
+    expect(statusUrl.searchParams.get("pullRequest")).toBe("42");
+    expect(calls[0]!.init?.headers).toMatchObject({ Authorization: "Bearer sonar-token" });
+    expect(calls[1]!.init?.headers).toMatchObject({ Authorization: "Bearer sonar-token" });
+  });
+
+  it("returns quality gate conditions when the issues call fails", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => new Response("bad request", { status: 400 }),
+      () =>
+        jsonResponse({
+          projectStatus: {
+            conditions: [
+              {
+                status: "ERROR",
+                metricKey: "new_coverage",
+                actualValue: "72.5",
+                errorThreshold: "80",
+                comparator: "LT"
+              }
+            ]
+          }
+        })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t", sleep: async () => {} });
+
+    const findings = await sonar.pullRequestFindings?.(7);
+
+    expect(findings?.issues).toEqual([]);
+    expect(findings?.conditions).toEqual([
+      { metric: "new_coverage", actual: "72.5", threshold: "80", comparator: "LT" }
+    ]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("returns issues when the quality gate call fails", async () => {
+    const { fetch, calls } = fakeFetch([
+      () =>
+        jsonResponse({
+          total: 1,
+          issues: [
+            {
+              key: "pr-issue-1",
+              rule: "javascript:S1481",
+              component: "rajj28_express:lib/a.js",
+              message: "m",
+              status: "OPEN"
+            }
+          ]
+        }),
+      () => new Response("bad request", { status: 400 })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t", sleep: async () => {} });
+
+    const findings = await sonar.pullRequestFindings?.(7);
+
+    expect(findings?.issues).toHaveLength(1);
+    expect(findings?.totalIssues).toBe(1);
+    expect(findings?.conditions).toEqual([]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("throws when both pull request findings calls fail", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => new Response("bad request", { status: 400 }),
+      () => new Response("bad request", { status: 400 })
+    ]);
+    const sonar = createSonar(testConfig(), { fetch, token: "t", sleep: async () => {} });
+
+    await expect(sonar.pullRequestFindings?.(7)).rejects.toThrow(/HTTP 400/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries pull request findings calls at most once", async () => {
+    const delays: number[] = [];
+    const { fetch, calls } = fakeFetch([
+      () => new Response("server error", { status: 503 }),
+      () => jsonResponse({ projectStatus: { conditions: [] } }),
+      () =>
+        jsonResponse({
+          total: 1,
+          issues: [
+            {
+              key: "pr-issue-1",
+              rule: "javascript:S1481",
+              component: "rajj28_express:lib/a.js",
+              message: "m",
+              status: "OPEN"
+            }
+          ]
+        })
+    ]);
+    const sonar = createSonar(testConfig(), {
+      fetch,
+      token: "t",
+      retries: 3,
+      baseDelayMs: 10,
+      sleep: async (ms) => {
+        delays.push(ms);
+      }
+    });
+
+    const findings = await sonar.pullRequestFindings?.(7);
+
+    expect(findings?.issues).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+    expect(delays).toEqual([10]);
+  });
 });

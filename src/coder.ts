@@ -114,7 +114,7 @@ function buildTask(request: CoderRequest, config: Config): string {
       "",
       "The test must fail on the old code because of this bug and pass on the fixed code.",
       `Use the repo's own test style: ${proof.hint}`,
-      "Use only public behaviour. Do not use the network, the clock or random values."
+      "Prefer the public API; if the code cannot be reached that way, call the exported module, class or method that contains it. Do not use external network or random values; a server on 127.0.0.1 inside the test is allowed. Do not depend on the current date or time; measuring elapsed time is allowed only for S8786."
     );
     if (item.rule === "S8786" || item.rule.endsWith(":S8786")) {
       lines.push(

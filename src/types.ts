@@ -93,11 +93,18 @@ export interface CommandsConfig {
   lint: string;
 }
 
+export interface HeldFindingConfig {
+  rule: string;
+  file: string;
+  reason: string;
+}
+
 export interface RulesConfig {
   allow: string[];
   include: string[];
   exclude: string[];
   notes?: Record<string, string>;
+  held?: HeldFindingConfig[];
 }
 
 export interface LimitsConfig {
@@ -168,6 +175,17 @@ export interface SonarCountOptions {
   allRules?: boolean;
 }
 
+export interface PullRequestFindings {
+  issues: SonarIssue[];
+  totalIssues?: number;
+  conditions: {
+    metric: string;
+    actual?: string;
+    threshold?: string;
+    comparator?: string;
+  }[];
+}
+
 export interface SonarPort {
   /** List open issues for the configured Sonar project. */
   listIssues(options?: SonarCountOptions): Promise<SonarIssue[]>;
@@ -175,6 +193,8 @@ export interface SonarPort {
   countIssues?(options?: SonarCountOptions): Promise<number>;
   /** Fetch one issue by key. */
   getIssue(key: string): Promise<SonarIssue>;
+  /** Fetch new issues and failed quality gate conditions for a pull request. */
+  pullRequestFindings?(prNumber: number): Promise<PullRequestFindings>;
 }
 
 export interface ScanPullRequestInput {

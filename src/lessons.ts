@@ -18,8 +18,51 @@ import type {
 const WORKSPACE_ID = "night-shift";
 const LESSON_SCOPE: MemoryScope = "workspace";
 const MAX_LESSON_CHARS = 300;
-const RECALL_LIMIT = 20;
+const RECALL_LIMIT = 100;
 const MAX_RECALLED = 3;
+const KEY_PLACEHOLDER = "<placeholder>";
+
+const NETWORK_ERROR_PATTERNS: readonly RegExp[] = [
+  /\bECONNRESET\b/i,
+  /\bECONNREFUSED\b/i,
+  /\bENOTFOUND\b/i,
+  /\bETIMEDOUT\b/i,
+  /\bEAI_AGAIN\b/i,
+  /\bfetch failed\b/i,
+  /\bsocket hang up\b/i,
+  /\bnetwork error\b/i,
+  /\brate[\s-]?limit/i,
+  /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:429|502|503|504)\b/i,
+  /\bstatus(?:\s+code)?\s*[:=]?\s*(?:429|502|503|504)\b/i,
+  /\b(?:429|502|503|504)\s+(?:too many requests|bad gateway|service unavailable|gateway timeout)\b/i,
+  /\bservice unavailable\b/i,
+  /\bbad gateway\b/i,
+  /\bgateway timeout\b/i
+];
+
+const TIMEOUT_PATTERN = /\btimed?\s*out\b|\btimeout\b|no SonarQube check run found/i;
+const SESSION_ERROR_PATTERN = /already names session/i;
+const SHA_PATTERN = /\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/g;
+
+/** True when a failure reason is an infrastructure problem rather than a coding lesson. */
+export function isInfrastructureProblem(step: string, reason: string): boolean {
+  if (NETWORK_ERROR_PATTERNS.some((pattern) => pattern.test(reason))) return true;
+  const normalizedStep = step.trim().toLowerCase();
+  if (normalizedStep !== "guard" && normalizedStep !== "test" && TIMEOUT_PATTERN.test(reason)) {
+    return true;
+  }
+  return normalizedStep === "code" && SESSION_ERROR_PATTERN.test(reason);
+}
+
+/** A stable key for a lesson, ignoring files, attempts, commits and redacted values. */
+export function lessonKey(rule: string, reason: string): string {
+  return `${rule} ${reason}`
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\[redacted\]/g, KEY_PLACEHOLDER)
+    .replace(SHA_PATTERN, KEY_PLACEHOLDER);
+}
 
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
@@ -77,6 +120,16 @@ function metadataNumber(metadata: MemoryRecord["metadata"], key: string): number
   if (metadata === undefined) return undefined;
   const value = metadata[key];
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stepFromContent(content: string): string {
+  const match = /(?:^|\s)step=([^\s:]+)/.exec(content);
+  return match?.[1] ?? "";
+}
+
+function reasonFromContent(content: string): string {
+  const match = /(?:^|\s)step=[^\s:]+:\s*(.*)$/.exec(content);
+  return match?.[1] ?? content;
 }
 
 function lessonFromRecord(record: MemoryRecord): LessonRecord {
@@ -175,6 +228,7 @@ export function createLessons(config: Config, options: LessonsOptions = {}): Les
   return {
     async saveFailure(input: LessonFailureInput): Promise<LessonRecord | null> {
       const reason = sanitizeLesson(input.reason);
+      if (isInfrastructureProblem(input.step, reason)) return null;
       const content = sanitizeLesson(
         `rule=${input.item.rule} file=${input.item.file} step=${input.step}: ${reason}`
       );
@@ -228,13 +282,26 @@ export function createLessons(config: Config, options: LessonsOptions = {}): Les
           workspaceId: WORKSPACE_ID,
           limit: RECALL_LIMIT
         });
-        return results
+        const records = results
           .map((result) => result.record)
           .filter((record) => metadataString(record.metadata, "rule") === rule)
-          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-          .map((record) => sanitizeLesson(record.content))
-          .filter((content) => content !== "")
-          .slice(0, MAX_RECALLED);
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const seen = new Set<string>();
+        const lessons: string[] = [];
+        for (const record of records) {
+          const content = sanitizeLesson(record.content);
+          if (content === "") continue;
+          const kind = metadataString(record.metadata, "kind");
+          const step = metadataString(record.metadata, "step") ?? stepFromContent(content);
+          const reason = metadataString(record.metadata, "reason") ?? reasonFromContent(content);
+          if (kind !== "success" && isInfrastructureProblem(step, reason)) continue;
+          const key = lessonKey(rule, reason);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          lessons.push(content);
+          if (lessons.length >= MAX_RECALLED) break;
+        }
+        return lessons;
       } catch (error) {
         reportError(error);
         return [];

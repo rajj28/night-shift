@@ -86,7 +86,7 @@ describe("loadConfig", () => {
       rules: ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
       file: "src/test/moment/night-shift-{id}.js",
       command:
-        "node -e \"const f=process.argv[1];const p=f.slice(9,-3);require('child_process').execFileSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'})\" {file}",
+        "node -e \"const f=process.argv[1];const p=f.slice(9,-3);const r=require('child_process').spawnSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" {file}",
       hint: expect.stringContaining("QUnit"),
       timeoutMs: 120000
     });
@@ -155,7 +155,7 @@ describe("loadConfig", () => {
     expect(knex.proof).toEqual({
       rules: ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
       file: "test/unit/night-shift/{id}.js",
-      command: "npx mocha --exit {file}",
+      command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
       timeoutMs: 120000
     });
@@ -240,6 +240,53 @@ describe("loadConfig", () => {
     const badRules = validConfig();
     (badRules.rules as Record<string, unknown>).allow = [42];
     expect(() => loadConfig(writeConfig(dir, badRules))).toThrow(/rules.allow/);
+  });
+
+  it("parses rules.held and rejects an unknown rule", () => {
+    const dir = tempDir();
+    const withHeld = validConfig();
+    (withHeld.rules as Record<string, unknown>).held = [
+      { rule: "javascript:S1481", file: "src/lib/a.js", reason: "held for human review" }
+    ];
+    const loaded = loadConfig(writeConfig(dir, withHeld));
+    expect(loaded.rules.held).toEqual([
+      { rule: "javascript:S1481", file: "src/lib/a.js", reason: "held for human review" }
+    ]);
+
+    const unknown = validConfig();
+    (unknown.rules as Record<string, unknown>).held = [
+      { rule: "javascript:S9999", file: "src/lib/a.js", reason: "held for human review" }
+    ];
+    expect(() => loadConfig(writeConfig(dir, unknown))).toThrow(
+      /rules\.held entry "javascript:S9999" must be in rules\.allow/
+    );
+
+    const emptyReason = validConfig();
+    (emptyReason.rules as Record<string, unknown>).held = [
+      { rule: "javascript:S1481", file: "src/lib/a.js", reason: "" }
+    ];
+    expect(() => loadConfig(writeConfig(dir, emptyReason))).toThrow(/rules\.held\[0\]\.reason/);
+  });
+
+  it("holds the configured findings in the knex and nodemailer configs", () => {
+    const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
+    expect(knex.rules.held).toEqual([
+      {
+        rule: "javascript:S8786",
+        file: "lib/dialects/postgres/index.js",
+        reason: "held for human review"
+      }
+    ]);
+    const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
+    expect(nodemailer.rules.held).toEqual([
+      {
+        rule: "typescript:S8786",
+        file: "src/smtp-connection/index.ts",
+        reason: "held for human review"
+      }
+    ]);
+    const moment = loadConfig(join(process.cwd(), "night-shift.config.json"));
+    expect(moment.rules.held).toBeUndefined();
   });
 
   it("rejects missing include, exclude, targetDir and invalid notes", () => {

@@ -54,7 +54,7 @@ flowchart TD
 - **Crash and restart.** State is saved after every step. The ledger is `runs/<runId>/ledger.jsonl` with a readable `runs/<runId>/night.log`, the queue is `state/queue.json`, and workflow checkpoints are in `runs/<runId>/checkpoints/`. `node src/cli.ts run` resumes the current interrupted run, and `node src/cli.ts resume` resumes it explicitly. A step whose `step.finished` event is already in the ledger for that item and attempt never runs again; its saved result is reused. An item left `active` is claimed first on resume.
 - **SonarQube or the model is down.** Service errors (HTTP 401, 402, 403, 429, 5xx, network errors and timeouts) are treated as service problems. The step is not recorded as finished, its checkpoint is removed, and a `service.waiting` event is logged. The crew waits with exponential backoff from 30 seconds up to 10 minutes, checking the STOP file and the night end time while it waits, then retries the same step. If the SonarQube check run never appears, the item becomes needs-you after two waits.
 - **A failed check goes back to Tirion.** A failed guard, test or gate records a failure lesson and hands the item back to the Coder with the findings for the next attempt. Retries skip `investigate`. A failed `code` step also retries. A guard failure with no diff, a closed pull request, a missing pushed sha and a failed merge are not retried.
-- **Retries run out.** `limits.retries` is 2, so an item gets an initial attempt plus two retries. When attempts run out, the item becomes `needs-you` with a reason, the ledger records `item.needs-you`, the worktree is removed and the branch is kept. The morning report lists the item with a repro command.
+- **Retries run out.** `limits.retries` is 2, so an item gets an initial attempt plus two retries. When attempts run out, the item becomes `needs-you` with a reason, the ledger records `item.needs-you`, the worktree is removed and the branch is kept. The item is left for a human: the morning report gives the reason and the PR or SonarQube finding, and `resume` does not pick it up again.
 
 ## What it will not do
 
@@ -140,13 +140,13 @@ Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. 
 
 - One item is one file and one rule. Issues that need changes across files, or changes to tests or config, are not handled.
 - The guard checks the diff with text patterns, not a parser.
-- Retries are capped by `limits.retries` (2), then the item becomes `needs-you` and stays in the queue for a later resume.
+- Retries are capped by `limits.retries` (2), then the item becomes `needs-you` and is left for a human; `resume` does not pick it up again.
 - The gate only accepts a completed `success` check from the `sonarqubecloud` GitHub app on the exact pushed commit. If the app is not installed or the check never appears, the item becomes `needs-you` after two waits.
 - In `crew` scan mode, `sonar.sources` and `sonar.exclusions` come from the target config (defaults `src` and `src/test/**`), so a different repo layout needs a config change, not a code change.
-- Lessons are best-effort: store errors are logged and ignored, and recall returns at most three lessons for the same rule.
+- Lessons are best-effort: store errors are logged and ignored, timeouts and network errors are not kept as lessons, duplicates are dropped, and recall returns at most three lessons for the same rule.
 - The morning report reads only the ledger; missing values show `not recorded`.
 - The crew processes one item at a time. A shift runs one target at a time, never in parallel.
-- The crew never waits for a human. `needs-you` items need a later resume.
+- The crew never waits for a human. `needs-you` items are left for a human, and `resume` does not pick them up again.
 - The target must be a fork owned by the configured owner; the crew refuses otherwise.
 - The Coder runs Tirion with `--no-subagents` and `auto-approve-ask`, and tells it not to run tests or network commands. The crew runs tests afterwards.
 

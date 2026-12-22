@@ -1,5 +1,11 @@
 import { readSecret } from "./config.ts";
-import type { Config, SonarCountOptions, SonarIssue, SonarPort } from "./types.ts";
+import type {
+  Config,
+  PullRequestFindings,
+  SonarCountOptions,
+  SonarIssue,
+  SonarPort
+} from "./types.ts";
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -26,6 +32,20 @@ interface SonarRawIssue {
 interface SonarSearchResponse {
   total?: number;
   issues?: SonarRawIssue[];
+}
+
+interface SonarRawCondition {
+  status?: string;
+  metricKey?: string;
+  actualValue?: string;
+  errorThreshold?: string;
+  comparator?: string;
+}
+
+interface SonarProjectStatusResponse {
+  projectStatus?: {
+    conditions?: SonarRawCondition[];
+  };
 }
 
 interface HttpError extends Error {
@@ -120,15 +140,23 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
     baseDelayMs: options.baseDelayMs ?? 500,
     timeoutMs: options.timeoutMs ?? 15000
   };
+  const findingsRequestOptions: RequestOptions = {
+    ...requestOptions,
+    retries: Math.min(requestOptions.retries, 1)
+  };
   const baseUrl = config.sonar.hostUrl.replace(/\/+$/, "");
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/json"
   };
 
-  function buildUrl(params: Record<string, string>): string {
+  function apiUrl(path: string, params: Record<string, string>): string {
     const search = new URLSearchParams(params);
-    return `${baseUrl}/api/issues/search?${search.toString()}`;
+    return `${baseUrl}${path}?${search.toString()}`;
+  }
+
+  function buildUrl(params: Record<string, string>): string {
+    return apiUrl("/api/issues/search", params);
   }
 
   function mapIssue(raw: SonarRawIssue): SonarIssue {
@@ -198,5 +226,54 @@ export function createSonar(config: Config, options: SonarOptions = {}): SonarPo
     return mapIssue(raw);
   }
 
-  return { listIssues, countIssues, getIssue };
+  async function pullRequestFindings(prNumber: number): Promise<PullRequestFindings> {
+    const issuesUrl = apiUrl("/api/issues/search", {
+      organization: config.sonar.organization,
+      componentKeys: config.sonar.projectKey,
+      pullRequest: String(prNumber),
+      resolved: "false",
+      ps: "20",
+      p: "1"
+    });
+    const statusUrl = apiUrl("/api/qualitygates/project_status", {
+      projectKey: config.sonar.projectKey,
+      pullRequest: String(prNumber)
+    });
+    const [issuesResult, statusResult] = await Promise.allSettled([
+      requestJson<SonarSearchResponse>(issuesUrl, { method: "GET", headers }, findingsRequestOptions),
+      requestJson<SonarProjectStatusResponse>(
+        statusUrl,
+        { method: "GET", headers },
+        findingsRequestOptions
+      )
+    ]);
+    if (issuesResult.status === "rejected" && statusResult.status === "rejected") {
+      throw issuesResult.reason instanceof Error
+        ? issuesResult.reason
+        : new Error(String(issuesResult.reason));
+    }
+    const findings: PullRequestFindings = { issues: [], conditions: [] };
+    if (issuesResult.status === "fulfilled") {
+      const data = issuesResult.value;
+      findings.issues = (data.issues ?? []).map(mapIssue);
+      if (typeof data.total === "number") findings.totalIssues = data.total;
+    }
+    if (statusResult.status === "fulfilled") {
+      const conditions = statusResult.value.projectStatus?.conditions ?? [];
+      findings.conditions = conditions
+        .filter((condition) => condition.status === "ERROR")
+        .map((condition) => {
+          const mapped: PullRequestFindings["conditions"][number] = {
+            metric: condition.metricKey ?? ""
+          };
+          if (condition.actualValue !== undefined) mapped.actual = condition.actualValue;
+          if (condition.errorThreshold !== undefined) mapped.threshold = condition.errorThreshold;
+          if (condition.comparator !== undefined) mapped.comparator = condition.comparator;
+          return mapped;
+        });
+    }
+    return findings;
+  }
+
+  return { listIssues, countIssues, getIssue, pullRequestFindings };
 }

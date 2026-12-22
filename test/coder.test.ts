@@ -541,8 +541,12 @@ describe("createTirionCoder", () => {
     expect(task).toContain("Use node:test and assert.");
     expect(task).toContain("fail on the old code");
     expect(task).toContain("pass on the fixed code");
-    expect(task).toContain("public behaviour");
-    expect(task).toContain("network, the clock or random values");
+    expect(task).toContain(
+      "Prefer the public API; if the code cannot be reached that way, call the exported module, class or method that contains it."
+    );
+    expect(task).toContain(
+      "Do not use external network or random values; a server on 127.0.0.1 inside the test is allowed. Do not depend on the current date or time; measuring elapsed time is allowed only for S8786."
+    );
     expect(task).toContain("NO-PROOF:");
     expect(task).toContain("Edit only `file.js` and create only the new test file");
     expect(task).toContain(

@@ -95,26 +95,32 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(summaryLines(markdown)).toEqual([
-      "Run run-1: merged 1, needs you 1, crashes survived 1.",
-      "Sonar issues: before 12, after 9.",
-      "Unattended 4.50 h; tokens 1500 in / 300 cached / 500 out; cost 2.00 INR."
-    ]);
     expect(markdown).toContain(
-      "- `item-1` — PR [#42](https://github.com/rajj28/express/pull/42); gate: [link](https://sonarcloud.io/project/issues?id=rajj28_express)"
+      "The crew picked up 2 jobs: 1 merged, 1 handed to you. 1 job waits for you: guard failed after 2 retries. The crew went down once and clocked back in once."
     );
-    expect(markdown).toContain("- `item-2` — reason: guard failed after 2 retries\n  Repro: `node src/cli.ts resume run-1`");
-    expect(markdown).toContain("- `item-1` attempt 1 step `guard`: changed lines 250 > 200");
     expect(markdown).toContain(
-      "## Lessons learned tonight\n- rule=javascript:S7773 file=src/lib/a.js step=guard: changed lines 250 > 200"
+      "- PR [#42](https://github.com/rajj28/express/pull/42) — `item-1` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
     );
-    expect(markdown).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
+    expect(markdown).toContain("- `item-2` — guard failed after 2 retries.");
+    expect(markdown).toContain(
+      "  - Rule not recorded, left for a human. The crew will not pick it up again in this run."
+    );
+    expect(markdown).toContain("- `item-1` — merged in the end (#42) on attempt 1");
+    expect(markdown).toContain("  - attempt 1, diff check: changed lines 250 > 200.");
+    expect(markdown).toContain("- The crew went down once and resumed from its saved state.");
+    expect(markdown).toContain(
+      "## Lessons learned\n\n- `item-1` (diff check): rule=javascript:S7773 file=src/lib/a.js step=guard: changed lines 250 > 200"
+    );
+    expect(markdown).toContain("  - `item-1` attempt 1 step `guard`: 2 step.finished events");
+    expect(markdown).toContain("- Merged: 1");
+    expect(markdown).toContain("- Needs you: 1");
     expect(markdown).toContain("- Input tokens: 1500");
     expect(markdown).toContain("- Cached input tokens: 300");
     expect(markdown).toContain("- Output tokens: 500");
     expect(markdown).toContain("- Cost: 2.00 INR");
-    expect(markdown).toContain("## Hours unattended\n- 4.50 h");
-    expect(markdown).toContain("## Crashes survived\n- 1");
+    expect(markdown).toContain("- Time the crew was running: 3.63 h");
+    expect(markdown).toContain("- Total time from first to last event: 4.50 h");
+    expect(markdown).toContain("- Crashes survived: 1");
     expect(readFileSync(join(dir, "MORNING.md"), "utf8")).toBe(markdown);
   });
 
@@ -123,22 +129,20 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(summaryLines(markdown)).toEqual([
-      "Run run-empty: merged not recorded, needs you not recorded, crashes survived not recorded.",
-      "Sonar issues: before not recorded, after not recorded.",
-      "Unattended not recorded; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
-    ]);
-    expect(markdown).toContain(
-      "## Sonar issues\n- Open issues in not recorded (all rules): before not recorded, after not recorded\n- Open issues in not recorded (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
-    );
-    expect(markdown).toContain(
-      "## Tokens and cost\n- Input tokens: not recorded\n- Cached input tokens: not recorded\n- Output tokens: not recorded\n- Cost: not recorded"
-    );
-    expect(markdown).toContain("## Hours unattended\n- not recorded");
-    expect(markdown).toContain("## Crashes survived\n- not recorded");
-    expect(markdown).toContain("## Work repeated\nnot recorded");
-    expect(markdown).toContain("## Service waits\nNone recorded.");
-    expect(markdown).toContain("## Lessons learned tonight\nNone recorded.");
+    expect(markdown).toContain("The ledger is empty, so there is no story to tell.");
+    expect(markdown).toContain("- Merged: not recorded");
+    expect(markdown).toContain("- Needs you: not recorded");
+    expect(markdown).toContain("- Open issues (all rules): before not recorded, after not recorded");
+    expect(markdown).toContain("- Open issues (allowed rules only): before not recorded, after not recorded");
+    expect(markdown).toContain("- Issues closed by merged fixes: not recorded");
+    expect(markdown).toContain("- Input tokens: not recorded");
+    expect(markdown).toContain("- Cached input tokens: not recorded");
+    expect(markdown).toContain("- Output tokens: not recorded");
+    expect(markdown).toContain("- Cost: not recorded");
+    expect(markdown).toContain("- Time the crew was running: not recorded");
+    expect(markdown).toContain("- Total time from first to last event: not recorded");
+    expect(markdown).toContain("- Crashes survived: not recorded");
+    expect(markdown).not.toContain("None recorded.");
     expect(markdown).not.toMatch(/merged 0|needs you 0|crashes survived 0|before 0|after 0|Input tokens: 0|Cost: 0\.00|- 0\.00 h/);
   });
 
@@ -152,17 +156,18 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(summaryLines(markdown)).toEqual([
-      "Run run-1: merged 0, needs you 0, crashes survived 0.",
-      "Sonar issues: before not recorded, after not recorded.",
-      "Unattended 1.00 h; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
-    ]);
-    expect(markdown).toContain("## Merged\nNone recorded.");
-    expect(markdown).toContain("## Needs you\nNone recorded.");
-    expect(markdown).toContain("## Work repeated\nNone recorded.");
+    expect(markdown).toContain("Nothing was merged, so this is a report, not a victory lap.");
+    expect(markdown).toContain("The crew picked up 1 job and left it unfinished.");
+    expect(markdown).toContain("- Merged: 0");
+    expect(markdown).toContain("- Needs you: 0");
+    expect(markdown).toContain("- Crashes survived: 0");
+    expect(markdown).toContain("- Time the crew was running: 1.00 h");
+    expect(markdown).toContain("- Total time from first to last event: 1.00 h");
+    expect(markdown).not.toContain("None recorded.");
+    expect(markdown).not.toContain("Work repeated");
   });
 
-  it("marks missing PR and gate links, reasons and repro commands", () => {
+  it("marks missing PR and gate links and ignores repro commands", () => {
     const dir = join(tempDir(), "run-1");
     writeLedger(dir, [
       event({ itemId: "item-1", kind: "item.merged" }),
@@ -173,10 +178,16 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(markdown).toContain("- `item-1` — PR not recorded; gate: not recorded");
-    expect(markdown).toContain("- `item-2` — PR #7 (link not recorded); gate: not recorded");
-    expect(markdown).toContain("- `item-3` — reason: not recorded\n  Repro: `node src/cli.ts resume run-1`");
-    expect(markdown).toContain("- `item-4` — reason: test failed\n  Repro: `npm test -- --run`");
+    expect(markdown).toContain("- PR not recorded — `item-1` (gate: not recorded).");
+    expect(markdown).toContain("- PR #7 (link not recorded) — `item-2` (gate: not recorded).");
+    expect(markdown).toContain("- `item-3` — not recorded.");
+    expect(markdown).toContain("- `item-4` — test failed.");
+    expect(markdown).toContain(
+      "  - Rule not recorded, left for a human. The crew will not pick it up again in this run."
+    );
+    expect(markdown).not.toContain("Repro");
+    expect(markdown).not.toContain("resume run");
+    expect(markdown).not.toContain("cli.ts resume");
   });
 
   it("counts repeated work only for the same item, attempt and step", () => {
@@ -190,12 +201,12 @@ describe("writeMorningReport", () => {
     ]);
 
     const markdown = writeMorningReport(dir);
-    const repeated = markdown.split("## Work repeated\n")[1] ?? "";
+    const numbers = markdown.split("## The numbers\n")[1] ?? "";
 
-    expect(repeated).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
-    expect(repeated).not.toContain("attempt 2");
-    expect(repeated).not.toContain("item-2");
-    expect(repeated).not.toContain("step `test`");
+    expect(numbers).toContain("- `item-1` attempt 1 step `guard`: 2 step.finished events");
+    expect(numbers).not.toContain("attempt 2");
+    expect(numbers).not.toContain("item-2");
+    expect(numbers).not.toContain("step `test`");
   });
 
   it("lists failed steps and crew errors under what went wrong", () => {
@@ -214,9 +225,11 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(markdown).toContain("- `item-1` attempt 1 step `test`: npm test exited 1");
-    expect(markdown).toContain("- `item-2` attempt 2 step `gate`: check timed out; missing check run");
-    expect(markdown).toContain("- `run` attempt not recorded step `crew.stopped`: STOP file found");
+    expect(markdown).toContain("- `item-1` — no ending in the ledger");
+    expect(markdown).toContain("  - attempt 1, tests: npm test exited 1.");
+    expect(markdown).toContain("- `item-2` — no ending in the ledger");
+    expect(markdown).toContain("  - attempt 2, SonarQube gate: check timed out; missing check run.");
+    expect(markdown).toContain("- Shift error: STOP file found — the shift stopped here.");
   });
 
   it("lists a failed start check under what went wrong", () => {
@@ -232,8 +245,8 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(markdown).toContain("- `run` attempt not recorded step `crew.start-failed`: network down");
-    expect(markdown).toContain("## Crashes survived\n- 0");
+    expect(markdown).toContain("- The crew could not start: network down.");
+    expect(markdown).toContain("- Crashes survived: 0");
   });
 
   it("lists service waits by service with count and total minutes", () => {
@@ -273,7 +286,7 @@ describe("writeMorningReport", () => {
     const markdown = writeMorningReport(dir);
 
     expect(markdown).toContain(
-      "## Service waits\n- github: 1 wait, 2.00 min\n- sonar: 2 waits, 1.50 min"
+      "## What went wrong\n\n- Waited for github: 1 wait, 2.00 min\n- Waited for sonar: 2 waits, 1.50 min"
     );
   });
 
@@ -375,27 +388,24 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     const lines = markdown.split("\n");
     expect(lines[0]).toBe("# Morning report — shift-1");
-    expect(lines.slice(2, 6)).toEqual([
-      "Merged: 1.",
-      "Needs you: 1.",
-      "What went wrong: 2 failures.",
-      "Bugs proven: 0."
-    ]);
-    expect(markdown).toContain("## Needs you");
-    expect(markdown).toContain("`moment/item-2` — reason: test failed; link: not recorded");
-    expect(markdown).toContain("## Repos");
+    expect(lines[2]).toContain("The crew worked through 2 repos (moment, knex) and picked up 2 jobs: 1 merged, 1 handed to you.");
+    expect(lines[2]).toContain("knex stopped with an error.");
+    expect(markdown).toContain("## Merged");
+    expect(markdown).toContain("PR [#42](https://github.com/rajj28/moment/pull/42) — moment: `item-1`");
+    expect(markdown).toContain("## Needs a human");
+    expect(markdown).toContain("- moment: `item-2` — test failed.");
     expect(markdown).toContain(
-      "## moment\n- Open issues in src (all rules): before 15, after 11\n- Open issues in src (allowed rules only): before 10, after 7\n- Issues closed by merged fixes: 3"
+      "### moment\n- Open issues in src (all rules): before 15, after 11\n- Open issues in src (allowed rules only): before 10, after 7\n- Issues closed by merged fixes: 3"
     );
     expect(markdown).toContain(
-      "## knex\n- Open issues in lib (all rules): before 5, after 5\n- Open issues in lib (allowed rules only): before 5, after 5\n- Issues closed by merged fixes: 0"
+      "### knex\n- Open issues in lib (all rules): before 5, after 5\n- Open issues in lib (allowed rules only): before 5, after 5\n- Issues closed by merged fixes: 0"
     );
-    expect(markdown).toContain("## Hours unattended\n- 1.00 h");
-    expect(markdown).toContain("## Crashes survived\n- 1");
+    expect(markdown).toContain("- Total time from first to last event: 1.00 h");
+    expect(markdown).toContain("- Crashes survived: 1");
     expect(markdown).toContain("`moment/item-1` attempt 1 step `code`: 2 step.finished events");
     expect(markdown).toContain("- Input tokens: 2000");
     expect(markdown).toContain("- Cost: 3.00 INR");
-    expect(markdown).toContain("`knex` attempt not recorded step `target.failed`: clone missing");
+    expect(markdown).toContain("- **knex** stopped with an error: clone missing.");
 
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("| Local time | Repo | Agent | What happened | Link |");
@@ -500,15 +510,11 @@ describe("writeMorningReport", () => {
     ]);
 
     const markdown = writeShiftReport(shiftDir);
-    const lines = markdown.split("\n");
-    expect(lines.slice(2, 6)).toEqual([
-      "Merged: 1.",
-      "Needs you: 0.",
-      "What went wrong: nothing recorded.",
-      "Bugs proven: 2."
-    ]);
-    expect(lines[6]).toBe("");
-    expect(lines[7]).toBe("## Bugs proven");
+    expect(markdown).toContain("- Merged: 1");
+    expect(markdown).toContain("- Needs you: 0");
+    expect(markdown).toContain("- What went wrong: nothing recorded");
+    expect(markdown).toContain("- Bugs proven: 2");
+    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
     expect(markdown).toContain(
       "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
     );
@@ -559,17 +565,91 @@ describe("writeMorningReport", () => {
     );
 
     const markdown = writeShiftReport(shiftDir);
-    expect(markdown).toContain("Merged: not recorded.");
-    expect(markdown).toContain("Needs you: not recorded.");
-    expect(markdown).toContain("Bugs proven: not recorded.");
+    expect(markdown).toContain("No work is recorded.");
+    expect(markdown).toContain("- Merged: not recorded");
+    expect(markdown).toContain("- Needs you: not recorded");
+    expect(markdown).toContain("- Bugs proven: not recorded");
     expect(markdown).toContain(
-      "## moment\n- Open issues in not recorded (all rules): before not recorded, after not recorded\n- Open issues in not recorded (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
+      "### moment\n- Open issues (all rules): before not recorded, after not recorded\n- Open issues (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
     );
-    expect(markdown).toContain("## Hours unattended\n- not recorded");
-    expect(markdown).toContain("## Crashes survived\n- not recorded");
-    expect(markdown).toContain("## Work repeated\nnot recorded");
+    expect(markdown).toContain("- Time the crew was running: not recorded");
+    expect(markdown).toContain("- Total time from first to last event: not recorded");
+    expect(markdown).toContain("- Crashes survived: not recorded");
+    expect(markdown).not.toContain("Work repeated");
     expect(markdown).toContain("- Input tokens: not recorded");
     expect(markdown).toContain("- Cost: not recorded");
+    expect(markdown).not.toContain("Nothing is waiting for you");
+    expect(markdown).not.toContain("None recorded.");
+  });
+
+  it("names failed targets in the story when no ledger has events", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-no-events");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      [
+        {
+          ts: "2026-01-01T22:00:00.000Z",
+          kind: "shift.started",
+          shiftId: "shift-no-events",
+          data: {
+            targets: [
+              { repo: "knex", runId: "shift-no-events-knex", runDir: join(root, "missing-knex") },
+              { repo: "express", runId: "shift-no-events-express", runDir: join(root, "missing-express") }
+            ]
+          }
+        },
+        {
+          ts: "2026-01-01T22:10:00.000Z",
+          kind: "target.failed",
+          shiftId: "shift-no-events",
+          target: "knex",
+          runId: "shift-no-events-knex",
+          data: { error: "clone missing" }
+        },
+        {
+          ts: "2026-01-01T22:20:00.000Z",
+          kind: "target.failed",
+          shiftId: "shift-no-events",
+          target: "express",
+          runId: "shift-no-events-express",
+          data: { error: "clone missing" }
+        }
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n"
+    );
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("Nothing was merged and no work is recorded. knex and express stopped with errors.");
+    expect(markdown).toContain("- **knex** stopped with an error: clone missing.");
+    expect(markdown).toContain("- **express** stopped with an error: clone missing.");
+  });
+
+  it("omits the missing Sonar source folder in combined numbers", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-no-sources");
+    const momentDir = join(root, "shift-no-sources-moment");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-01-01T22:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-no-sources",
+        data: { targets: [{ repo: "moment", runId: "shift-no-sources-moment", runDir: momentDir }] }
+      })}\n`
+    );
+    writeLedger(momentDir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { sonarBefore: 5, sonarBeforeAll: 8 } }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 4, sonarAfterAll: 7 } })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("### moment\n- Open issues (all rules): before 8, after 7");
+    expect(markdown).toContain("- Open issues (allowed rules only): before 5, after 4");
+    expect(markdown).not.toContain("Open issues in not recorded");
   });
 
   it("sums tokens but reports cost as not recorded when any usage lacks a cost", () => {
@@ -694,11 +774,80 @@ describe("writeMorningReport", () => {
     ]);
 
     const markdown = writeShiftReport(shiftDir);
-    expect(markdown).toContain("`moment` attempt not recorded step `target.failed`: clone missing");
-    expect(markdown).toContain("- Tried again: finished (merged 2, needs you 0)");
+    expect(markdown).toContain("- **moment** stopped with an error: clone missing. The crew tried again: merged 2, needs you 0.");
     const log = readFileSync(join(shiftDir, "LOG.md"), "utf8");
     expect(log).toContain("started retry for target moment");
     expect(log).toContain("finished retry for target moment (merged 2, needs you 0)");
+  });
+
+  it("reports a retry with no target.failed event without calling it an error", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-retry-only");
+    const knexDir = join(root, "shift-retry-only-knex");
+    const expressDir = join(root, "shift-retry-only-express");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      [
+        {
+          ts: "2026-01-01T22:00:00.000Z",
+          kind: "shift.started",
+          shiftId: "shift-retry-only",
+          data: {
+            targets: [
+              { repo: "knex", runId: "shift-retry-only-knex", runDir: knexDir },
+              { repo: "express", runId: "shift-retry-only-express", runDir: expressDir }
+            ]
+          }
+        },
+        {
+          ts: "2026-01-01T22:10:00.000Z",
+          kind: "target.retry.started",
+          shiftId: "shift-retry-only",
+          target: "knex",
+          runId: "shift-retry-only-knex"
+        },
+        {
+          ts: "2026-01-01T22:20:00.000Z",
+          kind: "target.retry.finished",
+          shiftId: "shift-retry-only",
+          target: "knex",
+          runId: "shift-retry-only-knex",
+          data: { status: "finished", merged: 2, needsYou: 0 }
+        },
+        {
+          ts: "2026-01-01T22:30:00.000Z",
+          kind: "target.retry.started",
+          shiftId: "shift-retry-only",
+          target: "express",
+          runId: "shift-retry-only-express"
+        },
+        {
+          ts: "2026-01-01T22:40:00.000Z",
+          kind: "target.retry.finished",
+          shiftId: "shift-retry-only",
+          target: "express",
+          runId: "shift-retry-only-express",
+          data: { status: "failed" }
+        }
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n"
+    );
+    writeLedger(knexDir, [
+      event({ ts: "2026-01-01T22:10:00.000Z", agent: "dispatcher", kind: "crew.started", data: { repo: "knex" } }),
+      event({ ts: "2026-01-01T22:20:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+    writeLedger(expressDir, [
+      event({ ts: "2026-01-01T22:30:00.000Z", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),
+      event({ ts: "2026-01-01T22:40:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("- **knex** was tried again. It merged 2, needs you 0.");
+    expect(markdown).toContain("- **express** was tried again. It failed again.");
+    expect(markdown).not.toContain("could not be worked on");
+    expect(markdown).not.toContain("(not recorded)");
   });
 
   it("places the Bugs proven section right after the summary and lists proven and unproven items", () => {
@@ -759,17 +908,67 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
     const lines = markdown.split("\n");
-    expect(lines.slice(2, 5)).toEqual([
-      "Run run-1: merged 1, needs you 0, crashes survived 0.",
-      "Sonar issues: before not recorded, after not recorded.",
-      "Unattended 0.00 h; tokens not recorded in / not recorded cached / not recorded out; cost not recorded."
-    ]);
-    expect(lines[5]).toBe("");
-    expect(lines[6]).toBe("## Bugs proven");
+    expect(lines[2]).toBe(
+      "The crew worked on moment and picked up 2 jobs: 1 merged, 1 unfinished. 1 job is unfinished; the ledger does not show the shift ending, so this may not be the whole story."
+    );
+    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
+    expect(markdown).toContain("## Bugs proven");
     expect(markdown).toContain(
       "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
     );
     expect(markdown).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
+  });
+
+  it("prints needs-you items with a PR and gate, or with the SonarQube finding when there is none", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started" }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-1",
+        attempt: 1,
+        to: "investigator",
+        data: { rule: "javascript:S8786", file: "src/locale/ja.js", messages: [{ line: 1, message: "slow regex" }] }
+      }),
+      event({
+        itemId: "item-1",
+        attempt: 1,
+        step: "pr",
+        kind: "step.finished",
+        data: {
+          prNumber: 1,
+          prUrl: "https://github.com/rajj28/express/pull/1",
+          gateUrl: "https://sonarcloud.io/project/issues?id=rajj28_express"
+        }
+      }),
+      event({ itemId: "item-1", kind: "item.needs-you", data: { reason: "retries ran out", repro: "node src/cli.ts resume run-1" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "item-2",
+        attempt: 1,
+        to: "investigator",
+        data: { rule: "javascript:S2259", file: "src/a.js", messages: [{ line: 2, message: "use Number" }] }
+      }),
+      event({ itemId: "item-2", kind: "item.needs-you", data: { reason: "gave up", repro: "node src/cli.ts resume run-1" } }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain(
+      "- `src/locale/ja.js` — retries ran out. PR [#1](https://github.com/rajj28/express/pull/1), [gate](https://sonarcloud.io/project/issues?id=rajj28_express)."
+    );
+    expect(markdown).toContain(
+      "  - Rule javascript:S8786, left for a human. The crew will not pick it up again in this run."
+    );
+    expect(markdown).toContain("- `src/a.js` — gave up. SonarQube said: \"use Number\".");
+    expect(markdown).toContain(
+      "  - Rule javascript:S2259, left for a human. The crew will not pick it up again in this run."
+    );
+    expect(markdown).not.toContain("resume run");
+    expect(markdown).not.toContain("cli.ts resume");
   });
 
   it("omits the Bugs proven section when there are no proof results", () => {
