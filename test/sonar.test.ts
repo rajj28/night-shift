@@ -38,7 +38,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
     github: { apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express" },
     commands: { test: "npm test", lint: "npm run lint" },
-    rules: { allow: ["javascript:S1481", "javascript:S1854"] },
+    rules: { allow: ["javascript:S1481", "javascript:S1854"], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
     tirion: {
       modelProfile: "sarvam",
@@ -50,7 +50,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
         }
       }
     },
-    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees" },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees", targetDir: "../moment-fork" },
     ...overrides
   };
 }
@@ -126,7 +126,7 @@ describe("createSonar", () => {
 
   it("returns no issues without calling Sonar when the allowlist is empty", async () => {
     const { fetch, calls } = fakeFetch([]);
-    const sonar = createSonar(testConfig({ rules: { allow: [] } }), { fetch, token: "t" });
+    const sonar = createSonar(testConfig({ rules: { allow: [], include: [], exclude: [] } }), { fetch, token: "t" });
     await expect(sonar.listIssues()).resolves.toEqual([]);
     expect(calls).toHaveLength(0);
   });

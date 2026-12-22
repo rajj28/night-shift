@@ -46,6 +46,7 @@ interface GitHubCheckRunResponse {
   status: string;
   conclusion: string | null;
   head_sha: string;
+  app?: { slug?: string } | null;
 }
 
 interface GitHubCheckRunsResponse {
@@ -157,9 +158,13 @@ function mapCheckStatus(status: string): CheckRun["status"] {
   return "queued";
 }
 
-function isSonarCheck(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.includes("sonarqube") || lower.includes("sonarcloud");
+const SONAR_APP_SLUGS = new Set(["sonarqubecloud", "sonarcloud"]);
+
+function isSonarCheck(run: CheckRun): boolean {
+  const lower = run.name.toLowerCase();
+  const nameMatches = lower.includes("sonarqube") || lower.includes("sonarcloud");
+  const appSlug = run.appSlug?.toLowerCase();
+  return nameMatches && appSlug !== undefined && SONAR_APP_SLUGS.has(appSlug);
 }
 
 /** Create the GitHub REST port for the configured fork. */
@@ -259,13 +264,15 @@ export function createForge(config: Config, options: ForgeOptions = {}): ForgePo
       const data = await requestJson<GitHubCheckRunsResponse>(url, { method: "GET", headers }, requestOptions);
       const pageRuns = data.check_runs ?? [];
       for (const raw of pageRuns) {
-        runs.push({
+        const run: CheckRun = {
           id: raw.id,
           name: raw.name,
           status: mapCheckStatus(raw.status),
           conclusion: raw.conclusion,
           headSha: raw.head_sha
-        });
+        };
+        if (typeof raw.app?.slug === "string") run.appSlug = raw.app.slug;
+        runs.push(run);
       }
       total = typeof data.total_count === "number" ? data.total_count : runs.length;
       if (pageRuns.length === 0 || runs.length >= total) break;
@@ -278,13 +285,13 @@ export function createForge(config: Config, options: ForgeOptions = {}): ForgePo
     const attempts = Math.max(1, Math.ceil(checkTimeoutMs / checkPollMs));
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const runs = await listCheckRuns(sha);
-      const sonarRuns = runs.filter((run) => run.headSha === sha && isSonarCheck(run.name));
-      const completed = sonarRuns.filter((run) => run.status === "completed");
-      if (completed.length > 0) {
-        const success = completed.find((run) => run.conclusion === "success");
-        if (success !== undefined) return { ok: true };
-        const failed = completed[0];
-        return { ok: false, message: `SonarQube check concluded ${failed?.conclusion ?? "unknown"}` };
+      const sonarRuns = runs.filter((run) => run.headSha === sha && isSonarCheck(run));
+      if (sonarRuns.length > 0) {
+        const failed = sonarRuns.find((run) => run.status === "completed" && run.conclusion !== "success");
+        if (failed !== undefined) {
+          return { ok: false, message: `SonarQube check concluded ${failed.conclusion ?? "unknown"}` };
+        }
+        if (sonarRuns.every((run) => run.status === "completed")) return { ok: true };
       }
       if (attempt < attempts - 1) await requestOptions.sleep(checkPollMs);
     }

@@ -78,9 +78,26 @@ function parseCommands(value: unknown): CommandsConfig {
   };
 }
 
+function parseNotes(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  const raw = requireRecord(value, "rules.notes");
+  const notes: Record<string, string> = {};
+  for (const [rule, note] of Object.entries(raw)) {
+    notes[rule] = requireString(note, `rules.notes.${rule}`);
+  }
+  return notes;
+}
+
 function parseRules(value: unknown): RulesConfig {
   const raw = requireRecord(value, "rules");
-  return { allow: requireStringArray(raw.allow, "rules.allow") };
+  const rules: RulesConfig = {
+    allow: requireStringArray(raw.allow, "rules.allow"),
+    include: requireStringArray(raw.include, "rules.include"),
+    exclude: requireStringArray(raw.exclude, "rules.exclude")
+  };
+  const notes = parseNotes(raw.notes);
+  if (notes !== undefined) rules.notes = notes;
+  return rules;
 }
 
 function parseLimits(value: unknown): LimitsConfig {
@@ -131,7 +148,8 @@ function parsePaths(value: unknown): PathsConfig {
   return {
     stateDir: requireString(raw.stateDir, "paths.stateDir"),
     runsDir: requireString(raw.runsDir, "paths.runsDir"),
-    worktreesDir: requireString(raw.worktreesDir, "paths.worktreesDir")
+    worktreesDir: requireString(raw.worktreesDir, "paths.worktreesDir"),
+    targetDir: requireString(raw.targetDir, "paths.targetDir")
   };
 }
 

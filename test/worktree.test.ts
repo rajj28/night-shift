@@ -85,7 +85,7 @@ function makeConfig(root: string): Config {
     github: { apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
     commands: { test: "npm test", lint: "npm run lint" },
-    rules: { allow: [] },
+    rules: { allow: [], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },
     tirion: {
       modelProfile: "sarvam",
@@ -100,7 +100,8 @@ function makeConfig(root: string): Config {
     paths: {
       stateDir: join(root, "state"),
       runsDir: join(root, "runs"),
-      worktreesDir: join(root, "worktrees")
+      worktreesDir: join(root, "worktrees"),
+      targetDir: join(root, "target")
     }
   };
 }

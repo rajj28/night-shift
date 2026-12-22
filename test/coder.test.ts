@@ -86,7 +86,7 @@ function makeConfig(root: string): Config {
     github: { apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
     commands: { test: "npm test", lint: "npm run lint" },
-    rules: { allow: [] },
+    rules: { allow: [], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },
     tirion: {
       modelProfile: "sarvam",
@@ -101,7 +101,8 @@ function makeConfig(root: string): Config {
     paths: {
       stateDir: join(root, "state"),
       runsDir: join(root, "runs"),
-      worktreesDir: join(root, "worktrees")
+      worktreesDir: join(root, "worktrees"),
+      targetDir: join(root, "target")
     }
   };
 }
@@ -292,6 +293,70 @@ describe("createTirionCoder", () => {
 
     expect(result.ok).toBe(false);
     expect(result.summary).toContain("Tirion exited with code 2");
+  });
+
+  it("includes the per-rule note from config in the task text", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    config.rules.notes = { "javascript:S1481": "Only change var to const when the binding is never reassigned." };
+    const item = makeItem();
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("Only change var to const when the binding is never reassigned.");
+  });
+
+  it("returns a failed result when git status fails", async () => {
+    const root = tempDir();
+    const repo = join(root, "not-a-repo");
+    mkdirSync(repo);
+    useStub(root);
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toContain("git status failed");
+    expect(result.changedFiles).toEqual([]);
+  });
+
+  it("returns a failed result when git status fails for an existing result", async () => {
+    const root = tempDir();
+    const repo = join(root, "not-a-repo");
+    mkdirSync(repo);
+    const config = makeConfig(root);
+    const item = makeItem();
+    const dir = join(root, "state", "coder", item.id, "try-1");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "result.json"),
+      JSON.stringify({ outcome: { status: "completed" }, final_text: "already done", error: null })
+    );
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toContain("git status failed");
+    expect(result.changedFiles).toEqual([]);
   });
 
   it("returns ok false when tirion times out", async () => {

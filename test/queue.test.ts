@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { openQueue } from "../src/queue.ts";
-import type { Item } from "../src/types.ts";
+import { issuesToItems, openQueue } from "../src/queue.ts";
+import type { Config, Item, SonarIssue } from "../src/types.ts";
 
 const dirs: string[] = [];
 
@@ -128,5 +128,88 @@ describe("openQueue", () => {
 
     expect(queue.get("a")?.status).toBe("queued");
     expect(queue.get("a")?.issueKeys).toEqual(["key-a"]);
+  });
+});
+
+function config(overrides: Partial<Config> = {}): Config {
+  return {
+    target: { owner: "rajj28", repo: "moment", branch: "develop", upstream: "moment/moment" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_moment" },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: {
+      allow: ["javascript:S7773", "javascript:S6861", "javascript:S7767"],
+      include: ["src/lib/", "src/locale/"],
+      exclude: ["src/test/"]
+    },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+        }
+      }
+    },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees", targetDir: "../moment-fork" },
+    ...overrides
+  };
+}
+
+function issue(key: string, rule: string, file: string, line?: number, message = "msg"): SonarIssue {
+  const value: SonarIssue = { key, rule, file, message, status: "OPEN" };
+  if (line !== undefined) value.line = line;
+  return value;
+}
+
+describe("issuesToItems", () => {
+  it("converts issues to items in rules.allow order, filtered by include and exclude", () => {
+    const issues = [
+      issue("k1", "javascript:S7767", "src/lib/a.js", 3, "use Math.trunc"),
+      issue("k2", "javascript:S6861", "src/lib/b.js", 1, "use const"),
+      issue("k3", "javascript:S7773", "src/locale/fr.js", 5, "use Number"),
+      issue("k4", "javascript:S7773", "src/lib/a.js", 9, "use Number"),
+      issue("k5", "javascript:S7773", "src/test/x.js", 1, "excluded"),
+      issue("k6", "javascript:S7773", "other/foo.js", 1, "outside include"),
+      issue("k7", "javascript:S1481", "src/lib/a.js", 1, "not allowed"),
+      issue("k8", "javascript:S7767", "src/lib/a.js", 12, "use Math.trunc")
+    ];
+    const items = issuesToItems(issues, config());
+    expect(items.map((entry) => entry.id)).toEqual([
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-locale-fr-js",
+      "javascript-s6861-src-lib-b-js",
+      "javascript-s7767-src-lib-a-js"
+    ]);
+    expect(items[0]).toEqual({
+      id: "javascript-s7773-src-lib-a-js",
+      rule: "javascript:S7773",
+      file: "src/lib/a.js",
+      issueKeys: ["k4"],
+      messages: [{ line: 9, message: "use Number" }],
+      status: "queued",
+      attempts: 0
+    });
+    expect(items[3]?.issueKeys).toEqual(["k1", "k8"]);
+    expect(items[3]?.messages).toEqual([
+      { line: 3, message: "use Math.trunc" },
+      { line: 12, message: "use Math.trunc" }
+    ]);
+  });
+
+  it("excludes files inside an include prefix when they match an exclude prefix", () => {
+    const cfg = config({
+      rules: { allow: ["javascript:S7773"], include: ["src/"], exclude: ["src/test/"] }
+    });
+    const items = issuesToItems(
+      [
+        issue("k1", "javascript:S7773", "src/lib/a.js"),
+        issue("k2", "javascript:S7773", "src/test/a.js")
+      ],
+      cfg
+    );
+    expect(items.map((entry) => entry.file)).toEqual(["src/lib/a.js"]);
   });
 });

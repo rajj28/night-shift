@@ -18,6 +18,7 @@ const LOCKFILES = new Set([
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const SKIP_ONLY_TODO = /\.(?:skip|only|todo)(?:\s*\(|\.)/;
+const ANALYSIS_SUPPRESSION = /nosonar|eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|istanbul\s+ignore|c8\s+ignore/i;
 const TEST_DECLARATION = /\b(?:it|describe)\s*\(/;
 const ASSERTION = /\b(?:assert|expect)\b/;
 
@@ -138,6 +139,9 @@ export function checkDiff(diff: string, item: Item, limits: LimitsConfig): Guard
     for (const line of file.added) {
       if (SKIP_ONLY_TODO.test(line)) {
         findings.push(`adds .skip/.only/.todo in ${file.path}: ${line.trim()}`);
+      }
+      if (ANALYSIS_SUPPRESSION.test(line)) {
+        findings.push(`adds analysis suppression in ${file.path}: ${line.trim()}`);
       }
     }
     for (const line of file.removed) {

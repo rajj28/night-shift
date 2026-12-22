@@ -40,7 +40,7 @@ function validConfig(): Record<string, unknown> {
     github: { apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
     commands: { test: "npm test", lint: "npm run lint" },
-    rules: { allow: ["javascript:S1481"] },
+    rules: { allow: ["javascript:S1481"], include: ["src/lib/"], exclude: ["src/test/"] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
     tirion: {
       modelProfile: "sarvam",
@@ -52,22 +52,28 @@ function validConfig(): Record<string, unknown> {
         }
       }
     },
-    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees" }
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees", targetDir: "../moment-fork" }
   };
 }
 
 describe("loadConfig", () => {
-  it("loads the repository config for rajj28/express", () => {
+  it("loads the repository config for rajj28/moment", () => {
     const config = loadConfig(join(process.cwd(), "night-shift.config.json"));
     expect(config.target).toEqual({
       owner: "rajj28",
-      repo: "express",
-      branch: "master",
-      upstream: "expressjs/express"
+      repo: "moment",
+      branch: "develop",
+      upstream: "moment/moment"
     });
+    expect(config.sonar.projectKey).toBe("rajj28_moment");
     expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
     expect(config.limits.retries).toBe(2);
-    expect(config.rules.allow).toContain("javascript:S1481");
+    expect(config.rules.allow).toEqual(["javascript:S7773", "javascript:S6861", "javascript:S7767"]);
+    expect(config.rules.include).toEqual(["src/lib/", "src/locale/"]);
+    expect(config.rules.exclude).toEqual(["src/test/"]);
+    expect(config.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
+    expect(config.rules.notes?.["javascript:S6861"]).toContain("exported setters");
+    expect(config.paths.targetDir).toBe("../moment-fork");
     expect(config.tirion.modelProfile).toBe("sarvam");
     expect(config.tirion.profiles.sarvam).toEqual({
       provider: "sarvam",
@@ -99,6 +105,25 @@ describe("loadConfig", () => {
     const badRules = validConfig();
     (badRules.rules as Record<string, unknown>).allow = [42];
     expect(() => loadConfig(writeConfig(dir, badRules))).toThrow(/rules.allow/);
+  });
+
+  it("rejects missing include, exclude, targetDir and invalid notes", () => {
+    const dir = tempDir();
+    const missingInclude = validConfig();
+    delete (missingInclude.rules as Record<string, unknown>).include;
+    expect(() => loadConfig(writeConfig(dir, missingInclude))).toThrow(/rules.include/);
+
+    const missingExclude = validConfig();
+    delete (missingExclude.rules as Record<string, unknown>).exclude;
+    expect(() => loadConfig(writeConfig(dir, missingExclude))).toThrow(/rules.exclude/);
+
+    const missingTargetDir = validConfig();
+    delete (missingTargetDir.paths as Record<string, unknown>).targetDir;
+    expect(() => loadConfig(writeConfig(dir, missingTargetDir))).toThrow(/paths.targetDir/);
+
+    const badNotes = validConfig();
+    (badNotes.rules as Record<string, unknown>).notes = { "javascript:S7767": 42 };
+    expect(() => loadConfig(writeConfig(dir, badNotes))).toThrow(/rules.notes.javascript:S7767/);
   });
 
   it("reports invalid JSON with the file path", () => {

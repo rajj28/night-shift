@@ -92,6 +92,25 @@ describe("checkDiff", () => {
     expect(result.findings[2]).toContain(".todo");
   });
 
+  it("rejects added lines that silence analysis, in any letter case", () => {
+    const diff = diffFor("lib/foo.js", [
+      "const a = 1; // NOSONAR",
+      "/* eslint-disable no-unused-vars */",
+      "// @ts-ignore",
+      "// @ts-nocheck",
+      "// @ts-expect-error",
+      "/* istanbul ignore next */",
+      "/* c8 ignore next */",
+      "const b = 2; // nosonar"
+    ]);
+    const result = checkDiff(diff, item(), limits());
+    expect(result.ok).toBe(false);
+    expect(result.findings).toHaveLength(8);
+    for (const finding of result.findings) {
+      expect(finding).toContain("adds analysis suppression");
+    }
+  });
+
   it("allows added test declarations and assertions", () => {
     const diff = diffFor("lib/foo.js", ['it("works", () => { expect(1).toBe(1); });']);
     expect(checkDiff(diff, item(), limits()).ok).toBe(true);

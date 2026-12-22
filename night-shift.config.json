@@ -1,9 +1,9 @@
 {
   "target": {
     "owner": "rajj28",
-    "repo": "express",
-    "branch": "master",
-    "upstream": "expressjs/express"
+    "repo": "moment",
+    "branch": "develop",
+    "upstream": "moment/moment"
   },
   "github": {
     "apiUrl": "https://api.github.com"
@@ -11,7 +11,7 @@
   "sonar": {
     "hostUrl": "https://sonarcloud.io",
     "organization": "rajj28",
-    "projectKey": "rajj28_express"
+    "projectKey": "rajj28_moment"
   },
   "commands": {
     "test": "npm test",
@@ -19,14 +19,21 @@
   },
   "rules": {
     "allow": [
-      "javascript:S1481",
-      "javascript:S1854",
-      "javascript:S1125",
-      "javascript:S1110",
-      "javascript:S3504",
-      "javascript:S7755",
-      "javascript:S7781"
-    ]
+      "javascript:S7773",
+      "javascript:S6861",
+      "javascript:S7767"
+    ],
+    "include": [
+      "src/lib/",
+      "src/locale/"
+    ],
+    "exclude": [
+      "src/test/"
+    ],
+    "notes": {
+      "javascript:S7767": "~~x turns NaN, undefined and null into 0, but Math.trunc does not turn NaN or undefined into 0. Only replace it where the value is always a finite number, or keep the 0 fallback.",
+      "javascript:S6861": "Only change var to const when the binding is never reassigned anywhere, including through exported setters. Leave reassigned bindings alone."
+    }
   },
   "limits": {
     "retries": 2,
@@ -52,6 +59,7 @@
   "paths": {
     "stateDir": "state",
     "runsDir": "runs",
-    "worktreesDir": ".worktrees"
+    "worktreesDir": ".worktrees",
+    "targetDir": "../moment-fork"
   }
 }

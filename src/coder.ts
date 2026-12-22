@@ -81,7 +81,7 @@ function parseResultFile(path: string): TirionResultFile | null {
   return record as TirionResultFile;
 }
 
-function buildTask(request: CoderRequest): string {
+function buildTask(request: CoderRequest, config: Config): string {
   const { item, findings, attempt } = request;
   const lines: string[] = [
     "# Night-shift task",
@@ -108,6 +108,10 @@ function buildTask(request: CoderRequest): string {
     for (const finding of findings) {
       lines.push(`- ${finding}`);
     }
+  }
+  const note = config.rules.notes?.[item.rule];
+  if (note !== undefined) {
+    lines.push("", "## Rule note", "", note);
   }
   lines.push(
     "",
@@ -166,13 +170,22 @@ function parsePorcelain(output: string): string[] {
   return [...files];
 }
 
-async function changedFiles(workspacePath: string): Promise<string[]> {
+interface ChangedFilesResult {
+  ok: boolean;
+  files: string[];
+  summary?: string;
+}
+
+async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> {
   const result = await runFile("git", ["-C", workspacePath, "status", "--porcelain"], {
     cwd: workspacePath,
     timeoutMs: GIT_STATUS_TIMEOUT_MS
   });
-  if (result.exitCode !== 0) return [];
-  return parsePorcelain(result.stdout);
+  if (result.exitCode !== 0) {
+    const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
+    return { ok: false, files: [], summary: `git status failed: ${detail}` };
+  }
+  return { ok: true, files: parsePorcelain(result.stdout) };
 }
 
 async function fix(config: Config, request: CoderRequest): Promise<CoderResult> {
@@ -183,11 +196,13 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
 
   const existing = parseResultFile(resultPath);
   if (existing !== null) {
-    return toCoderResult(existing, await changedFiles(request.workspace.path), config);
+    const changed = await changedFiles(request.workspace.path);
+    if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
+    return toCoderResult(existing, changed.files, config);
   }
   if (existsSync(resultPath)) rmSync(resultPath, { force: true });
 
-  writeFileSync(taskPath, buildTask(request));
+  writeFileSync(taskPath, buildTask(request, config));
   const timeoutSeconds = Math.max(1, Math.ceil(config.limits.itemTimeoutMs / 1000));
   const args = [
     "--mode",
@@ -214,11 +229,12 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
   });
   const parsed = parseResultFile(resultPath);
   const changed = await changedFiles(request.workspace.path);
-  if (parsed !== null) return toCoderResult(parsed, changed, config);
+  if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
+  if (parsed !== null) return toCoderResult(parsed, changed.files, config);
   const summary = execResult.timedOut
     ? "Tirion timed out"
     : execResult.stderr.trim() || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
-  return { ok: false, summary, changedFiles: changed };
+  return { ok: false, summary, changedFiles: changed.files };
 }
 
 /** Create the coder port that runs Tirion headless in the item's workspace. */

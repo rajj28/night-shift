@@ -85,6 +85,9 @@ export interface CommandsConfig {
 
 export interface RulesConfig {
   allow: string[];
+  include: string[];
+  exclude: string[];
+  notes?: Record<string, string>;
 }
 
 export interface LimitsConfig {
@@ -116,6 +119,7 @@ export interface PathsConfig {
   stateDir: string;
   runsDir: string;
   worktreesDir: string;
+  targetDir: string;
 }
 
 export interface Config {
@@ -178,6 +182,7 @@ export interface CheckRun {
   status: "queued" | "in_progress" | "completed";
   conclusion: string | null;
   headSha: string;
+  appSlug?: string;
 }
 
 export interface MergeResult {

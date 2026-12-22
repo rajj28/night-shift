@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { readJson, writeJsonAtomic } from "./store.ts";
-import type { Item, Queue } from "./types.ts";
+import type { Config, Item, Queue, RulesConfig, SonarIssue } from "./types.ts";
 
 /** Queue with the extra operations the crew needs beyond the shared Queue port. */
 export interface DurableQueue extends Queue {
@@ -31,6 +31,65 @@ function parseQueueFile(raw: QueueFile | Item[] | null): Item[] {
   const items = Array.isArray(raw) ? raw : raw.items;
   if (!Array.isArray(items)) return [];
   return dedupe(items);
+}
+
+function normalizeFile(file: string): string {
+  let value = file.trim().replace(/\\/g, "/");
+  while (value.startsWith("./")) value = value.slice(2);
+  return value;
+}
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function itemId(rule: string, file: string): string {
+  return `${slugify(rule)}-${slugify(file)}`;
+}
+
+function matchesPrefix(file: string, prefixes: string[]): boolean {
+  return prefixes.some((prefix) => file.startsWith(normalizeFile(prefix)));
+}
+
+function isIncluded(file: string, rules: RulesConfig): boolean {
+  if (rules.include.length > 0 && !matchesPrefix(file, rules.include)) return false;
+  if (rules.exclude.length > 0 && matchesPrefix(file, rules.exclude)) return false;
+  return true;
+}
+
+/** Convert Sonar issues into queued items, ordered by rules.allow and filtered by include/exclude. */
+export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
+  const items: Item[] = [];
+  const seenRules = new Set<string>();
+  for (const rule of config.rules.allow) {
+    if (seenRules.has(rule)) continue;
+    seenRules.add(rule);
+    const byFile = new Map<string, SonarIssue[]>();
+    for (const issue of issues) {
+      if (issue.rule !== rule) continue;
+      const file = normalizeFile(issue.file);
+      if (!isIncluded(file, config.rules)) continue;
+      const group = byFile.get(file);
+      if (group === undefined) byFile.set(file, [issue]);
+      else group.push(issue);
+    }
+    for (const file of [...byFile.keys()].sort()) {
+      const group = byFile.get(file) ?? [];
+      items.push({
+        id: itemId(rule, file),
+        rule,
+        file,
+        issueKeys: group.map((issue) => issue.key),
+        messages: group.map((issue) => ({ line: issue.line ?? 0, message: issue.message })),
+        status: "queued",
+        attempts: 0
+      });
+    }
+  }
+  return items;
 }
 
 /** Open the durable queue file in the state directory. */

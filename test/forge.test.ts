@@ -38,7 +38,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
     github: { apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", organization: "rajj28", projectKey: "rajj28_express" },
     commands: { test: "npm test", lint: "npm run lint" },
-    rules: { allow: ["javascript:S1481"] },
+    rules: { allow: ["javascript:S1481"], include: [], exclude: [] },
     limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 1000, nightHours: 8 },
     tirion: {
       modelProfile: "sarvam",
@@ -50,7 +50,7 @@ function testConfig(overrides: Partial<Config> = {}): Config {
         }
       }
     },
-    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees" },
+    paths: { stateDir: "state", runsDir: "runs", worktreesDir: ".worktrees", targetDir: "../moment-fork" },
     ...overrides
   };
 }
@@ -236,19 +236,51 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 2,
-          check_runs: [{ id: 1, name: "SonarQube", status: "completed", conclusion: "success", head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         }),
       () =>
         jsonResponse({
           total_count: 2,
-          check_runs: [{ id: 2, name: "tests", status: "in_progress", conclusion: null, head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 2,
+              name: "tests",
+              status: "in_progress",
+              conclusion: null,
+              head_sha: "abc",
+              app: { slug: "github-actions" }
+            }
+          ]
         })
     ]);
     const forge = createForge(testConfig(), { fetch, token: "t" });
     const runs = await forge.listCheckRuns("abc");
     expect(runs).toEqual([
-      { id: 1, name: "SonarQube", status: "completed", conclusion: "success", headSha: "abc" },
-      { id: 2, name: "tests", status: "in_progress", conclusion: null, headSha: "abc" }
+      {
+        id: 1,
+        name: "SonarQube",
+        status: "completed",
+        conclusion: "success",
+        headSha: "abc",
+        appSlug: "sonarqubecloud"
+      },
+      {
+        id: 2,
+        name: "tests",
+        status: "in_progress",
+        conclusion: null,
+        headSha: "abc",
+        appSlug: "github-actions"
+      }
     ]);
     expect(calls).toHaveLength(2);
     expect(new URL(calls[0]!.url).searchParams.get("page")).toBe("1");
@@ -262,12 +294,30 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube Cloud", status: "in_progress", conclusion: null, head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "in_progress",
+              conclusion: null,
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         }),
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube Cloud", status: "completed", conclusion: "success", head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         }),
       () => jsonResponse({ sha: "merge-sha", merged: true, message: "Pull Request successfully merged" })
     ]);
@@ -306,7 +356,16 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube", status: "completed", conclusion: "failure", head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "completed",
+              conclusion: "failure",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         })
     ]);
     const forge = createForge(testConfig(), { fetch, token: "t" });
@@ -323,12 +382,30 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube", status: "in_progress", conclusion: null, head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "in_progress",
+              conclusion: null,
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         }),
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube", status: "in_progress", conclusion: null, head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "in_progress",
+              conclusion: null,
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         })
     ]);
     const forge = createForge(testConfig(), {
@@ -353,7 +430,16 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube", status: "completed", conclusion: "success", head_sha: "other" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "other",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         })
     ]);
     const forge = createForge(testConfig(), { fetch, token: "t", checkTimeoutMs: 0, checkPollMs: 10 });
@@ -390,7 +476,16 @@ describe("createForge", () => {
       () =>
         jsonResponse({
           total_count: 1,
-          check_runs: [{ id: 1, name: "SonarQube", status: "completed", conclusion: "success", head_sha: "abc" }]
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
         }),
       () => new Response("Head branch was modified", { status: 409 }),
       () => jsonResponse(pullResponse({ state: "closed", merged: true }))
@@ -428,5 +523,153 @@ describe("createForge", () => {
     expect(repo.owner).toBe("rajj28");
     expect(calls).toHaveLength(3);
     expect(delays).toEqual([2000, 200]);
+  });
+
+  it("refuses to merge when one of several SonarQube checks failed", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => jsonResponse(pullResponse()),
+      () =>
+        jsonResponse({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            },
+            {
+              id: 2,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "failure",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
+        })
+    ]);
+    const forge = createForge(testConfig(), { fetch, token: "t" });
+    const result = await forge.mergePullRequest(9, "abc");
+    expect(result.merged).toBe(false);
+    expect(result.message).toMatch(/failure/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("waits until every SonarQube check on the sha has completed", async () => {
+    const delays: number[] = [];
+    const { fetch, calls } = fakeFetch([
+      () => jsonResponse(pullResponse()),
+      () =>
+        jsonResponse({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            },
+            {
+              id: 2,
+              name: "SonarQube Cloud",
+              status: "in_progress",
+              conclusion: null,
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
+        }),
+      () =>
+        jsonResponse({
+          total_count: 2,
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            },
+            {
+              id: 2,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarqubecloud" }
+            }
+          ]
+        }),
+      () => jsonResponse({ sha: "merge-sha", merged: true })
+    ]);
+    const forge = createForge(testConfig(), {
+      fetch,
+      token: "t",
+      checkTimeoutMs: 100,
+      checkPollMs: 10,
+      sleep: async (ms) => {
+        delays.push(ms);
+      }
+    });
+    const result = await forge.mergePullRequest(9, "abc");
+    expect(result.merged).toBe(true);
+    expect(delays).toEqual([10]);
+    expect(calls).toHaveLength(4);
+  });
+
+  it("ignores a check with a SonarQube name from another app", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => jsonResponse(pullResponse()),
+      () =>
+        jsonResponse({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarQube Cloud",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "other-app" }
+            }
+          ]
+        })
+    ]);
+    const forge = createForge(testConfig(), { fetch, token: "t", checkTimeoutMs: 0, checkPollMs: 10 });
+    const result = await forge.mergePullRequest(9, "abc");
+    expect(result.merged).toBe(false);
+    expect(result.message).toMatch(/Timed out/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("accepts a SonarCloud app check run", async () => {
+    const { fetch, calls } = fakeFetch([
+      () => jsonResponse(pullResponse()),
+      () =>
+        jsonResponse({
+          total_count: 1,
+          check_runs: [
+            {
+              id: 1,
+              name: "SonarCloud Code Analysis",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              app: { slug: "sonarcloud" }
+            }
+          ]
+        }),
+      () => jsonResponse({ sha: "merge-sha", merged: true })
+    ]);
+    const forge = createForge(testConfig(), { fetch, token: "t" });
+    const result = await forge.mergePullRequest(9, "abc");
+    expect(result.merged).toBe(true);
+    expect(calls).toHaveLength(3);
   });
 });
