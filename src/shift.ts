@@ -1009,11 +1009,30 @@ export function satisfiesComparator(version: ParsedVersion, comparator: string):
   }
 }
 
+const RANGE_OPERATORS = [">=", "<=", ">", "<", "=", "^", "~"];
+
+function splitComparators(alternative: string): string[] {
+  const tokens = alternative.trim().split(/\s+/).filter((part) => part !== "");
+  const comparators: string[] = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    const next = tokens[index + 1];
+    if (RANGE_OPERATORS.includes(token) && next !== undefined) {
+      comparators.push(token + next);
+      index++;
+    } else {
+      comparators.push(token);
+    }
+  }
+  return comparators;
+}
+
 function satisfiesRange(versionText: string, range: string): boolean {
   const version = parseVersion(versionText);
   if (version === null) return false;
   for (const alternative of range.split("||")) {
-    const comparators = alternative.trim().split(/\s+/).filter((part) => part !== "");
+    const comparators = splitComparators(alternative);
     if (comparators.length === 0) continue;
     if (comparators.every((comparator) => satisfiesComparator(version, comparator))) return true;
   }
@@ -1273,6 +1292,32 @@ async function checkTirion(
   return checkResult("all", "tirion", false, `${bin} failed: ${redactText(detail, secrets, 200)}`);
 }
 
+function decisionDenies(output: string): boolean {
+  return output.split("\n").some((line) => {
+    const words = line.trim().split(/\s+/);
+    return words.length === 2 && words[0] === "decision" && words[1] === "deny";
+  });
+}
+
+async function checkTirionConfigSet(
+  tirionBin: string | undefined,
+  configSet: string
+): Promise<CheckResult> {
+  const bin = tirionBin ?? "tirion";
+  const target = join(process.cwd(), "README.md");
+  const args = ["--config-set", configSet, "permissions", "check", "read", "--target", target];
+  const result = await runTracked(bin, args, { cwd: process.cwd(), timeoutMs: 10_000 });
+  const output = `${result.stdout}\n${result.stderr}`;
+  if (result.exitCode === 0 && decisionDenies(output)) {
+    return checkResult("all", "config-set", true, `config set "${configSet}" denies the crew's folder`);
+  }
+  const detail =
+    result.exitCode === 0
+      ? `config set "${configSet}" does not deny the crew's folder`
+      : `config set "${configSet}" is missing or does not deny the crew's folder (exit code ${result.exitCode})`;
+  return checkResult("all", "config-set", false, detail);
+}
+
 /** Preflight every target of the shift and the tirion binary. */
 export async function checkShift(options: CheckOptions = {}): Promise<CheckSummary> {
   const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
@@ -1299,6 +1344,16 @@ export async function checkShift(options: CheckOptions = {}): Promise<CheckSumma
     }
     recordChildrenIn(null);
     results.push(await checkTirion(options.tirionBin, options.tirionArgs, secrets));
+    const configSets = [
+      ...new Set(
+        loaded.targets
+          .map((target) => target.config.tirion.configSet)
+          .filter((configSet): configSet is string => configSet !== undefined)
+      )
+    ];
+    for (const configSet of configSets) {
+      results.push(await checkTirionConfigSet(options.tirionBin, configSet));
+    }
   } finally {
     recordChildrenIn(null);
   }

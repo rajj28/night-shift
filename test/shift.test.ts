@@ -567,18 +567,20 @@ describe("loadShiftConfig", () => {
     expect(() => loadShiftConfig(duplicateStateDirShift)).toThrow(/duplicate stateDir/);
   });
 
-  it("loads the repository shift.json with the three targets in order", () => {
+  it("loads the repository shift.json with the four targets in order", () => {
     const loaded = loadShiftConfig(join(process.cwd(), "shift.json"));
     expect(loaded.config.nightHours).toBe(8);
     expect(loaded.config.targets).toEqual([
       "night-shift.nodemailer.json",
       "night-shift.knex.json",
-      "night-shift.config.json"
+      "night-shift.config.json",
+      "night-shift.mathjs.json"
     ]);
     expect(loaded.targets.map((target) => target.config.target.repo)).toEqual([
       "nodemailer",
       "knex",
-      "moment"
+      "moment",
+      "mathjs"
     ]);
   });
 });
@@ -1195,6 +1197,29 @@ function createTirionScript(root: string): string {
   return path;
 }
 
+function createFenceTirionScript(
+  root: string,
+  decision: string,
+  exitCode: number
+): { path: string; logFile: string } {
+  const logFile = join(root, "tirion-fence.log");
+  const path = join(root, "tirion-fence.sh");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${logFile}"
+if [ "$1" = "--version" ]; then
+  echo "tirion 1.0"
+  exit 0
+fi
+echo "decision   ${decision}"
+exit ${exitCode}
+`
+  );
+  chmodSync(path, 0o755);
+  return { path, logFile };
+}
+
 function passingFetch() {
   return fakeFetch((url) => {
     if (url.includes("/repos/")) return jsonResponse({ permissions: { push: true } });
@@ -1297,6 +1322,121 @@ describe("checkShift", () => {
       expect(result.detail).not.toContain(githubToken);
       expect(result.detail).not.toContain(sonarToken);
     }
+  });
+
+  it("checks the tirion config set denies the crew folder when configured", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    moment.config.tirion.configSet = "night-shift-coder";
+    writeFileSync(moment.configPath, JSON.stringify(moment.config, null, 2));
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const { fetch } = passingFetch();
+    const { path: tirionBin, logFile } = createFenceTirionScript(root, "deny", 0);
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    expect(summary.ok).toBe(true);
+    const fence = summary.results.find((result) => result.check === "config-set");
+    expect(fence?.ok).toBe(true);
+    expect(fence?.detail).toContain("night-shift-coder");
+    const log = readFileSync(logFile, "utf8");
+    expect(log).toContain(
+      `--config-set night-shift-coder permissions check read --target ${join(process.cwd(), "README.md")}`
+    );
+  });
+
+  it("fails the config set check when the decision is allow", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    moment.config.tirion.configSet = "night-shift-coder";
+    writeFileSync(moment.configPath, JSON.stringify(moment.config, null, 2));
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const { fetch } = passingFetch();
+    const { path: tirionBin } = createFenceTirionScript(root, "allow", 0);
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    expect(summary.ok).toBe(false);
+    const fence = summary.results.find((result) => result.check === "config-set");
+    expect(fence?.ok).toBe(false);
+    expect(fence?.detail).toContain("night-shift-coder");
+    expect(fence?.detail).toContain("does not deny");
+  });
+
+  it("reads the permission decision from lines without a regular expression", async () => {
+    const cases: { output: string; denies: boolean }[] = [
+      { output: "decision   deny\n", denies: true },
+      { output: "decision   allow\n", denies: false },
+      { output: "decision   deny   extra\n", denies: false },
+      { output: "decision   deny\r\n", denies: true }
+    ];
+    for (const { output, denies } of cases) {
+      const root = tempDir();
+      const moment = createTarget(root, "moment");
+      moment.config.tirion.configSet = "night-shift-coder";
+      writeFileSync(moment.configPath, JSON.stringify(moment.config, null, 2));
+      const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+      const { fetch } = passingFetch();
+      const outputFile = join(root, "tirion-output.txt");
+      writeFileSync(outputFile, output);
+      const tirionBin = join(root, "tirion-fence.sh");
+      writeFileSync(
+        tirionBin,
+        `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo "tirion 1.0"\n  exit 0\nfi\ncat "${outputFile}"\n`
+      );
+      chmodSync(tirionBin, 0o755);
+
+      const summary = await checkShift({
+        shiftConfigPath,
+        fetch,
+        githubToken: "ghp_test_token_1234567890",
+        sonarToken: "squ_test_token_1234567890",
+        nodeVersion: "22.18.0",
+        tirionBin
+      });
+
+      const fence = summary.results.find((result) => result.check === "config-set");
+      expect(fence?.ok).toBe(denies);
+    }
+  });
+
+  it("fails the config set check on a non-zero exit even when the decision says deny", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    moment.config.tirion.configSet = "night-shift-coder";
+    writeFileSync(moment.configPath, JSON.stringify(moment.config, null, 2));
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const { fetch } = passingFetch();
+    const { path: tirionBin } = createFenceTirionScript(root, "deny", 1);
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    expect(summary.ok).toBe(false);
+    const fence = summary.results.find((result) => result.check === "config-set");
+    expect(fence?.ok).toBe(false);
+    expect(fence?.detail).toContain("night-shift-coder");
+    expect(fence?.detail).toContain("missing or does not deny");
   });
 
   it("reports which Sonar check failed when authentication/validate rejects the token", async () => {
@@ -1487,6 +1627,10 @@ describe("checkShift", () => {
       [{ engines: { node: "22.18" } }, "22.19.0", false],
       [{ engines: { node: "22.18.x" } }, "22.18.9", true],
       [{ engines: { node: "22.18.x" } }, "22.19.0", false],
+      [{ engines: { node: ">= 18" } }, "24.24.0", true],
+      [{ engines: { node: ">= 18" } }, "16.0.0", false],
+      [{ engines: { node: ">= 18 < 24" } }, "24.24.0", false],
+      [{ engines: { node: "^ 24.1.0" } }, "24.24.0", true],
       [
         { engines: { node: ">=22.18.0" }, devEngines: { runtime: { name: "node", version: ">=22.18.0" } } },
         "22.18.0",

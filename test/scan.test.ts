@@ -278,6 +278,23 @@ describe("createScan", () => {
     expect(props["sonar.exclusions"]).toBe("test/**");
   });
 
+  it("passes sonar.javascript.lcov.reportPaths only when the coverage report exists", async () => {
+    const f = setupFixture();
+    process.env.SCAN_TEST_LOG = f.logFile;
+    const scan = createScan(f.config, {
+      token: "squ_secret_token",
+      scannerBin: f.scannerBin,
+      sleep: async () => {}
+    });
+    const report = join(f.root, "lcov.info");
+    writeFileSync(report, "SF:src/lib/a.js\nend_of_record\n");
+    await scan.scanPullRequest({ sha: f.prSha, prNumber: 7, branch: "b", base: "master", coverageReport: report });
+    await scan.scanPullRequest({ sha: f.prSha, prNumber: 7, branch: "b", base: "master", coverageReport: join(f.root, "missing.info") });
+    const calls = readScannerCalls(f.logFile);
+    expect(propertiesOf(calls[0]!)["sonar.javascript.lcov.reportPaths"]).toBe(report);
+    expect(propertiesOf(calls[1]!)["sonar.javascript.lcov.reportPaths"]).toBeUndefined();
+  });
+
   it("redacts scanner output before returning it", async () => {
     const f = setupFixture();
     process.env.SCAN_TEST_LOG = f.logFile;

@@ -507,11 +507,15 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
       return failedResult(input.sha, 0, "Missing SonarQube token", "");
     }
     try {
-      const properties = await prepareScan(input, {
+      const extra: Record<string, string> = {
         "sonar.pullrequest.key": String(input.prNumber),
         "sonar.pullrequest.branch": input.branch,
         "sonar.pullrequest.base": input.base
-      });
+      };
+      if (input.coverageReport !== undefined && existsSync(input.coverageReport)) {
+        extra["sonar.javascript.lcov.reportPaths"] = input.coverageReport;
+      }
+      const properties = await prepareScan(input, extra);
       const exec = await runScanner(properties, token);
       const seconds = elapsedSeconds(started);
       const output = redactScanOutput(exec.output, token);

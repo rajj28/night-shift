@@ -19,6 +19,7 @@ import { runTracked, type TrackedResult } from "./children.ts";
 import { tokenize } from "./command.ts";
 import { readSecret } from "./config.ts";
 import { clearStaleGitLocks } from "./git-recovery.ts";
+import { itemBranch, itemWorktreeName, nightTag } from "./night-tag.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import type {
   CommandResult,
@@ -196,20 +197,26 @@ async function resolveBaseRef(repoRoot: string, baseBranch: string): Promise<str
   return baseBranch;
 }
 
+function nightTagFor(config: Config): string {
+  return nightTag(resolve(process.cwd(), config.paths.stateDir));
+}
+
 function workspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  const tag = nightTagFor(config);
   return {
     itemId: item.id,
-    branch: `night-shift/${item.id}`,
-    path: resolve(repoRoot, config.paths.worktreesDir, item.id),
+    branch: itemBranch(item.id, tag),
+    path: resolve(repoRoot, config.paths.worktreesDir, itemWorktreeName(item.id, tag)),
     baseBranch: config.target.branch
   };
 }
 
 function proofWorkspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  const tag = nightTagFor(config);
   return {
     itemId: `${item.id}-proof`,
     branch: `proof/${item.id}`,
-    path: resolve(repoRoot, config.paths.worktreesDir, `${item.id}-proof`),
+    path: resolve(repoRoot, config.paths.worktreesDir, itemWorktreeName(`${item.id}-proof`, tag)),
     baseBranch: config.target.branch
   };
 }
@@ -406,7 +413,8 @@ function parseRemoteSha(output: string): string | null {
 }
 
 function repoRefs(config: Config, item: Item): string[] {
-  return [`refs/heads/night-shift/${item.id}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
+  const tag = nightTagFor(config);
+  return [`refs/heads/${itemBranch(item.id, tag)}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
 }
 
 async function prepare(
@@ -494,6 +502,7 @@ interface WorktreeProviderOptions {
   workspacePath: string;
   itemId: string;
   timeoutMs: number;
+  env?: Record<string, string>;
   onResult: (result: CommandResult) => void;
 }
 
@@ -514,7 +523,7 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
       const result = await runTracked(input.command, [...(input.args ?? [])], {
         cwd: workspacePath,
         timeoutMs,
-        env: childEnv()
+        env: { ...childEnv(), ...(options.env ?? {}) }
       });
       onResult(result);
       const durationMs = Date.now() - started;
@@ -549,7 +558,8 @@ async function runInWorkspace(
   item: Item,
   workspacePath: string,
   command: string,
-  timeoutMs: number
+  timeoutMs: number,
+  extraEnv?: Record<string, string>
 ): Promise<CommandResult> {
   const tokens = tokenize(command);
   const program = tokens[0];
@@ -560,6 +570,7 @@ async function runInWorkspace(
     workspacePath,
     itemId: item.id,
     timeoutMs,
+    ...(extraEnv !== undefined ? { env: extraEnv } : {}),
     onResult: (result) => {
       captured = result;
     }
@@ -598,10 +609,11 @@ async function run(
   repoRoot: string,
   item: Item,
   command: string,
-  timeoutMs: number
+  timeoutMs: number,
+  env?: Record<string, string>
 ): Promise<CommandResult> {
   const workspace = workspaceFor(config, repoRoot, item);
-  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs);
+  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs, env);
 }
 
 async function runProof(
@@ -816,6 +828,7 @@ export async function runBaselineCheck(
   ];
   const commands = allCommands.filter((entry) => entry.command.trim() !== "");
   const results: BaselineCommandResult[] = [];
+  const coverageDir = mkdtempSync(join(tmpdir(), "night-shift-coverage-"));
   try {
     await prepareBaseline(config, repoRoot);
     for (const entry of commands) {
@@ -826,7 +839,8 @@ export async function runBaselineCheck(
         item,
         path,
         entry.command,
-        config.limits.itemTimeoutMs
+        config.limits.itemTimeoutMs,
+        entry.name === "test" ? { NIGHT_SHIFT_COVERAGE_DIR: coverageDir } : undefined
       );
       const durationMs = Date.now() - started;
       const ok = !result.timedOut && result.exitCode === 0;
@@ -840,6 +854,7 @@ export async function runBaselineCheck(
     }
   } finally {
     await removeWorktree(repoRoot, path);
+    rmSync(coverageDir, { recursive: true, force: true });
   }
   return { ok: results.every((result) => result.ok), results };
 }
@@ -862,7 +877,7 @@ export function createWorkspace(config: Config, options: WorkspaceOptions = {}):
   return {
     prepare: (item) => prepare(config, repoRoot(), item, pins),
     diff: (item) => diff(config, repoRoot(), item, pins),
-    run: (item, command, timeoutMs) => run(config, repoRoot(), item, command, timeoutMs),
+    run: (item, command, timeoutMs, env) => run(config, repoRoot(), item, command, timeoutMs, env),
     commit: (item, message) => commit(config, repoRoot(), item, message, pins),
     push: (item) => push(config, repoRoot(), item, pins),
     cleanup: (item) => cleanup(config, repoRoot(), item),

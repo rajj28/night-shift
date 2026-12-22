@@ -738,6 +738,8 @@ describe("cli", () => {
     expect(withoutTests.ok).toBe(true);
     expect(withoutTests.results.some((result) => result.check.startsWith("baseline"))).toBe(false);
     expect(existsSync(baselinePath)).toBe(false);
+    expect(existsSync(join(root, "state", "night-tag"))).toBe(false);
+    expect(existsSync(join(root, "state", "queue.json"))).toBe(false);
 
     const withTests = await check({ ...options, tests: true });
     expect(withTests.ok).toBe(true);
@@ -746,6 +748,8 @@ describe("cli", () => {
     expect(baseline.every((result) => result.ok)).toBe(true);
     expect(baseline.every((result) => /^\d+ms$/.test(result.detail))).toBe(true);
     expect(existsSync(baselinePath)).toBe(false);
+    expect(existsSync(join(root, "state", "night-tag"))).toBe(false);
+    expect(existsSync(join(root, "state", "queue.json"))).toBe(false);
 
     config.commands.test = "node -e \"console.error('baseline boom'); process.exit(1)\"";
     writeFileSync(configPath, JSON.stringify(config, null, 2));

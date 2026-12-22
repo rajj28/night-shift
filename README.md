@@ -4,7 +4,7 @@
 
 night-shift is a tech debt night crew. It reads the open SonarQube issues of a repository, fixes the safe ones one file and one rule at a time, and merges only what SonarQube passes.
 
-The default shift in `shift.json` covers three forks, in this order: nodemailer (`night-shift.nodemailer.json`), knex (`night-shift.knex.json`) and moment (`night-shift.config.json`). The moment config targets github.com/rajj28/moment, branch `develop`, SonarQube project `rajj28_moment`.
+The default shift in `shift.json` covers four forks, in this order: nodemailer (`night-shift.nodemailer.json`), knex (`night-shift.knex.json`), moment (`night-shift.config.json`) and mathjs (`night-shift.mathjs.json`). The moment config targets github.com/rajj28/moment, branch `develop`, SonarQube project `rajj28_moment`. The mathjs config targets github.com/rajj28/mathjs, branch `develop`, SonarQube project `rajj28_mathjs`.
 
 ## The crew
 
@@ -28,7 +28,7 @@ Steps run in this order for each item:
 4. `test`: the Gatekeeper runs `commands.test` and then `commands.lint` in the worktree. For rules in `proof.rules`, it also checks the proof test (see "Proof tests" below).
 5. `push`: the Gatekeeper commits with the trailer `Night-Shift-Item: <item id>` and pushes the branch. If the remote branch already points at the same commit, it does not push again.
 6. `pr`: the Gatekeeper finds an existing pull request for the branch or creates one against the target branch.
-7. `gate`: the Gatekeeper waits for the pull request head to reach the pushed commit. In `crew` scan mode, if no SonarQube check run exists on that commit, the crew runs the SonarQube pull request scan itself. The gate then needs a completed check run with conclusion `success` from the `sonarqubecloud` app on that exact pushed commit. A missing check or a timeout means not green.
+7. `gate`: the Gatekeeper waits for the pull request head to reach the pushed commit. In `crew` scan mode, if no SonarQube check run exists on that commit, the crew runs the SonarQube pull request scan itself. The test step runs `commands.test` with `NIGHT_SHIFT_COVERAGE_DIR` pointing at a per-item folder under the state directory, and if the command writes a non-empty `lcov.info` there, the crew passes it to the SonarQube pull request scan as `sonar.javascript.lcov.reportPaths`. The report is only used for the same item and attempt, and the folder is deleted when the item is merged or becomes needs-you. The gate then needs a completed check run with conclusion `success` from the `sonarqubecloud` app on that exact pushed commit. A missing check or a timeout means not green.
 8. `merge`: the Gatekeeper merges the pull request with the pushed commit sha. The forge checks again that the pull request head matches that sha and that the `sonarqubecloud` check on it succeeded. An already merged pull request counts as success.
 
 ```mermaid
@@ -51,7 +51,7 @@ flowchart TD
 
 ## Proof tests
 
-For the rules listed in `proof.rules` (in the moment config: `javascript:S2259`, `javascript:S3923`, `javascript:S5850` and `javascript:S8786`), Tirion must also add one new test file at `proof.file` (for moment: `src/test/moment/night-shift-{id}.js`). The test must fail on the old code and pass on the fix; for most rules the failure must be an assertion, and for S8786 a timeout on the old code also counts. The crew checks this in the `test` step: it runs the proof command on a temporary worktree at the base commit, then on the fix, then on the old code again to check it is repeatable. The guard requires the proof file to be new, with no deletions, at most 80 added lines, at least one assertion, and no file reads, process starts or dependence on its folder or how it was started.
+For the rules listed in `proof.rules` (in the moment config: `javascript:S2259`, `javascript:S3923`, `javascript:S5850` and `javascript:S8786`; in the mathjs config: `javascript:S5850` and `javascript:S8786`), Tirion must also add one new test file at `proof.file` (for moment: `src/test/moment/night-shift-{id}.js`; for mathjs: `test/unit-tests/night-shift/{id}.test.js`). The test must fail on the old code and pass on the fix; for most rules the failure must be an assertion, and for S8786 a timeout on the old code also counts. The crew checks this in the `test` step: it runs the proof command on a temporary worktree at the base commit, then on the fix, then on the old code again to check it is repeatable. The guard requires the proof file to be new, with no deletions, at most 80 added lines, at least one assertion, and no file reads, process starts or dependence on its folder or how it was started.
 
 Tirion may instead write no test and end its final message with `NO-PROOF: <reason>`. The crew accepts that as no proof, and the reason is recorded. The PR body has a `Proof` section with either the test file and the old-code output or the `NO-PROOF` line. The morning report has a `Bugs proven` section: it lists each proven fix (with its PR link if merged, or `proven but not merged`), and each item without proof with the reason. The merged list marks a proven fix with `Bug proven by a test.` and an unproven one with `No proof of a real bug; see below.` The numbers include `Bugs proven: N`.
 
@@ -181,10 +181,23 @@ The integrations file can also set `slack.baseUrl` (http on loopback only), `jir
   ```
 
 - Install and configure Tirion. The Coder runs the `tirion` CLI headless in the item's worktree, so `tirion` must be on `PATH` and its provider credentials must be configured. Set the model profile in `night-shift.config.json` under `tirion.modelProfile` and `tirion.profiles.<name>` with `provider`, `model` and `pricing`. The repo config uses profile `sarvam`: provider `sarvam`, model `deepseekv4.1-flash-1214`, priced in INR.
+- Add the Coder's config set to `~/.tirion/config/user-settings.toml` so Tirion refuses to read the crew's folder or the secrets folder:
+
+  ```toml
+  [config_sets.night-shift-coder.permissions]
+  deny = [
+    "Read(/home/you/night-shift*/**)",
+    "Bash(*/home/you/night-shift*)",
+    "Read(/home/you/night-shift-keys*/**)",
+    "Bash(*/home/you/night-shift-keys*)"
+  ]
+  ```
+
+  Replace `/home/you/night-shift` with the crew's folder and `/home/you/night-shift-keys` with the folder that holds the secret files. Without this config set, `node src/cli.ts check` fails: it runs `tirion --config-set night-shift-coder permissions check read --target <crew folder>/README.md` and requires the decision to be `deny`.
 - Set `GITHUB_TOKEN_FILE` and `SONAR_TOKEN_FILE`. Each variable names a file that holds the secret; never put the secret itself in the environment. `.env.example` shows the shape. The GitHub token needs access to the fork (push, pull requests, checks, merge) and the SonarQube token needs access to the project's issues and scan API. `SARVAM_KEY_FILE` is optional and is used only by the Investigator; without it, items use the plain investigation.
 - Prepare the target clone at `paths.targetDir` (default `../moment-fork`). Its `origin` must point at the configured fork (`rajj28/moment`). The crew creates worktrees under `paths.worktreesDir` and adds that directory to the clone's `.git/info/exclude`. It also keeps a scan clone at `<targetDir>/.worktrees/.scan`.
 - Turn off Automatic Analysis on the target SonarQube Cloud project when `sonar.scan` is `crew`, because the crew scans pull requests itself. With `sonar.scan` set to `automatic`, the crew does not run the scanner and waits for an existing check run.
-- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization`, `sonar.projectKey`, `sonar.sources` and `sonar.exclusions`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. `sonar.sources` defaults to `src` and `sonar.exclusions` to `src/test/**`. The crew scans only the source folder and leaves generated files and tests out. Target configs for knex and nodemailer are included as `night-shift.knex.json` and `night-shift.nodemailer.json`. Removing the `investigator` section turns the agent off.
+- To point `night-shift.config.json` at another repo, change `target.owner`, `target.repo`, `target.branch` and optional `target.upstream`; `sonar.organization`, `sonar.projectKey`, `sonar.sources` and `sonar.exclusions`; `commands.test` and `commands.lint`; `rules.allow`, `rules.include`, `rules.exclude` and `rules.notes`; `paths.targetDir`; `limits`; and the `tirion` profile. The target must be a fork owned by `target.owner`. `sonar.sources` defaults to `src` and `sonar.exclusions` to `src/test/**`. The crew scans only the source folder and leaves generated files and tests out. Target configs for knex, nodemailer and mathjs are included as `night-shift.knex.json`, `night-shift.nodemailer.json` and `night-shift.mathjs.json`. Removing the `investigator` section turns the agent off.
 - Start a night:
 
   ```bash
@@ -224,7 +237,7 @@ Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. 
 ## Known limits
 
 - One item is one file and one rule. Issues that need changes across files, or changes to tests or config, are not handled.
-- There is no sandbox: tests and Tirion run as the same user as the crew.
+- Tests and Tirion run as the same user as the crew. Tirion's deny rules refuse its reads and shell commands that name the crew's folder or the secrets folder; these rules match text, so they are a fence and not an operating-system sandbox.
 - The guard checks the diff with text patterns, not a parser.
 - Retries are capped by `limits.retries` (2), then the item becomes `needs-you` and is left for a human; `resume` does not pick it up again.
 - The gate only accepts a completed `success` check from the `sonarqubecloud` GitHub app on the exact pushed commit. If the app is not installed or the check never appears, the item becomes `needs-you` after two waits.

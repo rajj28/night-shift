@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   AgentWorkflowRunner,
@@ -30,6 +30,7 @@ import { checkDiff } from "./guard.ts";
 import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
+import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
@@ -54,6 +55,7 @@ import type {
   ScanResult,
   SonarIssue,
   StepName,
+  TokenUsage,
   Workspace,
   WorkspacePort
 } from "./types.ts";
@@ -119,6 +121,8 @@ interface StepContext {
   findings: string[];
   options: CrewOptions;
   now: () => Date;
+  nightEnd: number;
+  nightNow: () => number;
   lessons: LessonsPort;
   workspace?: Workspace;
 }
@@ -424,6 +428,22 @@ function runDirFor(config: Config, runId: string): string {
 
 function stateDirFor(config: Config): string {
   return resolve(process.cwd(), config.paths.stateDir);
+}
+
+function nightTagFor(config: Config): string {
+  return nightTag(stateDirFor(config));
+}
+
+function coverageDirFor(config: Config, itemId: string): string {
+  return join(stateDirFor(config), "coverage", itemId);
+}
+
+function cleanupCoverage(config: Config, itemId: string): void {
+  try {
+    rmSync(coverageDirFor(config, itemId), { recursive: true, force: true });
+  } catch {
+    // Coverage cleanup is best-effort.
+  }
 }
 
 function stopFileExists(config: Config): boolean {
@@ -883,7 +903,7 @@ async function scanBase(deps: CrewDeps, runId: string, options: CrewOptions): Pr
   } catch (error) {
     const problem = classifyServiceError(error, "sonarqube");
     const reason = problem?.reason ?? errorMessage(error);
-    logScanStarted(deps, runId, { sha: "", scanKind: "branch", base });
+    logScanStarted(deps, runId, { sha: "", scanKind: "branch", base, coverage: false });
     logScanFinished(deps, runId, {
       sha: "",
       seconds: 0,
@@ -894,7 +914,7 @@ async function scanBase(deps: CrewDeps, runId: string, options: CrewOptions): Pr
     });
     return;
   }
-  logScanStarted(deps, runId, { sha, scanKind: "branch", base });
+  logScanStarted(deps, runId, { sha, scanKind: "branch", base, coverage: false });
   const started = Date.now();
   let result: ScanResult;
   try {
@@ -1639,6 +1659,7 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     if (typeof details.workedSeconds === "number" && Number.isFinite(details.workedSeconds)) {
       extra.workedSeconds = details.workedSeconds;
     }
+    if (result.usage !== undefined) extra.usage = result.usage;
     return serviceResult(result.service ?? "tirion", result.reason ?? result.summary, extra);
   }
   const data: StepResult = {
@@ -1701,11 +1722,21 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       return data;
     }
   }
+  const coverageDir = coverageDirFor(deps.config, item.id);
+  rmSync(coverageDir, { recursive: true, force: true });
+  mkdirSync(coverageDir, { recursive: true });
   const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
     (command) => command.trim() !== ""
   );
+  let testPassed = false;
   for (const command of commandsToRun) {
-    const result = await deps.workspace.run(item, command, deps.config.limits.itemTimeoutMs);
+    const isTest = command === deps.config.commands.test;
+    const result = await deps.workspace.run(
+      item,
+      command,
+      deps.config.limits.itemTimeoutMs,
+      isTest ? { NIGHT_SHIFT_COVERAGE_DIR: coverageDir } : undefined
+    );
     const entry: { command: string; exitCode: number; timedOut: boolean; receiptStatus?: string } = {
       command,
       exitCode: result.exitCode,
@@ -1725,9 +1756,18 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       findings.push(`${command} failed (exit ${result.exitCode}): ${detail}`);
       break;
     }
+    if (isTest) testPassed = true;
   }
   const data: StepResult = { ok: findings.length === 0, findings, commands };
   if (proof !== undefined) data.proof = proof;
+  if (testPassed) {
+    const report = join(coverageDir, "lcov.info");
+    try {
+      if (existsSync(report) && statSync(report).size > 0) data.coverageReport = report;
+    } catch {
+      // A missing or unreadable report is not an error.
+    }
+  }
   return data;
 }
 
@@ -1759,7 +1799,7 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   const branch =
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
-      : `night-shift/${item.id}`;
+      : itemBranch(item.id, nightTagFor(deps.config));
   const pushedSha = stringField(previous, "sha") ?? stringField(previous, "commitSha") ?? "";
   const base = deps.config.target.branch;
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
@@ -1788,6 +1828,8 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
 
 const MAX_GATE_CONDITIONS = 5;
 const MAX_GATE_ISSUES = 10;
+const GATE_FINDINGS_RETRY_MS = 5_000;
+const GATE_FINDINGS_RETRIES = 3;
 
 function formatGateCondition(condition: PullRequestFindings["conditions"][number]): string {
   let line = `Quality gate: ${condition.metric}`;
@@ -1808,6 +1850,15 @@ function formatGateIssue(issue: SonarIssue): string {
   return `New issue ${issue.rule} at ${location}: ${issue.message}`;
 }
 
+function hasGateDetails(
+  result: PullRequestFindings | null | undefined
+): result is PullRequestFindings {
+  if (result === undefined || result === null) return false;
+  const conditions = Array.isArray(result.conditions) ? result.conditions : [];
+  const issues = Array.isArray(result.issues) ? result.issues : [];
+  return conditions.length > 0 || issues.length > 0;
+}
+
 async function gateFindingsWithDetails(
   ctx: StepContext,
   prNumber: number,
@@ -1815,13 +1866,22 @@ async function gateFindingsWithDetails(
 ): Promise<string[]> {
   const port = ctx.deps.sonar;
   if (typeof port.pullRequestFindings !== "function") return base;
+  const sleep = ctx.options.sleep ?? defaultSleep;
   let result: PullRequestFindings | null | undefined;
-  try {
-    result = await port.pullRequestFindings(prNumber);
-  } catch {
-    return base;
+  for (let attempt = 0; attempt <= GATE_FINDINGS_RETRIES; attempt += 1) {
+    if (attempt > 0) {
+      if (stopFileExists(ctx.deps.config) || ctx.nightNow() >= ctx.nightEnd) return base;
+      await sleep(GATE_FINDINGS_RETRY_MS);
+      if (stopFileExists(ctx.deps.config) || ctx.nightNow() >= ctx.nightEnd) return base;
+    }
+    try {
+      result = await port.pullRequestFindings(prNumber);
+    } catch {
+      result = undefined;
+    }
+    if (hasGateDetails(result)) break;
   }
-  if (result === undefined || result === null) return base;
+  if (!hasGateDetails(result)) return base;
   const lines: string[] = [];
   const conditions = Array.isArray(result.conditions) ? result.conditions : [];
   for (const condition of conditions.slice(0, MAX_GATE_CONDITIONS)) {
@@ -1847,7 +1907,7 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   const branch =
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
-      : `night-shift/${item.id}`;
+      : itemBranch(item.id, nightTagFor(deps.config));
   const expectedSha =
     stringField(previous, "sha") ??
     stringField(previous, "pushedSha") ??
@@ -1923,10 +1983,20 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
         return serviceResult("sonarqube", "SonarQube scan port is not configured");
       }
       const base = deps.config.target.branch;
+      const testFinished = finishedResult(deps.ledger, item.id, ctx.attempt, "test");
+      const coverageReport =
+        testFinished === null ? undefined : stringField(testFinished, "coverageReport");
       logScanStarted(
         deps,
         ctx.runId,
-        { sha: headSha, scanKind: "pull-request", prNumber: pr.number, branch, base },
+        {
+          sha: headSha,
+          scanKind: "pull-request",
+          prNumber: pr.number,
+          branch,
+          base,
+          coverage: coverageReport !== undefined
+        },
         item.id,
         ctx.attempt,
         "gate"
@@ -1937,7 +2007,8 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
           sha: headSha,
           prNumber: pr.number,
           branch,
-          base
+          base,
+          ...(coverageReport !== undefined ? { coverageReport } : {})
         });
       } catch (error) {
         const problem = classifyServiceError(error, "sonarqube");
@@ -2198,6 +2269,7 @@ async function markMerged(
   });
   await recordSuccessLesson(deps, runId, lessons, item, item.attempts);
   await cleanupWorkspace(deps, item);
+  cleanupCoverage(deps.config, item.id);
   return { status: "merged" };
 }
 
@@ -2224,6 +2296,7 @@ async function markNeedsYou(
     reason
   });
   await cleanupWorkspace(deps, item);
+  cleanupCoverage(deps.config, item.id);
   return { status: "needs-you" };
 }
 
@@ -2233,6 +2306,7 @@ async function reconcileTerminalItem(deps: CrewDeps, item: Item): Promise<ItemOu
   const status = terminal.kind === "item.merged" ? "merged" : "needs-you";
   const reason = terminal.kind === "item.needs-you" ? stringField(terminal.data, "reason") : undefined;
   updateItem(deps.queue, item.id, { status, reason });
+  cleanupCoverage(deps.config, item.id);
   return { status };
 }
 
@@ -2263,6 +2337,7 @@ type StepOutcome =
       missingCheck?: boolean;
       clearOutage?: boolean;
       workedSeconds?: number;
+      usage?: TokenUsage;
     };
 
 async function handleStepOutcome(
@@ -2274,8 +2349,13 @@ async function handleStepOutcome(
   lessons: LessonsPort
 ): Promise<StepOutcome> {
   if (content.serviceProblem === true) {
+    const recorded = finishedResult(deps.ledger, item.id, item.attempts, step);
+    if (recorded !== null && recorded.ok === false) content = recorded;
+  }
+  if (content.serviceProblem === true) {
     const service = stringField(content, "service") ?? "unknown";
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
+    const usage = isRecord(content.usage) ? (content.usage as unknown as TokenUsage) : undefined;
     if (content.missingCheck === true) {
       const prior = deps.ledger
         .read()
@@ -2292,7 +2372,14 @@ async function handleStepOutcome(
           outcome: await markNeedsYou(deps, runId, item, "SonarQube never reported")
         };
       }
-      return { kind: "service", service, reason, step, missingCheck: true };
+      return {
+        kind: "service",
+        service,
+        reason,
+        step,
+        missingCheck: true,
+        ...(usage !== undefined ? { usage } : {})
+      };
     }
     const clearOutage =
       typeof content.clearOutage === "boolean"
@@ -2309,6 +2396,24 @@ async function handleStepOutcome(
       capWorthy &&
       coderServiceWaitCapReached(deps, item, item.attempts)
     ) {
+      const failedData: Record<string, unknown> = {
+        ok: false,
+        findings: [reason],
+        error: reason
+      };
+      if (usage !== undefined) failedData.usage = usage;
+      if (!deps.ledger.hasFinished(item.id, item.attempts, "code")) {
+        deps.ledger.append({
+          ts: nowOf(deps)().toISOString(),
+          runId,
+          itemId: item.id,
+          attempt: item.attempts,
+          agent: "coder",
+          kind: "step.finished",
+          step: "code",
+          data: failedData
+        });
+      }
       content = {
         ...content,
         ok: false,
@@ -2318,7 +2423,15 @@ async function handleStepOutcome(
         retryable: true
       };
     } else {
-      return { kind: "service", service, reason, step, clearOutage, workedSeconds };
+      return {
+        kind: "service",
+        service,
+        reason,
+        step,
+        clearOutage,
+        workedSeconds,
+        ...(usage !== undefined ? { usage } : {})
+      };
     }
   }
   if (content.ok === true) {
@@ -2408,6 +2521,8 @@ async function processItem(
       findings,
       options,
       now: () => nowOf(deps)(),
+      nightEnd,
+      nightNow,
       lessons
     };
     let runResult: AgentWorkflowRunOutput;
@@ -2449,6 +2564,7 @@ async function processItem(
       if (outcome.missingCheck === true) waitData.missingCheck = true;
       if (outcome.clearOutage !== undefined) waitData.clearOutage = outcome.clearOutage;
       if (outcome.workedSeconds !== undefined) waitData.workedSeconds = outcome.workedSeconds;
+      if (outcome.usage !== undefined) waitData.usage = outcome.usage;
       deps.ledger.append({
         ts: nowOf(deps)().toISOString(),
         runId,
@@ -2710,6 +2826,7 @@ async function runNight(
   resume: boolean
 ): Promise<CrewResult> {
   const now = nowOf(deps);
+  ensureNightTag(stateDirFor(deps.config), now());
   const shouldResume = resume || isInterrupted(deps.ledger.read());
   const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
   const nightEnd =
@@ -2773,12 +2890,12 @@ function chainWorkspace(workspace: WorkspacePort): WorkspacePort {
   return {
     prepare: (item) => workspace.prepare(item),
     diff: (item) => workspace.diff(item),
-    async run(item, command, timeoutMs): Promise<CommandResult> {
+    async run(item, command, timeoutMs, env): Promise<CommandResult> {
       const parts = splitCommandChain(command);
-      if (parts.length <= 1) return workspace.run(item, command, timeoutMs);
+      if (parts.length <= 1) return workspace.run(item, command, timeoutMs, env);
       let last: CommandResult = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
       for (const part of parts) {
-        last = await workspace.run(item, part, timeoutMs);
+        last = await workspace.run(item, part, timeoutMs, env);
         if (last.exitCode !== 0 || last.timedOut) return last;
       }
       return last;

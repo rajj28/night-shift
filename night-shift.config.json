@@ -17,7 +17,7 @@
     "exclusions": "src/test/**"
   },
   "commands": {
-    "test": "npm test",
+    "test": "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false npm test'",
     "lint": "npm run lint"
   },
   "rules": {
@@ -50,6 +50,8 @@
   },
   "tirion": {
     "modelProfile": "sarvam",
+    "configSet": "night-shift-coder",
+    "maxModelRequests": 60,
     "profiles": {
       "sarvam": {
         "provider": "sarvam",

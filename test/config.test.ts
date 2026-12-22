@@ -67,7 +67,10 @@ describe("loadConfig", () => {
     });
     expect(config.sonar.projectKey).toBe("rajj28_moment");
     expect(config.sonar.scan).toBe("crew");
-    expect(config.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(config.commands).toEqual({
+      test: "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false npm test'",
+      lint: "npm run lint"
+    });
     expect(config.limits.retries).toBe(2);
     expect(config.rules.allow).toEqual([
       "javascript:S7773",
@@ -92,6 +95,8 @@ describe("loadConfig", () => {
     });
     expect(config.paths.targetDir).toBe("../moment-fork");
     expect(config.tirion.modelProfile).toBe("sarvam");
+    expect(config.tirion.configSet).toBe("night-shift-coder");
+    expect(config.tirion.maxModelRequests).toBe(60);
     expect(config.tirion.profiles.sarvam).toEqual({
       provider: "sarvam",
       model: "deepseekv4.1-flash-1214",
@@ -181,7 +186,7 @@ describe("loadConfig", () => {
     expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/sonar.sources/);
   });
 
-  it("loads the knex and nodemailer target configs", () => {
+  it("loads the knex, nodemailer and mathjs target configs", () => {
     const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
     expect(knex.target).toEqual({
       owner: "rajj28",
@@ -193,7 +198,7 @@ describe("loadConfig", () => {
     expect(knex.sonar.sources).toBe("lib");
     expect(knex.sonar.exclusions).toBe("test/**");
     expect(knex.commands).toEqual({
-      test: "bash -c 'npm run test:unit-only && npm run test:sqlite'",
+      test: "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false bash -c \"npm run test:unit-only && npm run test:sqlite\"'",
       lint: "npm run lint"
     });
     expect(knex.rules.allow).toEqual([
@@ -239,7 +244,10 @@ describe("loadConfig", () => {
     expect(nodemailer.sonar.projectKey).toBe("rajj28_nodemailer");
     expect(nodemailer.sonar.sources).toBe("src");
     expect(nodemailer.sonar.exclusions).toBe("test/**");
-    expect(nodemailer.commands).toEqual({ test: "npm test", lint: "npm run lint" });
+    expect(nodemailer.commands).toEqual({
+      test: "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm test'",
+      lint: "npm run lint"
+    });
     expect(nodemailer.rules.allow).toEqual([
       "typescript:S7773",
       "typescript:S8786",
@@ -271,6 +279,52 @@ describe("loadConfig", () => {
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     expect(knex.paths.linkNodeModules).toBe(true);
+
+    const mathjs = loadConfig(join(process.cwd(), "night-shift.mathjs.json"));
+    expect(mathjs.target).toEqual({
+      owner: "rajj28",
+      repo: "mathjs",
+      branch: "develop",
+      upstream: "josdejong/mathjs"
+    });
+    expect(mathjs.sonar.projectKey).toBe("rajj28_mathjs");
+    expect(mathjs.sonar.sources).toBe("src");
+    expect(mathjs.sonar.exclusions).toBe("test/**");
+    expect(mathjs.commands).toEqual({
+      test: "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm run test:src'",
+      lint: "npx eslint --no-eslintrc -c .eslintrc.cjs --resolve-plugins-relative-to . --max-warnings 0 src/ test/ types/"
+    });
+    expect(mathjs.commands.lint).toContain("--no-eslintrc");
+    expect(mathjs.rules.allow).toEqual([
+      "javascript:S7773",
+      "javascript:S7767",
+      "javascript:S5850",
+      "javascript:S8786"
+    ]);
+    expect(mathjs.rules.include).toEqual(["src/"]);
+    expect(mathjs.rules.exclude).toEqual(["test/"]);
+    expect(mathjs.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
+    for (const rule of Object.keys(mathjs.rules.notes ?? {})) {
+      expect(mathjs.rules.allow).toContain(rule);
+    }
+    expect(mathjs.proof).toEqual({
+      rules: ["javascript:S5850", "javascript:S8786"],
+      file: "test/unit-tests/night-shift/{id}.test.js",
+      command: "npx mocha --exit -t 60000 {file}",
+      hint: expect.stringContaining("Mocha"),
+      timeoutMs: 120000
+    });
+    for (const rule of mathjs.proof?.rules ?? []) {
+      expect(mathjs.rules.allow).toContain(rule);
+    }
+    expect(mathjs.investigator).toEqual({
+      baseUrl: "https://api.sarvam.ai/v2",
+      maxModelCalls: 6,
+      timeoutMs: 60000
+    });
+    expect(mathjs.paths.stateDir).toBe("state/mathjs");
+    expect(mathjs.paths.targetDir).toBe("../mathjs-fork");
+    expect(mathjs.paths.linkNodeModules).toBe(true);
   });
 
   it("accepts every night-shift config in the repository root", () => {
@@ -280,14 +334,19 @@ describe("loadConfig", () => {
     expect(files).toContain("night-shift.config.json");
     expect(files).toContain("night-shift.knex.json");
     expect(files).toContain("night-shift.nodemailer.json");
+    expect(files).toContain("night-shift.mathjs.json");
     for (const name of files) {
-      expect(() => loadConfig(join(process.cwd(), name))).not.toThrow();
+      const loaded = loadConfig(join(process.cwd(), name));
+      expect(loaded.tirion.configSet).toBe("night-shift-coder");
+      expect(loaded.tirion.maxModelRequests).toBe(60);
     }
     const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
     expect(nodemailer.proof?.command).toContain("--generate-only");
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
     expect(knex.paths.linkNodeModules).toBe(true);
+    const mathjs = loadConfig(join(process.cwd(), "night-shift.mathjs.json"));
+    expect(mathjs.paths.linkNodeModules).toBe(true);
   });
 
   it("defaults sonar.scan to automatic and rejects unknown modes", () => {
@@ -312,6 +371,31 @@ describe("loadConfig", () => {
     const config = validConfig();
     (config.tirion as Record<string, unknown>).modelProfile = "missing";
     expect(() => loadConfig(writeConfig(dir, config))).toThrow(/not defined in tirion.profiles/);
+  });
+
+  it("accepts tirion.configSet and tirion.maxModelRequests and rejects invalid values", () => {
+    const dir = tempDir();
+    const base = loadConfig(writeConfig(dir, validConfig()));
+    expect(base.tirion.configSet).toBeUndefined();
+    expect(base.tirion.maxModelRequests).toBeUndefined();
+
+    const withFields = validConfig();
+    (withFields.tirion as Record<string, unknown>).configSet = "night-shift-coder";
+    (withFields.tirion as Record<string, unknown>).maxModelRequests = 60;
+    const loaded = loadConfig(writeConfig(dir, withFields));
+    expect(loaded.tirion.configSet).toBe("night-shift-coder");
+    expect(loaded.tirion.maxModelRequests).toBe(60);
+
+    for (const value of ["", "has space", "bad/slash", "bad.dot", 42, null]) {
+      const config = validConfig();
+      (config.tirion as Record<string, unknown>).configSet = value;
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/tirion\.configSet/);
+    }
+    for (const value of [0, -1, 1.5, "60", null]) {
+      const config = validConfig();
+      (config.tirion as Record<string, unknown>).maxModelRequests = value;
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/tirion\.maxModelRequests/);
+    }
   });
 
   it("rejects invalid limits and rule entries", () => {

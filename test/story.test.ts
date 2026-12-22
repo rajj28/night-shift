@@ -60,10 +60,28 @@ function goodNight(): LedgerEvent[] {
 
 describe("story helpers", () => {
   it("maps known rules and ignores unknown ones", () => {
-    expect(ruleMeaning("javascript:S2259")).toContain("null or undefined");
-    expect(ruleMeaning("S930")).toContain("arguments");
+    expect(ruleMeaning("javascript:S2259")).toBe(
+      "a value that SonarQube flagged as possibly null or undefined is now checked before use"
+    );
+    expect(ruleMeaning("S930")).toBe("arguments SonarQube flagged as extra were removed from a call");
+    expect(ruleMeaning("javascript:S3403")).toBe(
+      "a strict comparison that SonarQube flagged as always having the same result was rewritten"
+    );
+    expect(ruleMeaning("javascript:S3923")).toBe(
+      "an if/else that SonarQube flagged as having identical branches was simplified"
+    );
     expect(ruleMeaning("javascript:S6861")).toBe(
-      "the module no longer exports a variable that can be reassigned"
+      "an exported variable is now declared with const instead of let or var"
+    );
+    expect(ruleMeaning("javascript:S7737")).toBe("a default parameter no longer uses an object literal");
+    expect(ruleMeaning("javascript:S2310")).toBe(
+      "a loop that SonarQube flagged as changing its counter inside the body was rewritten"
+    );
+    expect(ruleMeaning("javascript:S6324")).toBe(
+      "a regular expression that SonarQube flagged as containing raw control characters was rewritten"
+    );
+    expect(ruleMeaning("javascript:S8786")).toBe(
+      "a regular expression that SonarQube flagged as possibly slow on long input was rewritten"
     );
     expect(ruleMeaning("javascript:S9999")).toBeNull();
   });
@@ -108,7 +126,7 @@ describe("buildMorningReport", () => {
     const markdown = buildMorningReport(goodNight(), "run-1");
     expect(markdown).toContain("The crew worked on express and picked up 3 jobs and merged all 3. Nothing is waiting for you.");
     expect(markdown).toContain(
-      "- **A value that could be null or undefined is no longer used without a check.** (3 fixes)"
+      "- **A value that SonarQube flagged as possibly null or undefined is now checked before use.** (3 fixes)"
     );
     expect(markdown).toContain(
       "  - PR [#1](https://github.com/rajj28/express/pull/1) — `src/f1.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). SonarQube said: \"use Number\"."

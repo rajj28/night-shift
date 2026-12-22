@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ensureNightTag, itemBranch } from "../src/night-tag.ts";
 import { childEnv, createWorkspace, RefusedError, runBaselineCheck } from "../src/worktree.ts";
 import type { Config, Item } from "../src/types.ts";
 
@@ -157,6 +158,96 @@ describe("createWorkspace", () => {
     expect(existsSync(join(ws.path, "file.txt"))).toBe(true);
     expect(readFileSync(join(ws.path, "file.txt"), "utf8")).toBe("base\n");
     expect(gitSync(repo, ["branch", "--list", "night-shift/rule-file"])).toContain("night-shift/rule-file");
+  });
+
+  it("ignores an old local branch, worktree and remote branch when the state folder is fresh", async () => {
+    const { root, repo, remote } = setupRepo();
+    const item = makeItem();
+    const oldBranch = `night-shift/${item.id}`;
+    const oldWorktree = join(root, "worktrees", item.id);
+    gitSync(repo, ["branch", oldBranch, "master"]);
+    mkdirSync(dirname(oldWorktree), { recursive: true });
+    gitSync(repo, ["worktree", "add", oldWorktree, oldBranch]);
+    gitSync(remote, ["fetch", repo, `refs/heads/${oldBranch}:refs/heads/${oldBranch}`]);
+
+    const stateDir = join(root, "state");
+    const tag = ensureNightTag(stateDir, new Date("2026-01-02T03:04:05.000Z"));
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const ws = await workspace.prepare(item);
+
+    expect(ws.branch).toBe(itemBranch(item.id, tag));
+    expect(ws.branch).toBe(`night-shift/${tag}/${item.id}`);
+    expect(ws.path).toBe(join(root, "worktrees", tag, item.id));
+    expect(ws.path).not.toBe(oldWorktree);
+    expect(existsSync(oldWorktree)).toBe(true);
+    expect(readFileSync(join(ws.path, "file.txt"), "utf8")).toBe("base\n");
+    expect(gitSync(repo, ["rev-parse", "--verify", `refs/heads/${oldBranch}`]).trim()).toMatch(
+      /^[0-9a-f]{40}$/
+    );
+    expect(gitSync(remote, ["rev-parse", "--verify", `refs/heads/${oldBranch}`]).trim()).toMatch(
+      /^[0-9a-f]{40}$/
+    );
+
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
+    const commit = await workspace.commit(item, "Fix");
+    const pushed = await workspace.push(item);
+    expect(pushed.pushed).toBe(true);
+    expect(gitSync(remote, ["rev-parse", `refs/heads/${ws.branch}`]).trim()).toBe(commit.sha);
+    expect(gitSync(remote, ["rev-parse", `refs/heads/${oldBranch}`]).trim()).toBe(
+      gitSync(repo, ["rev-parse", "master"]).trim()
+    );
+  });
+
+  it("keeps the same branch when a night resumes after a crash", async () => {
+    const { root, repo } = setupRepo();
+    const item = makeItem();
+    const stateDir = join(root, "state");
+    const tag = ensureNightTag(stateDir, new Date("2026-01-02T03:04:05.000Z"));
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const first = await workspace.prepare(item);
+    expect(first.branch).toBe(`night-shift/${tag}/${item.id}`);
+    writeFileSync(join(first.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
+    await workspace.commit(item, "Fix");
+    await workspace.cleanup(item);
+
+    const resumedTag = ensureNightTag(stateDir, new Date("2026-01-03T04:05:06.000Z"));
+    expect(resumedTag).toBe(tag);
+    const second = await workspace.prepare(item);
+    expect(second.branch).toBe(first.branch);
+    expect(second.path).toBe(first.path);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
+  });
+
+  it("keeps the old branch and worktree names for an old state folder with queue.json", async () => {
+    const { root, repo } = setupRepo();
+    const item = makeItem();
+    const stateDir = join(root, "state");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "queue.json"), JSON.stringify({ items: [] }));
+
+    expect(ensureNightTag(stateDir, new Date("2026-01-02T03:04:05.000Z"))).toBe("");
+    expect(existsSync(join(stateDir, "night-tag"))).toBe(false);
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const ws = await workspace.prepare(item);
+    expect(ws.branch).toBe(`night-shift/${item.id}`);
+    expect(ws.path).toBe(join(root, "worktrees", item.id));
+    expect(gitSync(repo, ["rev-parse", "--verify", `refs/heads/night-shift/${item.id}`]).trim()).toMatch(
+      /^[0-9a-f]{40}$/
+    );
+  });
+
+  it("puts the proof worktree under the night tag", async () => {
+    const { root, repo } = setupRepo();
+    const item = makeItem();
+    const stateDir = join(root, "state");
+    const tag = ensureNightTag(stateDir, new Date("2026-01-02T03:04:05.000Z"));
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    await workspace.prepare(item);
+    const proof = await workspace.prepareProof(item);
+    expect(proof.path).toBe(join(root, "worktrees", tag, `${item.id}-proof`));
+    await workspace.cleanupProof(item);
   });
 
   it("reuses an existing worktree and keeps its changes", async () => {

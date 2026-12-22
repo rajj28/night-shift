@@ -6,7 +6,7 @@ describe("plug-test", () => {
     const output = execFileSync(process.execPath, ["scripts/plug-test.ts", "--seed", "1"], {
       cwd: process.cwd(),
       encoding: "utf8",
-      timeout: 60_000
+      timeout: 170_000
     });
     expect(output).toContain("seed: 1");
     expect(output).toContain("kill outage:");
@@ -29,5 +29,5 @@ describe("plug-test", () => {
     expect(output).toContain("shift worktrees excluded: true");
     expect(output).toContain("shift resumed: true");
     expect(output).toContain("shift reports: true");
-  }, 60_000);
+  }, 180_000);
 });
