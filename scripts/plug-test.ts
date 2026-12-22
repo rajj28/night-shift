@@ -162,6 +162,23 @@ function readCommits(workdir: string): Record<string, string> {
   return readJson<Record<string, string>>(join(workdir, "commits.json")) ?? {};
 }
 
+interface Outage {
+  remaining: number;
+  target: string;
+}
+
+function writeOutage(workdir: string, outage: Outage): void {
+  writeJsonAtomic(join(workdir, "outage.json"), outage);
+}
+
+function consumeOutage(workdir: string, target: string): boolean {
+  const outage = readJson<Outage>(join(workdir, "outage.json"));
+  if (outage === null || outage.remaining <= 0 || outage.target !== target) return false;
+  writeJsonAtomic(join(workdir, "outage.json"), { ...outage, remaining: outage.remaining - 1 });
+  recordEffect(workdir, { kind: "outage.injected", target });
+  return true;
+}
+
 function recordEffect(workdir: string, effect: Record<string, unknown>): void {
   appendLine(
     join(workdir, "effects.jsonl"),
@@ -177,6 +194,9 @@ function createFakeSonar(workdir: string): SonarPort {
     },
     async getIssue(key: string): Promise<SonarIssue> {
       await delay(STEP_DELAY_MS);
+      if (consumeOutage(workdir, "sonar.getIssue")) {
+        throw Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+      }
       const issue = issues.find((entry) => entry.key === key);
       if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
       return { ...issue };
@@ -349,6 +369,12 @@ async function childMain(args: ChildArgs): Promise<number> {
   const runDir = join(args.workdir, "runs", args.runId);
   const ledger = openLedger(runDir);
   const queue = openQueue(join(args.workdir, "state"));
+  let current = Date.now();
+  const now = (): Date => new Date(current);
+  const sleep = async (ms: number): Promise<void> => {
+    await delay(15);
+    current += ms;
+  };
   const deps: CrewDeps = {
     config,
     ledger,
@@ -356,13 +382,15 @@ async function childMain(args: ChildArgs): Promise<number> {
     sonar: createFakeSonar(args.workdir),
     forge: createFakeForge(args.workdir),
     workspace: createFakeWorkspace(args.workdir),
-    coder: createFakeCoder(args.workdir)
+    coder: createFakeCoder(args.workdir),
+    now
   };
   const crew = createCrew(deps, {
     maxItems: FIXTURE_ISSUES.length,
     sonarPollMs: 10,
     gateTimeoutMs: 1000,
-    gatePollMs: 10
+    gatePollMs: 10,
+    sleep
   });
   const result = args.mode === "resume" ? await crew.resume(args.runId) : await crew.run(args.runId);
   console.log(JSON.stringify(result));
@@ -408,8 +436,8 @@ function mulberry32(seed: number): () => number {
 
 function pickKillOrdinals(seed: number): number[] {
   const random = mulberry32(seed);
-  const firstRetryOrdinal = 5;
-  const lastOrdinal = 19;
+  const firstRetryOrdinal = 6;
+  const lastOrdinal = 20;
   const pool = Array.from(
     { length: lastOrdinal - firstRetryOrdinal + 1 },
     (_, index) => firstRetryOrdinal + index
@@ -598,6 +626,45 @@ async function runChildUntilFailedStep(
   return killPoint;
 }
 
+async function runChildUntilServiceWait(
+  workdir: string,
+  runId: string,
+  mode: "run" | "resume",
+  seed: number,
+  killNumber: number
+): Promise<string> {
+  const ledgerPath = join(workdir, "runs", runId, "ledger.jsonl");
+  const { child, stdout, stderr, exited } = spawnChild(workdir, runId, mode, seed);
+  let killed = false;
+  let killPoint = "";
+  const deadline = Date.now() + CHILD_TIMEOUT_MS;
+  while (!killed) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      await exited;
+      throw new Error(`Child timed out before service wait kill ${killNumber}`);
+    }
+    const events = readLedgerEvents(ledgerPath);
+    const waiting = events.find((event) => event.kind === "service.waiting");
+    if (waiting !== undefined) {
+      const data = waiting.data ?? {};
+      killPoint = `item=${waiting.itemId ?? "?"} attempt=${waiting.attempt ?? "?"} step=${waiting.step ?? "?"} service=${String(data.service ?? "?")} (service wait)`;
+      child.kill("SIGKILL");
+      killed = true;
+      break;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(2);
+  }
+  const result = await exited;
+  if (!killed) {
+    throw new Error(
+      `Child exited before service wait kill ${killNumber} (code ${result.code}, signal ${result.signal}). stdout: ${stdout().trim()} stderr: ${stderr().trim()}`
+    );
+  }
+  return killPoint;
+}
+
 async function runChildToCompletion(
   workdir: string,
   runId: string,
@@ -706,7 +773,10 @@ async function parentMain(seed: number): Promise<number> {
   const ordinals = pickKillOrdinals(seed);
   console.log(`seed: ${seed}`);
   console.log(`kill ordinals: ${ordinals.join(", ")}`);
-  const failureKill = await runChildUntilFailedStep(workdir, RUN_ID, "run", seed, 1);
+  writeOutage(workdir, { remaining: 1, target: "sonar.getIssue" });
+  const outageKill = await runChildUntilServiceWait(workdir, RUN_ID, "run", seed, 1);
+  console.log(`kill outage: ${outageKill}`);
+  const failureKill = await runChildUntilFailedStep(workdir, RUN_ID, "resume", seed, 1);
   console.log(`kill failure: ${failureKill}`);
   let mode: "run" | "resume" = "resume";
   for (let index = 0; index < ordinals.length; index += 1) {

@@ -31,7 +31,8 @@ export type LedgerKind =
   | "crew.stopped"
   | "item.merged"
   | "item.needs-you"
-  | "lesson.saved";
+  | "lesson.saved"
+  | "service.waiting";
 
 export interface ItemMessage {
   line: number;
@@ -268,6 +269,10 @@ export interface CoderResult {
   summary: string;
   changedFiles: string[];
   usage?: TokenUsage;
+  /** True when Tirion failed before doing any work because the model provider was unavailable. */
+  serviceProblem?: boolean;
+  service?: string;
+  reason?: string;
 }
 
 export interface CoderPort {

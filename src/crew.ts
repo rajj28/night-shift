@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   AgentWorkflowRunner,
@@ -26,7 +26,7 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { checkDiff } from "./guard.ts";
-import { createLessons } from "./lessons.ts";
+import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
@@ -91,6 +91,8 @@ export interface CrewOptions {
   gateTimeoutMs?: number;
   /** How often the gate polls check runs. */
   gatePollMs?: number;
+  /** How long the gate waits for the pull request head to reach the pushed sha. */
+  prHeadTimeoutMs?: number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -111,6 +113,7 @@ interface StepContext {
 
 interface ItemOutcome {
   status: "merged" | "needs-you" | "stopped";
+  stopReason?: string;
 }
 
 interface GateWaitResult {
@@ -118,12 +121,157 @@ interface GateWaitResult {
   findings: string[];
 }
 
+interface ServiceProblem {
+  service: string;
+  reason: string;
+}
+
+const SERVICE_HTTP_STATUSES = new Set([401, 402, 403, 429]);
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET"
+]);
+const NETWORK_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /fetch failed/i,
+  /network/i,
+  /socket hang up/i,
+  /connection (?:refused|reset|closed|timed out)/i,
+  /getaddrinfo/i,
+  /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNABORTED/i,
+  /timed? ?out/i,
+  /aborted/i,
+  /service unavailable/i,
+  /bad gateway/i,
+  /gateway timeout/i,
+  /too many requests/i,
+  /rate.?limit/i,
+  /could not resolve host/i,
+  /unable to access/i,
+  /remote end hung up/i,
+  /RPC failed/i,
+  /authentication failed/i,
+  /invalid username or password/i,
+  /permission denied \(publickey/i,
+  /TLS/i,
+  /certificate/i
+];
+const SERVICE_BACKOFF_BASE_MS = 30_000;
+const SERVICE_BACKOFF_MAX_MS = 10 * 60 * 1000;
+const PR_HEAD_TIMEOUT_MS = 5 * 60 * 1000;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function statusOf(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const record = error as { status?: unknown; statusCode?: unknown; cause?: unknown };
+  if (typeof record.status === "number") return record.status;
+  if (typeof record.statusCode === "number") return record.statusCode;
+  if (record.cause !== undefined) {
+    const nested = statusOf(record.cause);
+    if (nested !== undefined) return nested;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /\bHTTP\s+(\d{3})\b/i.exec(message);
+  return match === null ? undefined : Number(match[1]);
+}
+
+function isServiceStatus(status: number): boolean {
+  return SERVICE_HTTP_STATUSES.has(status) || status >= 500;
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const record = error as { code?: unknown; cause?: unknown };
+  if (typeof record.code === "string") return record.code;
+  if (record.cause !== undefined) return errorCodeOf(record.cause);
+  return undefined;
+}
+
+function isNetworkError(error: unknown): boolean {
+  if (error instanceof Error) {
+    if (error.name === "AbortError" || error.name === "TimeoutError") return true;
+  }
+  const code = errorCodeOf(error);
+  if (code !== undefined && NETWORK_ERROR_CODES.has(code)) return true;
+  const message = errorMessage(error);
+  return NETWORK_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
+}
+
+function classifyServiceError(error: unknown, fallbackService: string): ServiceProblem | null {
+  const status = statusOf(error);
+  if (status !== undefined) {
+    if (isServiceStatus(status)) {
+      return { service: fallbackService, reason: errorMessage(error) };
+    }
+    return null;
+  }
+  if (isNetworkError(error)) {
+    return { service: fallbackService, reason: errorMessage(error) };
+  }
+  return null;
+}
+
+function shortReason(text: string): string {
+  const clean = sanitizeLesson(text);
+  return clean.length > 200 ? clean.slice(0, 200) : clean;
+}
+
+function serviceResult(service: string, reason: string): StepResult {
+  return {
+    ok: false,
+    serviceProblem: true,
+    service,
+    reason: shortReason(reason)
+  };
+}
+
+function serviceForStep(step: StepName): string {
+  if (step === "investigate") return "sonar";
+  if (step === "code") return "tirion";
+  if (step === "push") return "git";
+  if (step === "pr" || step === "gate" || step === "merge") return "github";
+  return "workspace";
+}
+
+function isIssueGoneError(error: unknown): boolean {
+  if (statusOf(error) === 404) return true;
+  return /not found/i.test(errorMessage(error));
+}
+
+function serviceWaitDelayMs(
+  ledger: Ledger,
+  itemId: string,
+  attempt: number,
+  step: StepName
+): number {
+  const count = ledger
+    .read()
+    .filter(
+      (event) =>
+        event.kind === "service.waiting" &&
+        event.itemId === itemId &&
+        event.attempt === attempt &&
+        event.step === step
+    ).length;
+  const delay = SERVICE_BACKOFF_BASE_MS * 2 ** Math.min(count, 10);
+  return Math.min(delay, SERVICE_BACKOFF_MAX_MS);
 }
 
 function nowOf(deps: CrewDeps): () => Date {
@@ -778,6 +926,49 @@ async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResul
   }
 }
 
+interface PrHeadWaitResult {
+  ok: boolean;
+  serviceProblem?: boolean;
+  reason?: string;
+}
+
+async function waitForPrHead(
+  ctx: StepContext,
+  prNumber: number,
+  expectedSha: string
+): Promise<PrHeadWaitResult> {
+  const { deps, options } = ctx;
+  const timeoutMs = options.prHeadTimeoutMs ?? PR_HEAD_TIMEOUT_MS;
+  const pollMs = Math.max(
+    1,
+    options.gatePollMs ?? Math.min(10_000, Math.max(10, Math.floor(timeoutMs / 10)))
+  );
+  const startReal = Date.now();
+  const startInjected = ctx.now().getTime();
+  const gateNow = (): number =>
+    Math.max(ctx.now().getTime(), startInjected + (Date.now() - startReal));
+  let lastHead = "";
+  while (true) {
+    const pr = await deps.forge.getPullRequest(prNumber);
+    if (pr.merged) return { ok: true };
+    if (pr.state === "closed") {
+      return { ok: false, serviceProblem: false, reason: "pull request is closed" };
+    }
+    lastHead = pr.headSha;
+    if (pr.headSha === expectedSha) return { ok: true };
+    const elapsed = gateNow() - startInjected;
+    if (elapsed >= timeoutMs) {
+      return {
+        ok: false,
+        serviceProblem: true,
+        reason: `pull request head ${lastHead || "unknown"} did not reach ${expectedSha} within 5 minutes`
+      };
+    }
+    const remaining = timeoutMs - elapsed;
+    await (options.sleep ?? defaultSleep)(Math.min(pollMs, remaining));
+  }
+}
+
 export function createCrewTeam(): AgentWorkflow {
   const dispatcher = agent({
     id: "dispatcher",
@@ -895,8 +1086,9 @@ function handleWorkflowEvent(
     return;
   }
   if (event.kind === "workflow.step.finished") {
+    const content = extractToolContent(event.step?.output);
+    if (content.serviceProblem === true) return;
     if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
-      const content = extractToolContent(event.step?.output);
       const data: Record<string, unknown> = { ...content };
       if (typeof data.ok !== "boolean") data.ok = event.step?.status === "succeeded";
       ctx.deps.ledger.append({
@@ -976,13 +1168,17 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
         openKeys.push(key);
       }
     } catch (error) {
+      if (isIssueGoneError(error)) continue;
+      const problem = classifyServiceError(error, "sonar");
+      if (problem !== null) return serviceResult(problem.service, problem.reason);
       lastError = errorMessage(error);
     }
   }
   if (openKeys.length === 0) {
-    const reason =
-      lastError !== "" ? `issue no longer exists: ${lastError}` : "issue no longer exists";
-    return { ok: false, findings: [reason], reason };
+    if (lastError !== "") {
+      return { ok: false, findings: [lastError], reason: lastError };
+    }
+    return { ok: false, findings: ["issue no longer exists"], reason: "issue no longer exists" };
   }
   const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
   return { ok: true, issueKeys: openKeys, lessons };
@@ -990,7 +1186,14 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
 
 async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
   const { deps, item, attempt, findings } = ctx;
-  const workspace = await deps.workspace.prepare(item);
+  let workspace: Workspace;
+  try {
+    workspace = await deps.workspace.prepare(item);
+  } catch (error) {
+    const problem = classifyServiceError(error, "git");
+    if (problem !== null) return serviceResult(problem.service, problem.reason);
+    throw error;
+  }
   ctx.workspace = workspace;
   const previous = contentOf(input);
   const lessons = stringArrayField(previous, "lessons");
@@ -1001,6 +1204,9 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     attempt,
     ...(lessons.length > 0 ? { lessons } : {})
   });
+  if (result.serviceProblem === true) {
+    return serviceResult(result.service ?? "tirion", result.reason ?? result.summary);
+  }
   const data: StepResult = {
     ok: result.ok,
     summary: result.summary,
@@ -1091,6 +1297,7 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
       : `night-shift/${item.id}`;
+  const pushedSha = stringField(previous, "sha") ?? stringField(previous, "commitSha") ?? "";
   const base = deps.config.target.branch;
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
@@ -1101,7 +1308,7 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
       body: buildPrBody(item)
     });
   }
-  return {
+  const result: StepResult = {
     ok: true,
     prNumber: pr.number,
     prUrl: pr.url,
@@ -1111,6 +1318,8 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
     state: pr.state,
     merged: pr.merged
   };
+  if (pushedSha !== "") result.sha = pushedSha;
+  return result;
 }
 
 async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
@@ -1120,6 +1329,11 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
       : `night-shift/${item.id}`;
+  const expectedSha =
+    stringField(previous, "sha") ??
+    stringField(previous, "pushedSha") ??
+    stringField(previous, "commitSha") ??
+    "";
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
     const prNumber = typeof previous.prNumber === "number" ? previous.prNumber : undefined;
@@ -1135,7 +1349,7 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
       merged: true,
       prNumber: pr.number,
       prUrl: pr.url,
-      headSha: pr.headSha,
+      headSha: expectedSha !== "" ? expectedSha : pr.headSha,
       gateUrl
     };
   }
@@ -1145,24 +1359,43 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
       retryable: false,
       prNumber: pr.number,
       prUrl: pr.url,
-      headSha: pr.headSha,
+      headSha: expectedSha !== "" ? expectedSha : pr.headSha,
       gateUrl,
       findings: ["pull request is closed"],
       error: "pull request is closed"
     };
   }
-  const headSha = pr.headSha;
-  if (headSha.trim() === "") {
+  if (expectedSha === "") {
     return {
       ok: false,
       retryable: false,
       prNumber: pr.number,
       prUrl: pr.url,
       gateUrl,
-      findings: ["pull request has no head sha"],
-      error: "pull request has no head sha"
+      findings: ["missing pushed sha"],
+      error: "missing pushed sha"
     };
   }
+  if (pr.headSha !== expectedSha) {
+    const headWait = await waitForPrHead(ctx, pr.number, expectedSha);
+    if (!headWait.ok) {
+      if (headWait.serviceProblem === true) {
+        return serviceResult("github", headWait.reason ?? "pull request head did not update");
+      }
+      const reason = headWait.reason ?? "pull request head did not update";
+      return {
+        ok: false,
+        retryable: false,
+        prNumber: pr.number,
+        prUrl: pr.url,
+        headSha: expectedSha,
+        gateUrl,
+        findings: [reason],
+        error: reason
+      };
+    }
+  }
+  const headSha = expectedSha;
   const gate = await waitForGate(ctx, headSha);
   if (!gate.ok) {
     return {
@@ -1258,6 +1491,10 @@ function createStepTools(ctx: StepContext): {
           const result = await runStep(step, ctx, input);
           return result as unknown as JsonValue;
         } catch (error) {
+          const problem = classifyServiceError(error, serviceForStep(step));
+          if (problem !== null) {
+            return serviceResult(problem.service, problem.reason) as unknown as JsonValue;
+          }
           const message = errorMessage(error);
           return { ok: false, findings: [message], error: message } as unknown as JsonValue;
         }
@@ -1411,7 +1648,8 @@ function activateItem(deps: CrewDeps, item: Item): Item {
 
 type StepOutcome =
   | { kind: "done"; outcome: ItemOutcome }
-  | { kind: "retry"; item: Item };
+  | { kind: "retry"; item: Item }
+  | { kind: "service"; service: string; reason: string; step: StepName };
 
 async function handleStepOutcome(
   deps: CrewDeps,
@@ -1421,6 +1659,11 @@ async function handleStepOutcome(
   content: Record<string, unknown>,
   lessons: LessonsPort
 ): Promise<StepOutcome> {
+  if (content.serviceProblem === true) {
+    const service = stringField(content, "service") ?? "unknown";
+    const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
+    return { kind: "service", service, reason, step };
+  }
   if (content.ok === true) {
     if (step === "merge") {
       return { kind: "done", outcome: await markMerged(deps, runId, item, content, lessons) };
@@ -1475,7 +1718,9 @@ async function processItem(
   runId: string,
   item: Item,
   options: CrewOptions,
-  lessons: LessonsPort
+  lessons: LessonsPort,
+  nightEnd: number,
+  nightNow: () => number
 ): Promise<ItemOutcome> {
   const terminal = await reconcileTerminalItem(deps, item);
   if (terminal !== null) return terminal;
@@ -1525,6 +1770,32 @@ async function processItem(
       lessons
     );
     if (outcome.kind === "done") return outcome.outcome;
+    if (outcome.kind === "service") {
+      rmSync(checkpointFileFor(deps.config, runId, current.id, attempt), { force: true });
+      const waitMs = serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
+      deps.ledger.append({
+        ts: nowOf(deps)().toISOString(),
+        runId,
+        itemId: current.id,
+        attempt,
+        agent: STEP_AGENTS[outcome.step],
+        kind: "service.waiting",
+        step: outcome.step,
+        data: {
+          service: outcome.service,
+          reason: shortReason(outcome.reason),
+          waitMs
+        }
+      });
+      await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
+      if (stopFileExists(deps.config)) {
+        return { status: "stopped", stopReason: "STOP file found" };
+      }
+      if (nightNow() >= nightEnd) {
+        return { status: "stopped", stopReason: "night ended" };
+      }
+      continue;
+    }
     current = outcome.item;
   }
 }
@@ -1569,10 +1840,12 @@ async function runLoop(
       await sleepWithStop(waitMs, deps, nightEnd, options, nightNow);
       continue;
     }
-    const outcome = await processItem(deps, runId, item, options, lessons);
+    const outcome = await processItem(deps, runId, item, options, lessons, nightEnd, nightNow);
     if (outcome.status === "stopped") {
-      stopped = true;
-      stopReason = "STOP file found";
+      if (outcome.stopReason !== "night ended") {
+        stopped = true;
+        stopReason = outcome.stopReason ?? "STOP file found";
+      }
       break;
     }
   }

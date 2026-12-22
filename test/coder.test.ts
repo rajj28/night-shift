@@ -14,7 +14,9 @@ const envNames = [
   "STUB_TIRION_TOUCH",
   "STUB_TIRION_EXIT",
   "STUB_TIRION_SLEEP",
-  "STUB_TIRION_NO_RESULT"
+  "STUB_TIRION_NO_RESULT",
+  "STUB_TIRION_ERROR",
+  "STUB_TIRION_NO_USAGE"
 ] as const;
 const savedEnv = new Map<string, string | undefined>();
 
@@ -58,15 +60,19 @@ function arg(name) {
 const resultFile = arg("--result-file");
 const dir = arg("-C");
 const mode = process.env.STUB_TIRION_MODE || "completed";
+if (dir && process.env.STUB_TIRION_TOUCH) {
+  fs.writeFileSync(path.join(dir, process.env.STUB_TIRION_TOUCH), "changed\\n");
+}
 if (process.env.STUB_TIRION_SLEEP) {
   setTimeout(() => {}, Number(process.env.STUB_TIRION_SLEEP));
 } else {
-  if (dir && process.env.STUB_TIRION_TOUCH) {
-    fs.writeFileSync(path.join(dir, process.env.STUB_TIRION_TOUCH), "changed\\n");
-  }
   if (resultFile && !process.env.STUB_TIRION_NO_RESULT) {
+    const error = process.env.STUB_TIRION_ERROR || "boom";
+    const usage = process.env.STUB_TIRION_NO_USAGE
+      ? undefined
+      : { turn: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 10 } };
     const result = mode === "failed"
-      ? { outcome: { status: "failed" }, final_text: "", error: "boom", usage: { turn: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 10 } } }
+      ? { outcome: { status: "failed" }, final_text: "", error, ...(usage ? { usage } : {}) }
       : { outcome: { status: "completed" }, final_text: "fixed it", error: null, usage: { turn: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 100 } } };
     fs.mkdirSync(path.dirname(resultFile), { recursive: true });
     fs.writeFileSync(resultFile, JSON.stringify(result));
@@ -406,5 +412,65 @@ describe("createTirionCoder", () => {
 
     expect(result.ok).toBe(false);
     expect(result.summary).toBe("Tirion timed out");
+    expect(result.serviceProblem).toBe(true);
+  });
+
+  it("marks a provider failure before any work as a service problem and reruns on the next call", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_ERROR = "HTTP 401 Unauthorized: invalid api key";
+    process.env.STUB_TIRION_NO_USAGE = "1";
+    const config = makeConfig(root);
+    const item = makeItem();
+    const coder = createTirionCoder(config);
+
+    const first = await coder.fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(first.ok).toBe(false);
+    expect(first.serviceProblem).toBe(true);
+    expect(first.service).toBe("tirion");
+    expect(first.reason).toContain("401");
+    expect(existsSync(join(root, "state", "coder", item.id, "try-1", "result.json"))).toBe(false);
+
+    process.env.STUB_TIRION_MODE = "completed";
+    delete process.env.STUB_TIRION_ERROR;
+    delete process.env.STUB_TIRION_NO_USAGE;
+    const second = await coder.fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(second.ok).toBe(true);
+    const entries = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(entries).toHaveLength(2);
+  });
+
+  it("treats a Tirion timeout after doing work as a bad fix, not a service problem", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_SLEEP = "5000";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    const config = makeConfig(root);
+    config.limits.itemTimeoutMs = 100;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toBe("Tirion timed out");
+    expect(result.serviceProblem).toBeUndefined();
   });
 });

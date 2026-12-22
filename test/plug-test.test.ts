@@ -9,6 +9,8 @@ describe("plug-test", () => {
       timeout: 60_000
     });
     expect(output).toContain("seed: 1");
+    expect(output).toContain("kill outage:");
+    expect(output).toContain("service=sonar");
     expect(output).toContain("kill failure:");
     expect(output).toContain("kill 1:");
     expect(output).toContain("kill 2:");

@@ -44,6 +44,12 @@ interface SonarCounts {
   after: number | null;
 }
 
+interface ServiceWait {
+  service: string;
+  count: number;
+  totalMs: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -229,6 +235,24 @@ function sumUsage(events: LedgerEvent[]): UsageTotals | null {
   return { inputTokens, cachedInputTokens, outputTokens, costInr: allCostsRecorded ? costInr : null };
 }
 
+function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
+  const waits = new Map<string, ServiceWait>();
+  for (const event of events) {
+    if (event.kind !== "service.waiting") continue;
+    const data = eventData(event);
+    const service = firstString(data, ["service"]) ?? "unknown";
+    const waitMs = firstNumber(data, ["waitMs", "delayMs"]) ?? 0;
+    const existing = waits.get(service);
+    if (existing === undefined) {
+      waits.set(service, { service, count: 1, totalMs: Math.max(0, waitMs) });
+    } else {
+      existing.count += 1;
+      existing.totalMs += Math.max(0, waitMs);
+    }
+  }
+  return [...waits.values()].sort((a, b) => a.service.localeCompare(b.service));
+}
+
 function extractSonar(events: LedgerEvent[]): SonarCounts {
   let before: number | null = null;
   let after: number | null = null;
@@ -314,6 +338,17 @@ function renderLessons(lessons: string[]): string {
   return lessons.map((lesson) => `- ${lesson}`).join("\n");
 }
 
+function renderServiceWaits(waits: ServiceWait[]): string {
+  if (waits.length === 0) return "None recorded.";
+  return waits
+    .map((wait) => {
+      const label = wait.count === 1 ? "wait" : "waits";
+      const minutes = (wait.totalMs / 60_000).toFixed(2);
+      return `- ${wait.service}: ${wait.count} ${label}, ${minutes} min`;
+    })
+    .join("\n");
+}
+
 function renderRepeated(repeated: RepeatedWork[] | null): string {
   if (repeated === null) return NOT_RECORDED;
   if (repeated.length === 0) return "None recorded.";
@@ -334,6 +369,7 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
   const merged = extractMerged(events);
   const needsYou = extractNeedsYou(events, runId);
   const failures = extractFailures(events);
+  const serviceWaits = extractServiceWaits(events);
   const lessons = extractLessons(events);
   const repeated = extractRepeated(events);
   const crashes = countCrashes(events);
@@ -363,6 +399,9 @@ function buildMorningReport(runDir: string, events: LedgerEvent[]): string {
     "",
     "## What went wrong",
     renderFailures(failures),
+    "",
+    "## Service waits",
+    renderServiceWaits(serviceWaits),
     "",
     "## Lessons learned tonight",
     renderLessons(lessons),

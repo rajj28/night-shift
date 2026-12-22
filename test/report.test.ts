@@ -135,6 +135,7 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("## Hours unattended\n- not recorded");
     expect(markdown).toContain("## Crashes survived\n- not recorded");
     expect(markdown).toContain("## Work repeated\nnot recorded");
+    expect(markdown).toContain("## Service waits\nNone recorded.");
     expect(markdown).toContain("## Lessons learned tonight\nNone recorded.");
     expect(markdown).not.toMatch(/merged 0|needs you 0|crashes survived 0|before 0|after 0|Input tokens: 0|Cost: 0\.00|- 0\.00 h/);
   });
@@ -214,6 +215,47 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("- `item-1` attempt 1 step `test`: npm test exited 1");
     expect(markdown).toContain("- `item-2` attempt 2 step `gate`: check timed out; missing check run");
     expect(markdown).toContain("- `run` attempt not recorded step `crew.stopped`: STOP file found");
+  });
+
+  it("lists service waits by service with count and total minutes", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started" }),
+      event({
+        ts: "2026-01-01T22:01:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "investigate",
+        agent: "investigator",
+        kind: "service.waiting",
+        data: { service: "sonar", reason: "HTTP 503", waitMs: 30000 }
+      }),
+      event({
+        ts: "2026-01-01T22:02:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "investigate",
+        agent: "investigator",
+        kind: "service.waiting",
+        data: { service: "sonar", reason: "HTTP 503", waitMs: 60000 }
+      }),
+      event({
+        ts: "2026-01-01T22:03:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "gate",
+        agent: "gatekeeper",
+        kind: "service.waiting",
+        data: { service: "github", reason: "HTTP 429", waitMs: 120000 }
+      }),
+      event({ ts: "2026-01-01T22:04:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain(
+      "## Service waits\n- github: 1 wait, 2.00 min\n- sonar: 2 waits, 1.50 min"
+    );
   });
 
   it("sums tokens but reports cost as not recorded when any usage lacks a cost", () => {

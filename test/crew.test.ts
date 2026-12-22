@@ -99,6 +99,7 @@ class FakeSonar implements SonarPort {
   listCalls = 0;
   getIssueCalls: string[] = [];
   onList?: () => void;
+  getIssueError?: (key: string) => unknown;
 
   constructor(issues: SonarIssue[]) {
     this.issues = issues;
@@ -112,6 +113,8 @@ class FakeSonar implements SonarPort {
 
   async getIssue(key: string): Promise<SonarIssue> {
     this.getIssueCalls.push(key);
+    const error = this.getIssueError?.(key);
+    if (error !== undefined) throw error;
     const issue = this.issues.find((entry) => entry.key === key);
     if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
     return { ...issue };
@@ -129,6 +132,10 @@ class FakeForge implements ForgePort {
   prs: PullRequest[] = [];
   createCalls: CreatePullRequestInput[] = [];
   mergeCalls: { number: number; sha: string }[] = [];
+  listCheckRunsCalls: string[] = [];
+  getPullRequestCalls = 0;
+  createHeadSha?: string;
+  headShaForGet?: (pr: PullRequest, call: number) => string | undefined;
   checkStatus: CheckRun["status"] = "completed";
   checkConclusion: string | null = "success";
   shared: Shared;
@@ -156,7 +163,7 @@ class FakeForge implements ForgePort {
       url: `https://github.com/rajj28/express/pull/${number}`,
       branch: input.branch,
       baseBranch: input.base,
-      headSha: this.shared.headSha,
+      headSha: this.createHeadSha ?? this.shared.headSha,
       state: "open",
       merged: false
     };
@@ -165,12 +172,16 @@ class FakeForge implements ForgePort {
   }
 
   async getPullRequest(number: number): Promise<PullRequest> {
+    this.getPullRequestCalls += 1;
     const pr = this.prs.find((entry) => entry.number === number);
     if (pr === undefined) throw new Error(`Pull request not found: ${number}`);
+    const nextSha = this.headShaForGet?.(pr, this.getPullRequestCalls);
+    if (nextSha !== undefined) pr.headSha = nextSha;
     return { ...pr };
   }
 
   async listCheckRuns(sha: string): Promise<CheckRun[]> {
+    this.listCheckRunsCalls.push(sha);
     return [
       {
         id: 1,
@@ -258,10 +269,13 @@ class FakeCoder implements CoderPort {
     usage: { inputTokens: 10, cachedInputTokens: 1, outputTokens: 2, costInr: 0.01 }
   };
   onFix?: (request: CoderRequest) => void;
+  resultFor?: (request: CoderRequest) => CoderResult | undefined;
 
   async fix(request: CoderRequest): Promise<CoderResult> {
     this.calls.push(request);
     this.onFix?.(request);
+    const custom = this.resultFor?.(request);
+    if (custom !== undefined) return custom;
     return {
       ...this.result,
       changedFiles:
@@ -561,6 +575,7 @@ describe("createCrew", () => {
     expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
     expect(h.forge.mergeCalls).toHaveLength(0);
     expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
   });
 
   it("treats a timed out gate check as not green", async () => {
@@ -767,6 +782,205 @@ describe("createCrew", () => {
     expect(Array.isArray(commands)).toBe(true);
     const first = Array.isArray(commands) ? (commands[0] as Record<string, unknown>) : {};
     expect(first.receiptStatus).toBe("passed");
+  });
+
+  it("waits and retries the same step on a Sonar outage without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    h.sonar.getIssueError = () => {
+      failures += 1;
+      if (failures <= 2) {
+        return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+      }
+      return undefined;
+    };
+    const delays: number[] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      delays.push(ms);
+      await h.sleep(ms);
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const events = h.ledger.read();
+    const waits = events.filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(2);
+    expect(waits.map((event) => event.data?.service)).toEqual(["sonar", "sonar"]);
+    expect(waits.map((event) => event.data?.waitMs)).toEqual([30000, 60000]);
+    expect(waits.every((event) => typeof event.data?.reason === "string" && event.data.reason !== "")).toBe(true);
+    expect(events.filter((event) => event.kind === "step.finished" && event.step === "investigate")).toHaveLength(1);
+    expect(delays.filter((ms) => ms >= 1000).reduce((total, ms) => total + ms, 0)).toBe(90000);
+  });
+
+  it("treats a 404 Sonar issue as gone, not a service problem", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 404 for Sonar issue"), { status: 404 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(0);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("never logs tokens in a service.waiting event", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failed = false;
+    h.sonar.getIssueError = () => {
+      if (failed) return undefined;
+      failed = true;
+      return Object.assign(
+        new Error("HTTP 503 Authorization: Bearer ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        { status: 503 }
+      );
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const wait = h.ledger.read().find((event) => event.kind === "service.waiting");
+    expect(wait).toBeDefined();
+    const reason = String(wait?.data?.reason ?? "");
+    expect(reason).not.toContain("ghp_");
+    expect(reason).toContain("[redacted]");
+  });
+
+  it("waits and retries a step when a GitHub call throws a service error", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failures = 0;
+    const originalFind = h.forge.findPullRequest.bind(h.forge);
+    h.forge.findPullRequest = async (branch: string) => {
+      failures += 1;
+      if (failures === 1) {
+        throw Object.assign(new Error("HTTP 429 rate limited"), { status: 429 });
+      }
+      return originalFind(branch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("github");
+    expect(waits[0]?.step).toBe("pr");
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "pr")).toHaveLength(1);
+  });
+
+  it("waits and retries code when Tirion fails before doing any work", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.coder.resultFor = () => {
+      if (h.coder.calls.length === 1) {
+        return {
+          ok: false,
+          summary: "HTTP 401 Unauthorized",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 401 Unauthorized"
+        };
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("tirion");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "code")).toHaveLength(1);
+  });
+
+  it("stops waiting on STOP and resumes the same step without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let failed = false;
+    h.sonar.getIssueError = () => {
+      if (failed) return undefined;
+      failed = true;
+      return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    };
+    let stopWritten = false;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (!stopWritten) {
+        stopWritten = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+    const crew = createCrew(h.deps, { ...crewOptions(h, 1), sleep });
+    const first = await crew.run(h.runId);
+
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await crew.resume(h.runId);
+    expect(resumed.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "investigate")).toHaveLength(1);
+  });
+
+  it("stops waiting at the end of the night without burning a try", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], nightHours: 0.0001 });
+    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.stopped).toBe(false);
+    expect(result.merged).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
+  });
+
+  it("carries the pushed sha through pr to gate and waits for the PR head to match", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.createHeadSha = "old-sha";
+    h.forge.headShaForGet = (_pr, call) => (call === 1 ? "old-sha" : h.shared.headSha);
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.getPullRequestCalls).toBeGreaterThanOrEqual(2);
+    expect(h.forge.listCheckRunsCalls).toEqual(["sha-javascript-s7773-src-lib-a-js"]);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
+  });
+
+  it("gives up as a service problem when the PR head never reaches the pushed sha", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.forge.createHeadSha = "old-sha";
+    h.forge.headShaForGet = (_pr, call) => (call <= 6 ? "old-sha" : h.shared.headSha);
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      gatePollMs: 60_000,
+      prHeadTimeoutMs: 300_000
+    });
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("github");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+    expect(h.forge.mergeCalls).toEqual([
+      { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
+    ]);
   });
 
   it("logs a lessons store failure and carries on", async () => {
