@@ -1309,16 +1309,27 @@ describe("createCrew", () => {
   });
 
   it("stops waiting at the end of the night without burning a try", async () => {
-    const h = setupHarness({ issues: [defaultIssues()[0]!], nightHours: 0.0001 });
-    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
-    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let firstAttemptStarted = false;
+    h.sonar.getIssueError = () => {
+      firstAttemptStarted = true;
+      return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    };
+    const nightEnd = new Date(h.now().getTime() + 3_600_000);
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      nightEnd,
+      sleep: async (ms) => {
+        await h.sleep(firstAttemptStarted ? 3_600_001 : ms);
+      }
+    });
     const result = await crew.run(h.runId);
 
     expect(result.stopped).toBe(false);
     expect(result.merged).toEqual([]);
     expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
     expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
-  });
+  }, 6000);
 
   it("carries the pushed sha through pr to gate and waits for the PR head to match", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });
