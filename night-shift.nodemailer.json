@@ -83,6 +83,7 @@
     "stateDir": "state/nodemailer",
     "runsDir": "runs",
     "worktreesDir": ".worktrees",
-    "targetDir": "../nodemailer-fork"
+    "targetDir": "../nodemailer-fork",
+    "linkNodeModules": true
   }
 }

@@ -17,6 +17,12 @@ import type {
   TirionProfile
 } from "./types.ts";
 
+declare module "./types.ts" {
+  interface PathsConfig {
+    linkNodeModules?: boolean;
+  }
+}
+
 export interface ConfigValidators {
   fail: (message: string) => never;
   isRecord: (value: unknown) => value is Record<string, unknown>;
@@ -259,11 +265,15 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
 
 function parsePaths(value: unknown): PathsConfig {
   const raw = requireRecord(value, "paths");
+  if (raw.linkNodeModules !== undefined && typeof raw.linkNodeModules !== "boolean") {
+    fail("paths.linkNodeModules must be a boolean");
+  }
   return {
     stateDir: requireString(raw.stateDir, "paths.stateDir"),
     runsDir: requireString(raw.runsDir, "paths.runsDir"),
     worktreesDir: requireString(raw.worktreesDir, "paths.worktreesDir"),
-    targetDir: requireString(raw.targetDir, "paths.targetDir")
+    targetDir: requireString(raw.targetDir, "paths.targetDir"),
+    linkNodeModules: raw.linkNodeModules === true
   };
 }
 

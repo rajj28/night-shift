@@ -5,9 +5,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
-  statSync
+  statSync,
+  symlinkSync,
+  unlinkSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -219,6 +222,47 @@ function safeJoin(root: string, relativePath: string): string {
   return target;
 }
 
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function targetNodeModulesFor(config: Config, repoRoot: string): string | null {
+  return config.paths.linkNodeModules === true ? join(repoRoot, "node_modules") : null;
+}
+
+function removeNodeModulesLink(workspacePath: string, targetNodeModules: string): void {
+  const linkPath = join(workspacePath, "node_modules");
+  try {
+    if (!lstatSync(linkPath).isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  let linkTarget: string;
+  try {
+    linkTarget = readlinkSync(linkPath);
+  } catch {
+    return;
+  }
+  if (resolve(workspacePath, linkTarget) !== resolve(targetNodeModules)) return;
+  unlinkSync(linkPath);
+}
+
+function linkNodeModules(workspacePath: string, targetNodeModules: string): void {
+  if (!isDirectory(targetNodeModules)) return;
+  const linkPath = join(workspacePath, "node_modules");
+  try {
+    lstatSync(linkPath);
+    return;
+  } catch {
+    // The working copy has no node_modules entry yet.
+  }
+  symlinkSync(resolve(targetNodeModules), linkPath, "dir");
+}
+
 function authEnv(): NodeJS.ProcessEnv {
   const env = childEnv();
   const tokenFile = process.env.GITHUB_TOKEN_FILE;
@@ -323,7 +367,13 @@ function wtArgs(wt: OurWorktree, args: string[]): string[] {
   return [`--git-dir=${wt.gitDir}`, `--work-tree=${wt.path}`, ...args];
 }
 
-async function snapshot(wt: OurWorktree, base: string, clean: boolean): Promise<string> {
+async function snapshot(
+  wt: OurWorktree,
+  base: string,
+  clean: boolean,
+  targetNodeModules: string | null
+): Promise<string> {
+  if (targetNodeModules !== null) removeNodeModulesLink(wt.path, targetNodeModules);
   const tempDir = mkdtempSync(join(tmpdir(), "night-shift-index-"));
   const env = childEnv();
   env.GIT_INDEX_FILE = join(tempDir, "index");
@@ -400,6 +450,8 @@ async function prepare(
   const existingPin = pins.get(item.id);
   if (isCompleteWorktree(workspace.path)) {
     await clearStaleGitLocks(workspace.path);
+    const targetNodeModules = targetNodeModulesFor(config, repoRoot);
+    if (targetNodeModules !== null) removeNodeModulesLink(workspace.path, targetNodeModules);
     await ensurePinForExisting(pins, repoRoot, item, workspace, baseRef, existingPin);
     return workspace;
   }
@@ -426,7 +478,7 @@ async function diff(
   const workspace = workspaceFor(config, repoRoot, item);
   const pin = await requirePin(pins, repoRoot, item, workspace);
   const wt = await assertOurWorktree(repoRoot, workspace.path);
-  const tree = await snapshot(wt, pin.base, true);
+  const tree = await snapshot(wt, pin.base, true, targetNodeModulesFor(config, repoRoot));
   pin.approved = tree;
   pins.save(item.id, pin);
   return git(wt.path, wtArgs(wt, [
@@ -520,6 +572,7 @@ function createWorktreeProvider(options: WorktreeProviderOptions) {
 
 async function runInWorkspace(
   config: Config,
+  repoRoot: string,
   item: Item,
   workspacePath: string,
   command: string,
@@ -538,26 +591,32 @@ async function runInWorkspace(
       captured = result;
     }
   });
-  const harness = await defineHarness({
-    name: "night-shift",
-    rootDir: governedRootFor(config),
-    sandbox: provider
-  }).start();
+  const targetNodeModules = targetNodeModulesFor(config, repoRoot);
+  if (targetNodeModules !== null) linkNodeModules(workspacePath, targetNodeModules);
   try {
-    const result = await harness.runGovernedCommand({
-      command: program,
-      args,
-      label: `night-shift ${item.id}`
-    });
-    const commandResult = captured ?? {
-      exitCode: 1,
-      stdout: "",
-      stderr: "governed command produced no result",
-      timedOut: false
-    };
-    return { ...commandResult, receiptStatus: result.receipt.status };
+    const harness = await defineHarness({
+      name: "night-shift",
+      rootDir: governedRootFor(config),
+      sandbox: provider
+    }).start();
+    try {
+      const result = await harness.runGovernedCommand({
+        command: program,
+        args,
+        label: `night-shift ${item.id}`
+      });
+      const commandResult = captured ?? {
+        exitCode: 1,
+        stdout: "",
+        stderr: "governed command produced no result",
+        timedOut: false
+      };
+      return { ...commandResult, receiptStatus: result.receipt.status };
+    } finally {
+      await harness.stop();
+    }
   } finally {
-    await harness.stop();
+    if (targetNodeModules !== null) removeNodeModulesLink(workspacePath, targetNodeModules);
   }
 }
 
@@ -569,7 +628,7 @@ async function run(
   timeoutMs: number
 ): Promise<CommandResult> {
   const workspace = workspaceFor(config, repoRoot, item);
-  return runInWorkspace(config, item, workspace.path, command, timeoutMs);
+  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs);
 }
 
 async function runProof(
@@ -580,7 +639,7 @@ async function runProof(
   timeoutMs: number
 ): Promise<CommandResult> {
   const workspace = proofWorkspaceFor(config, repoRoot, item);
-  return runInWorkspace(config, item, workspace.path, command, timeoutMs);
+  return runInWorkspace(config, repoRoot, item, workspace.path, command, timeoutMs);
 }
 
 async function commit(
@@ -597,7 +656,7 @@ async function commit(
   }
   const wt = await assertOurWorktree(repoRoot, workspace.path);
   await clearStaleGitLocks(workspace.path);
-  const tree = await snapshot(wt, pin.base, false);
+  const tree = await snapshot(wt, pin.base, false, targetNodeModulesFor(config, repoRoot));
   if (tree !== pin.approved) {
     const names = (
       await git(wt.path, wtArgs(wt, ["diff", "--name-only", "-z", pin.approved, tree]))

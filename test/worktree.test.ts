@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -588,6 +588,135 @@ describe("createWorkspace", () => {
     await workspace.diff(item);
     expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
     expect(readFileSync(join(outside, "y"), "utf8")).toBe("keep\n");
+  });
+
+  it("links target node_modules while a command runs and removes it afterwards", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "module.exports = 42;\n");
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    const result = await workspace.run(
+      item,
+      'node -e "const fs=require(\'fs\');console.log(fs.lstatSync(\'node_modules\').isSymbolicLink(),fs.readFileSync(\'node_modules/x/index.js\',\'utf8\').trim())"',
+      5000
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("true module.exports = 42;");
+    expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
+    expect(readFileSync(join(repo, "node_modules", "x", "index.js"), "utf8")).toBe(
+      "module.exports = 42;\n"
+    );
+  });
+
+  it("removes the node_modules link after a failing command", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "module.exports = 42;\n");
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    const result = await workspace.run(
+      item,
+      'node -e "require(\'fs\').accessSync(\'node_modules/x/index.js\');process.exit(3)"',
+      5000
+    );
+    expect(result.exitCode).toBe(3);
+    expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
+    expect(readFileSync(join(repo, "node_modules", "x", "index.js"), "utf8")).toBe(
+      "module.exports = 42;\n"
+    );
+  });
+
+  it("removes a leftover node_modules link before committing and keeps it out of the commit", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "module.exports = 42;\n");
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.diff(item);
+    symlinkSync(join(repo, "node_modules"), join(ws.path, "node_modules"));
+
+    const commit = await workspace.commit(item, "Fix");
+    expect(commit.committed).toBe(true);
+    expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
+    const files = gitSync(ws.path, ["ls-tree", "-r", "--name-only", commit.sha]);
+    expect(files).not.toContain("node_modules");
+    expect(files).toContain("file.txt");
+    expect(readFileSync(join(repo, "node_modules", "x", "index.js"), "utf8")).toBe(
+      "module.exports = 42;\n"
+    );
+  });
+
+  it("removes a leftover node_modules link when reusing a worktree", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "module.exports = 42;\n");
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const first = await workspace.prepare(item);
+    symlinkSync(join(repo, "node_modules"), join(first.path, "node_modules"));
+
+    const second = await workspace.prepare(item);
+    expect(existsSync(join(second.path, "node_modules"))).toBe(false);
+    expect(readFileSync(join(repo, "node_modules", "x", "index.js"), "utf8")).toBe(
+      "module.exports = 42;\n"
+    );
+  });
+
+  it("leaves a real node_modules directory in the worktree alone", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "target\n");
+    const config = makeConfig(root);
+    config.paths.linkNodeModules = true;
+    const workspace = createWorkspace(config, { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    mkdirSync(join(ws.path, "node_modules", "local"), { recursive: true });
+    writeFileSync(join(ws.path, "node_modules", "local", "index.js"), "local\n");
+
+    const result = await workspace.run(
+      item,
+      'node -e "console.log(require(\'fs\').readFileSync(\'node_modules/local/index.js\',\'utf8\').trim())"',
+      5000
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("local");
+    expect(lstatSync(join(ws.path, "node_modules")).isDirectory()).toBe(true);
+    expect(lstatSync(join(ws.path, "node_modules")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(ws.path, "node_modules", "local", "index.js"), "utf8")).toBe("local\n");
+  });
+
+  it("does not link node_modules when the option is off", async () => {
+    const { root, repo } = setupRepo();
+    mkdirSync(join(repo, "node_modules", "x"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "x", "index.js"), "target\n");
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    const result = await workspace.run(
+      item,
+      'node -e "console.log(require(\'fs\').existsSync(\'node_modules\'))"',
+      5000
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("false");
+    expect(existsSync(join(ws.path, "node_modules"))).toBe(false);
   });
 
   it("refuses commit without diff and stacks a second commit on the first", async () => {

@@ -99,6 +99,19 @@ describe("loadConfig", () => {
     });
   });
 
+  it("defaults paths.linkNodeModules to false and accepts a boolean", () => {
+    const dir = tempDir();
+    expect(loadConfig(writeConfig(dir, validConfig())).paths.linkNodeModules).toBe(false);
+
+    const enabled = validConfig();
+    (enabled.paths as Record<string, unknown>).linkNodeModules = true;
+    expect(loadConfig(writeConfig(dir, enabled)).paths.linkNodeModules).toBe(true);
+
+    const bad = validConfig();
+    (bad.paths as Record<string, unknown>).linkNodeModules = "yes";
+    expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/paths\.linkNodeModules/);
+  });
+
   it("defaults sonar.sources and sonar.exclusions and accepts custom values", () => {
     const dir = tempDir();
     const defaults = loadConfig(writeConfig(dir, validConfig()));
@@ -205,6 +218,8 @@ describe("loadConfig", () => {
     expect(nodemailer.rules.allow.some((rule) => rule.startsWith("javascript:"))).toBe(false);
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
+    expect(nodemailer.paths.linkNodeModules).toBe(true);
+    expect(knex.paths.linkNodeModules).toBe(false);
   });
 
   it("defaults sonar.scan to automatic and rejects unknown modes", () => {
