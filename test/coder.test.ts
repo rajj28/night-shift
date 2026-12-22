@@ -1,0 +1,315 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createTirionCoder } from "../src/coder.ts";
+import type { Config, Item, Workspace } from "../src/types.ts";
+
+const dirs: string[] = [];
+const envNames = [
+  "PATH",
+  "STUB_TIRION_LOG",
+  "STUB_TIRION_MODE",
+  "STUB_TIRION_TOUCH",
+  "STUB_TIRION_EXIT",
+  "STUB_TIRION_SLEEP",
+  "STUB_TIRION_NO_RESULT"
+] as const;
+const savedEnv = new Map<string, string | undefined>();
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-coder-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function setupWorkspace(): { root: string; repo: string } {
+  const root = tempDir();
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  gitSync(repo, ["init", "-b", "master"]);
+  gitSync(repo, ["config", "user.name", "Test"]);
+  gitSync(repo, ["config", "user.email", "test@example.com"]);
+  writeFileSync(join(repo, "file.js"), "const x = 1;\n");
+  gitSync(repo, ["add", "."]);
+  gitSync(repo, ["commit", "-m", "initial"]);
+  return { root, repo };
+}
+
+function installStub(root: string): { binDir: string; logFile: string } {
+  const binDir = join(root, "bin");
+  mkdirSync(binDir);
+  const logFile = join(root, "tirion.log");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const log = process.env.STUB_TIRION_LOG;
+if (log) fs.appendFileSync(log, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+function arg(name) {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+const resultFile = arg("--result-file");
+const dir = arg("-C");
+const mode = process.env.STUB_TIRION_MODE || "completed";
+if (process.env.STUB_TIRION_SLEEP) {
+  setTimeout(() => {}, Number(process.env.STUB_TIRION_SLEEP));
+} else {
+  if (dir && process.env.STUB_TIRION_TOUCH) {
+    fs.writeFileSync(path.join(dir, process.env.STUB_TIRION_TOUCH), "changed\\n");
+  }
+  if (resultFile && !process.env.STUB_TIRION_NO_RESULT) {
+    const result = mode === "failed"
+      ? { outcome: { status: "failed" }, final_text: "", error: "boom", usage: { turn: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 10 } } }
+      : { outcome: { status: "completed" }, final_text: "fixed it", error: null, usage: { turn: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 100 } } };
+    fs.mkdirSync(path.dirname(resultFile), { recursive: true });
+    fs.writeFileSync(resultFile, JSON.stringify(result));
+  }
+  if (process.env.STUB_TIRION_EXIT) process.exit(Number(process.env.STUB_TIRION_EXIT));
+}
+`;
+  const stubPath = join(binDir, "tirion");
+  writeFileSync(stubPath, script);
+  chmodSync(stubPath, 0o755);
+  return { binDir, logFile };
+}
+
+function makeConfig(root: string): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: { allow: [] },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+        }
+      }
+    },
+    paths: {
+      stateDir: join(root, "state"),
+      runsDir: join(root, "runs"),
+      worktreesDir: join(root, "worktrees")
+    }
+  };
+}
+
+function makeItem(id = "rule-file"): Item {
+  return {
+    id,
+    rule: "javascript:S1481",
+    file: "file.js",
+    issueKeys: ["key-1"],
+    messages: [{ line: 1, message: "Remove unused variable" }],
+    status: "queued",
+    attempts: 0
+  };
+}
+
+function makeWorkspace(item: Item, repo: string): Workspace {
+  return {
+    itemId: item.id,
+    branch: `night-shift/${item.id}`,
+    path: repo,
+    baseBranch: "master"
+  };
+}
+
+function useStub(root: string): { binDir: string; logFile: string } {
+  const stub = installStub(root);
+  process.env.PATH = `${stub.binDir}:${savedEnv.get("PATH") ?? ""}`;
+  process.env.STUB_TIRION_LOG = stub.logFile;
+  return stub;
+}
+
+beforeEach(() => {
+  for (const name of envNames) savedEnv.set(name, process.env[name]);
+});
+
+afterEach(() => {
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  savedEnv.clear();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("createTirionCoder", () => {
+  it("writes task.md, runs tirion headless, and parses the result", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    const config = makeConfig(root);
+    const coder = createTirionCoder(config);
+    const item = makeItem();
+
+    const result = await coder.fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: ["guard: too many changed lines"],
+      attempt: 2
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.summary).toBe("fixed it");
+    expect(result.changedFiles).toEqual(["file.js"]);
+    expect(result.usage).toEqual({
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 100,
+      costInr: 0.01675
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-2", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("javascript:S1481");
+    expect(task).toContain("Line 1: Remove unused variable");
+    expect(task).toContain("guard: too many changed lines");
+    expect(task).toContain("Edit only this file");
+    expect(task).toContain("Keep behaviour the same");
+    expect(task).toContain("Do not touch tests or config");
+
+    const entries = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[]; cwd: string });
+    expect(entries).toHaveLength(1);
+    const args = entries[0]?.args ?? [];
+    expect(args[args.indexOf("--mode") + 1]).toBe("build");
+    expect(args[args.indexOf("--prompt") + 1]).toBe(`@${taskPath}`);
+    expect(args[args.indexOf("-C") + 1]).toBe(repo);
+    expect(args[args.indexOf("--prompt-permission-mode") + 1]).toBe("auto-approve-ask");
+    expect(args).toContain("--no-subagents");
+    expect(args[args.indexOf("--timeout") + 1]).toBe("5");
+    expect(args[args.indexOf("--session-id") + 1]).toBe("item-rule-file-try-2");
+    expect(args[args.indexOf("--format") + 1]).toBe("result-json");
+    expect(args[args.indexOf("--result-file") + 1]).toBe(
+      join(root, "state", "coder", item.id, "try-2", "result.json")
+    );
+    expect(args.some((arg) => arg.startsWith("--model") || arg.startsWith("--profile"))).toBe(false);
+  });
+
+  it("returns an existing finished result without running tirion again", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    const config = makeConfig(root);
+    const item = makeItem();
+    const dir = join(root, "state", "coder", item.id, "try-1");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "result.json"),
+      JSON.stringify({
+        outcome: { status: "completed" },
+        final_text: "already done",
+        error: null,
+        usage: { turn: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } }
+      })
+    );
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.summary).toBe("already done");
+    expect(existsSync(logFile)).toBe(false);
+  });
+
+  it("ignores an unfinished result file and runs tirion", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    const config = makeConfig(root);
+    const item = makeItem();
+    const dir = join(root, "state", "coder", item.id, "try-1");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "result.json"), "{ partial");
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(logFile)).toBe(true);
+  });
+
+  it("returns ok false with the error when tirion reports failure", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toBe("boom");
+    expect(result.usage).toEqual({
+      inputTokens: 100,
+      cachedInputTokens: 20,
+      outputTokens: 10,
+      costInr: 0.001675
+    });
+  });
+
+  it("returns ok false when tirion exits without a result file", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "2";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toContain("Tirion exited with code 2");
+  });
+
+  it("returns ok false when tirion times out", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_SLEEP = "5000";
+    const config = makeConfig(root);
+    config.limits.itemTimeoutMs = 100;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toBe("Tirion timed out");
+  });
+});

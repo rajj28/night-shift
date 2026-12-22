@@ -1,0 +1,294 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createWorkspace } from "../src/worktree.ts";
+import type { Config, Item } from "../src/types.ts";
+
+const dirs: string[] = [];
+const envNames = ["PATH", "GIT_ARG_LOG", "GITHUB_TOKEN_FILE"] as const;
+const savedEnv = new Map<string, string | undefined>();
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-worktree-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function installGitWrapper(root: string): void {
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const binDir = join(root, "bin");
+  mkdirSync(binDir);
+  const script = `#!/bin/sh
+if [ -n "$GIT_ARG_LOG" ]; then
+  printf '%s\\n' "$*" >> "$GIT_ARG_LOG"
+fi
+if [ "$1" = "push" ]; then
+  shift
+  remote=""
+  refspec=""
+  for arg in "$@"; do
+    case "$arg" in
+      -*) ;;
+      *)
+        if [ -z "$remote" ]; then
+          remote="$arg"
+        elif [ -z "$refspec" ]; then
+          refspec="$arg"
+        fi
+        ;;
+    esac
+  done
+  remote_url=$("${realGit}" remote get-url "$remote")
+  src="\${refspec%%:*}"
+  dst="\${refspec#*:}"
+  if [ "$src" = "$refspec" ]; then
+    dst="refs/heads/$src"
+  fi
+  exec "${realGit}" -C "$remote_url" fetch "$PWD" "$src:$dst"
+fi
+exec "${realGit}" "$@"
+`;
+  const wrapper = join(binDir, "git");
+  writeFileSync(wrapper, script);
+  chmodSync(wrapper, 0o755);
+  process.env.PATH = `${binDir}:${savedEnv.get("PATH") ?? ""}`;
+}
+
+function setupRepo(): { root: string; repo: string; remote: string } {
+  const root = tempDir();
+  installGitWrapper(root);
+  const remote = join(root, "remote.git");
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  gitSync(root, ["init", "--bare", "-b", "master", remote]);
+  gitSync(repo, ["init", "-b", "master"]);
+  gitSync(repo, ["config", "user.name", "Test"]);
+  gitSync(repo, ["config", "user.email", "test@example.com"]);
+  writeFileSync(join(repo, "file.txt"), "base\n");
+  gitSync(repo, ["add", "."]);
+  gitSync(repo, ["commit", "-m", "initial"]);
+  gitSync(repo, ["remote", "add", "origin", remote]);
+  gitSync(remote, ["fetch", repo, "refs/heads/master:refs/heads/master"]);
+  gitSync(repo, ["fetch", "origin"]);
+  return { root, repo, remote };
+}
+
+function makeConfig(root: string): Config {
+  return {
+    target: { owner: "rajj28", repo: "express", branch: "master" },
+    github: { apiUrl: "https://api.github.com" },
+    sonar: { hostUrl: "https://sonarcloud.io", organization: "org", projectKey: "key" },
+    commands: { test: "npm test", lint: "npm run lint" },
+    rules: { allow: [] },
+    limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 8 },
+    tirion: {
+      modelProfile: "sarvam",
+      profiles: {
+        sarvam: {
+          provider: "sarvam",
+          model: "deepseekv4.1-flash-1214",
+          pricing: { currency: "INR", inputPerMillion: 14, cachedInputPerMillion: 0.25, outputPerMillion: 55 }
+        }
+      }
+    },
+    paths: {
+      stateDir: join(root, "state"),
+      runsDir: join(root, "runs"),
+      worktreesDir: join(root, "worktrees")
+    }
+  };
+}
+
+function makeItem(id = "rule-file"): Item {
+  return {
+    id,
+    rule: "javascript:S1481",
+    file: "file.txt",
+    issueKeys: ["key-1"],
+    messages: [{ line: 1, message: "Remove unused variable" }],
+    status: "queued",
+    attempts: 0
+  };
+}
+
+beforeEach(() => {
+  for (const name of envNames) savedEnv.set(name, process.env[name]);
+});
+
+afterEach(() => {
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  savedEnv.clear();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("createWorkspace", () => {
+  it("creates a worktree and branch from origin/master", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    expect(ws.itemId).toBe(item.id);
+    expect(ws.branch).toBe("night-shift/rule-file");
+    expect(ws.baseBranch).toBe("master");
+    expect(existsSync(join(ws.path, "file.txt"))).toBe(true);
+    expect(readFileSync(join(ws.path, "file.txt"), "utf8")).toBe("base\n");
+    expect(gitSync(repo, ["branch", "--list", "night-shift/rule-file"])).toContain("night-shift/rule-file");
+  });
+
+  it("reuses an existing worktree and keeps its changes", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const first = await workspace.prepare(item);
+    writeFileSync(join(first.path, "file.txt"), "changed\n");
+
+    const second = await workspace.prepare(item);
+    expect(second.path).toBe(first.path);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
+  });
+
+  it("branches from the latest origin/master", async () => {
+    const { root, repo, remote } = setupRepo();
+    const other = join(root, "other");
+    gitSync(root, ["clone", remote, other]);
+    gitSync(other, ["config", "user.name", "Other"]);
+    gitSync(other, ["config", "user.email", "other@example.com"]);
+    writeFileSync(join(other, "new.txt"), "new\n");
+    gitSync(other, ["add", "."]);
+    gitSync(other, ["commit", "-m", "remote update"]);
+    gitSync(remote, ["fetch", other, "refs/heads/master:refs/heads/master"]);
+
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const ws = await workspace.prepare(makeItem());
+    expect(existsSync(join(ws.path, "new.txt"))).toBe(true);
+  });
+
+  it("returns the worktree diff including untracked and committed changes", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    writeFileSync(join(ws.path, "added.txt"), "new\n");
+
+    const uncommitted = await workspace.diff(item);
+    expect(uncommitted).toContain("changed");
+    expect(uncommitted).toContain("added.txt");
+
+    await workspace.commit(item, "Change file");
+    const committed = await workspace.diff(item);
+    expect(committed).toContain("changed");
+    expect(committed).toContain("added.txt");
+  });
+
+  it("runs a command in the worktree and reports exit codes and timeouts", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    const ok = await workspace.run(item, 'node -e "console.log(process.cwd())"', 5000);
+    expect(ok.exitCode).toBe(0);
+    expect(ok.stdout.trim()).toBe(ws.path);
+
+    const failed = await workspace.run(item, 'node -e "process.exit(3)"', 5000);
+    expect(failed.exitCode).toBe(3);
+
+    const timedOut = await workspace.run(item, 'node -e "setTimeout(() => {}, 5000)"', 100);
+    expect(timedOut.timedOut).toBe(true);
+  });
+
+  it("commits changes with the item trailer and is idempotent", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+
+    const first = await workspace.commit(item, "Fix unused variable");
+    expect(first.committed).toBe(true);
+    expect(first.sha).toMatch(/^[0-9a-f]{40}$/);
+    const message = gitSync(ws.path, ["log", "-1", "--format=%B"]);
+    expect(message).toContain("Fix unused variable");
+    expect(message).toContain("Night-Shift-Item: rule-file");
+
+    const second = await workspace.commit(item, "Fix unused variable");
+    expect(second.committed).toBe(false);
+    expect(second.sha).toBe(first.sha);
+  });
+
+  it("pushes the branch and skips when the remote already has the sha", async () => {
+    const { root, repo, remote } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    const commit = await workspace.commit(item, "Fix");
+
+    const first = await workspace.push(item);
+    expect(first.pushed).toBe(true);
+    expect(first.sha).toBe(commit.sha);
+    expect(gitSync(remote, ["rev-parse", "refs/heads/night-shift/rule-file"]).trim()).toBe(commit.sha);
+
+    const second = await workspace.push(item);
+    expect(second.pushed).toBe(false);
+    expect(second.sha).toBe(commit.sha);
+  });
+
+  it("keeps the GitHub token out of git arguments and the remote URL", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+    writeFileSync(join(ws.path, "file.txt"), "changed\n");
+    await workspace.commit(item, "Fix");
+
+    const token = "ghp_supersecrettoken123";
+    const tokenFile = join(root, "token");
+    writeFileSync(tokenFile, token);
+    const logFile = join(root, "git-args.log");
+    process.env.GITHUB_TOKEN_FILE = tokenFile;
+    process.env.GIT_ARG_LOG = logFile;
+
+    const result = await workspace.push(item);
+    expect(result.pushed).toBe(true);
+    expect(readFileSync(logFile, "utf8")).not.toContain(token);
+    expect(gitSync(repo, ["remote", "get-url", "origin"])).not.toContain(token);
+  });
+
+  it("removes the worktree but keeps the branch", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const ws = await workspace.prepare(item);
+
+    await workspace.cleanup(item);
+    expect(existsSync(ws.path)).toBe(false);
+    expect(gitSync(repo, ["branch", "--list", "night-shift/rule-file"])).toContain("night-shift/rule-file");
+
+    await workspace.cleanup(item);
+  });
+
+  it("recreates a worktree for an existing branch", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const first = await workspace.prepare(item);
+    writeFileSync(join(first.path, "file.txt"), "changed\n");
+    await workspace.commit(item, "Fix");
+    await workspace.cleanup(item);
+
+    const second = await workspace.prepare(item);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
+  });
+});
