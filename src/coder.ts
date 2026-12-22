@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runTracked, type TrackedResult } from "./children.ts";
 import { briefSection } from "./investigator.ts";
-import { sanitizeLesson } from "./lessons.ts";
+import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
 import { matchesStatusPattern } from "./http.ts";
 import { childEnv } from "./worktree.ts";
@@ -13,6 +13,40 @@ const PROCESS_GRACE_MS = 500;
 const GIT_STATUS_TIMEOUT_MS = 30_000;
 const NOT_COMPLETED_NOTE =
   "Tirion ended as not completed, but the worktree has a change; continuing to guard and tests";
+const MAX_REASON_LINES = 3;
+const LONG_RUN_SECONDS = 60;
+const MAX_REASON_CHARS = 300;
+const STDERR_TAIL_CHARS = 8000;
+const DROPPED_LINE_PREFIXES: readonly string[] = [
+  "warning:",
+  "permission:",
+  "tool:",
+  "tirion: Waiting",
+  "tirion: completed",
+  "your 131072x1 screen size"
+];
+const EXTRA_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\b(?:token|secret|password|passwd|api[_-]?key)\s*[:=]\s*\S+/gi,
+  /\b[A-Fa-f0-9]{32,}\b/g,
+  /\b[A-Za-z0-9+/=_-]{40,}\b/g
+];
+const SIGNAL_NAMES: Record<number, string> = {
+  1: "SIGHUP",
+  2: "SIGINT",
+  3: "SIGQUIT",
+  4: "SIGILL",
+  5: "SIGTRAP",
+  6: "SIGABRT",
+  7: "SIGBUS",
+  8: "SIGFPE",
+  9: "SIGKILL",
+  10: "SIGUSR1",
+  11: "SIGSEGV",
+  12: "SIGUSR2",
+  13: "SIGPIPE",
+  14: "SIGALRM",
+  15: "SIGTERM"
+};
 
 const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i,
@@ -21,9 +55,23 @@ const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /rate.?limit|too many requests|quota|credit|insufficient|payment required|unauthorized|forbidden|invalid api key|api key|authentication|provider|unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|socket hang up|network|connection refused|connection reset|service unavailable|overloaded|timed out|timeout/i
 ];
 
-interface TirionServiceProblem {
+export interface TirionServiceProblem {
   service: string;
   reason: string;
+  clearOutage: boolean;
+}
+
+export interface TirionRunInfo {
+  exitCode: number;
+  signal: string | null;
+  timedOut: boolean;
+  seconds: number;
+  resultFilePresent: boolean;
+}
+
+interface CoderServiceDetails {
+  clearOutage?: boolean;
+  workedSeconds?: number;
 }
 
 interface TirionTurnUsage {
@@ -175,11 +223,219 @@ function parseUsage(file: TirionResultFile, config: Config): TokenUsage | undefi
   return usage;
 }
 
+function isDroppedLine(line: string): boolean {
+  for (const prefix of DROPPED_LINE_PREFIXES) {
+    if (line.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function isIndentedLine(line: string): boolean {
+  return line.startsWith(" ") || line.startsWith("\t");
+}
+
+function collapseWhitespace(text: string): string {
+  let out = "";
+  let pendingSpace = false;
+  for (const ch of text) {
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      if (out !== "") pendingSpace = true;
+    } else {
+      if (pendingSpace) out += " ";
+      out += ch;
+      pendingSpace = false;
+    }
+  }
+  return out;
+}
+
+function filterErrorLines(text: string): string[] {
+  const lines = text.split("\n");
+  const kept: string[] = [];
+  let dropping = false;
+  for (const raw of lines) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (dropping && isIndentedLine(line)) continue;
+    dropping = false;
+    if (isDroppedLine(line)) {
+      dropping = true;
+      continue;
+    }
+    const clean = collapseWhitespace(line);
+    if (clean !== "") kept.push(clean);
+  }
+  return kept;
+}
+
+function filterErrorText(text: string): string {
+  return filterErrorLines(text).join("\n");
+}
+
+function lastErrorLines(text: string): string {
+  const lines = filterErrorLines(text);
+  if (lines.length === 0) return "";
+  const tail = lines.slice(-MAX_REASON_LINES).join("\n");
+  return tail.length > MAX_REASON_CHARS ? tail.slice(0, MAX_REASON_CHARS) : tail;
+}
+
+function signalFromExitCode(exitCode: number): string | null {
+  if (exitCode <= 128) return null;
+  const signalNumber = exitCode - 128;
+  return SIGNAL_NAMES[signalNumber] ?? `signal ${signalNumber}`;
+}
+
+function noResultReason(info: TirionRunInfo): string {
+  const signalPart = info.signal !== null ? ` (signal ${info.signal})` : "";
+  return `Tirion exited with code ${info.exitCode}${signalPart} after ${Math.round(info.seconds)} s without a result`;
+}
+
+function runInfoFor(
+  execResult: TrackedResult,
+  seconds: number,
+  resultFilePresent: boolean
+): TirionRunInfo {
+  return {
+    exitCode: execResult.exitCode,
+    signal: signalFromExitCode(execResult.exitCode),
+    timedOut: execResult.timedOut,
+    seconds,
+    resultFilePresent
+  };
+}
+
+function isProviderText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("provider request failed") ||
+    lower.includes("rate limit") ||
+    lower.includes("rate-limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("quota") ||
+    lower.includes("insufficient credit") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("payment required") ||
+    lower.includes("unauthorized") ||
+    lower.includes("forbidden") ||
+    lower.includes("invalid api key") ||
+    lower.includes("invalid x-api-key") ||
+    lower.includes("authentication failed")
+  );
+}
+
+function isNetworkText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("connection refused") ||
+    lower.includes("connection reset") ||
+    lower.includes("econnrefused") ||
+    lower.includes("econnreset") ||
+    lower.includes("enotfound") ||
+    lower.includes("eai_again") ||
+    lower.includes("etimedout") ||
+    lower.includes("fetch failed") ||
+    lower.includes("socket hang up") ||
+    lower.includes("network") ||
+    lower.includes("dns") ||
+    lower.includes("service unavailable") ||
+    lower.includes("overloaded")
+  );
+}
+
+function hasHttpStatusOutage(text: string): boolean {
+  if (matchesStatusPattern(text)) return true;
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("http 401") ||
+    lower.includes("http 402") ||
+    lower.includes("http 403") ||
+    lower.includes("http 429") ||
+    lower.includes("http 5")
+  );
+}
+
+function isClearOutageText(text: string): boolean {
+  const filtered = filterErrorText(text);
+  if (filtered === "") return false;
+  return (
+    isProviderRefusal(filtered) ||
+    isProviderText(filtered) ||
+    isNetworkText(filtered) ||
+    hasHttpStatusOutage(filtered)
+  );
+}
+
+function redactSecrets(text: string): string {
+  let value = text;
+  for (const pattern of KNOWN_TOKEN_PATTERNS) value = value.replace(pattern, "[redacted]");
+  for (const pattern of EXTRA_TOKEN_PATTERNS) value = value.replace(pattern, "[redacted]");
+  return value;
+}
+
+function nextEvidenceCounter(dir: string): number {
+  let max = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith("attempt-") || !name.endsWith(".json")) continue;
+      const middle = name.slice("attempt-".length, - ".json".length);
+      const value = Number(middle);
+      if (Number.isInteger(value) && value > max) max = value;
+    }
+  } catch {
+    return 1;
+  }
+  return max + 1;
+}
+
+function writeEvidence(
+  dir: string,
+  result: TrackedResult,
+  seconds: number,
+  changedCount: number,
+  resultPath: string
+): void {
+  try {
+    const counter = nextEvidenceCounter(dir);
+    const attemptData = {
+      exitCode: result.exitCode,
+      signal: signalFromExitCode(result.exitCode),
+      timedOut: result.timedOut,
+      seconds: Math.round(seconds * 1000) / 1000,
+      resultFilePresent: existsSync(resultPath),
+      changedFileCount: changedCount
+    };
+    writeFileSync(join(dir, `attempt-${counter}.json`), JSON.stringify(attemptData, null, 2));
+    const tail =
+      result.stderr.length > STDERR_TAIL_CHARS
+        ? result.stderr.slice(result.stderr.length - STDERR_TAIL_CHARS)
+        : result.stderr;
+    writeFileSync(join(dir, `stderr-tail-${counter}.txt`), redactSecrets(tail));
+  } catch {
+    // Evidence is best effort and must not fail the job.
+  }
+}
+
+function failureSummary(
+  parsed: TirionResultFile | null,
+  execResult: TrackedResult,
+  info: TirionRunInfo
+): string {
+  if (parsed !== null) {
+    const text = lastErrorLines(parsed.error ?? parsed.final_text ?? "");
+    return text !== "" ? text : "Tirion failed";
+  }
+  if (execResult.timedOut) return "Tirion timed out";
+  const text = lastErrorLines(execResult.stderr) || lastErrorLines(execResult.stdout);
+  if (text !== "") return text;
+  return noResultReason(info);
+}
+
 function toCoderResult(file: TirionResultFile, changedFiles: string[], config: Config): CoderResult {
   const completed = file.outcome?.status === "completed";
   const hasChanges = changedFiles.length > 0;
   const ok = completed || hasChanges;
-  const summary = completed ? (file.final_text ?? "") : (file.error ?? file.final_text ?? "Tirion failed");
+  const summary = completed
+    ? (file.final_text ?? "")
+    : (lastErrorLines(file.error ?? file.final_text ?? "") || "Tirion failed");
   const usage = parseUsage(file, config);
   const result: CoderResult = { ok, summary, changedFiles };
   if (!completed && hasChanges) result.note = NOT_COMPLETED_NOTE;
@@ -197,16 +453,19 @@ function usageHasTokens(usage: TirionTurnUsage | undefined): boolean {
 }
 
 function isTirionServiceText(text: string): boolean {
-  if (matchesStatusPattern(text)) return true;
-  return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
+  const filtered = filterErrorText(text);
+  if (filtered === "") return false;
+  if (matchesStatusPattern(filtered)) return true;
+  return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(filtered));
 }
 
 function isProviderRefusal(text: string): boolean {
-  if (text.trim() === "") return false;
-  const quota = /insufficient credits?|insufficient_quota|rate.?limit|quota exceeded/i.test(text);
+  const filtered = filterErrorText(text);
+  if (filtered === "") return false;
+  const quota = /insufficient credits?|insufficient_quota|rate.?limit|quota exceeded/i.test(filtered);
   if (quota) return true;
-  if (!/provider request failed/i.test(text)) return false;
-  return /\b(?:401|402|403|429|5\d\d)\b/.test(text);
+  if (!/provider request failed/i.test(filtered)) return false;
+  return /\b(?:401|402|403|429|5\d\d)\b/.test(filtered);
 }
 
 function isSessionExistsError(parsed: TirionResultFile | null, execResult: TrackedResult): boolean {
@@ -221,51 +480,88 @@ function isSessionExistsError(parsed: TirionResultFile | null, execResult: Track
   );
 }
 
-function classifyTirionServiceProblem(
+function isClearOutageCause(texts: string[], exitCode: number): boolean {
+  if (exitCode === 75) return true;
+  return texts.some((text) => isProviderRefusal(text) || isNetworkText(text));
+}
+
+export function classifyTirionServiceProblem(
   file: TirionResultFile | null,
   execResult: TrackedResult,
-  changedFiles: string[]
+  changedFiles: string[],
+  info: TirionRunInfo
 ): TirionServiceProblem | null {
   const didWork = changedFiles.length > 0 || usageHasTokens(file?.usage?.turn);
   if (file !== null) {
     if (file.outcome?.status === "completed") return null;
-    const errorText = file.error ?? "";
+    const errorText = filterErrorText(file.error ?? "");
     if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
       const reason =
-        errorText.trim() !== "" ? errorText : `Tirion exited with code ${execResult.exitCode}`;
-      return { service: "tirion", reason };
+        errorText !== "" ? lastErrorLines(errorText) : `Tirion exited with code ${execResult.exitCode}`;
+      return { service: "tirion", reason, clearOutage: true };
     }
     if (didWork) return null;
-    const text = file.error ?? file.final_text ?? "";
+    const text = filterErrorText(file.error ?? file.final_text ?? "");
+    if (
+      info.seconds > LONG_RUN_SECONDS &&
+      !isClearOutageCause([errorText, text], execResult.exitCode)
+    ) {
+      return null;
+    }
     if (isTirionServiceText(text) || execResult.timedOut) {
-      return { service: "tirion", reason: text.trim() === "" ? "Tirion timed out before doing any work" : text };
+      const reason =
+        text !== "" ? lastErrorLines(text) : execResult.timedOut ? "Tirion timed out" : "Tirion failed";
+      return {
+        service: "tirion",
+        reason,
+        clearOutage: isClearOutageText(text) || execResult.exitCode === 75
+      };
     }
     return null;
   }
-  const stderr = execResult.stderr.trim();
+  const stderr = filterErrorText(execResult.stderr);
+  const stdout = filterErrorText(execResult.stdout);
   if (execResult.exitCode === 75) {
-    return { service: "tirion", reason: stderr || "Tirion exited with code 75" };
+    const reason = stderr !== "" ? lastErrorLines(stderr) : "Tirion exited with code 75";
+    return { service: "tirion", reason, clearOutage: true };
   }
   if (isProviderRefusal(stderr)) {
-    return { service: "tirion", reason: stderr };
+    return { service: "tirion", reason: lastErrorLines(stderr), clearOutage: true };
   }
   if (didWork) return null;
-  if (execResult.timedOut) {
-    return { service: "tirion", reason: "Tirion timed out before doing any work" };
+  if (
+    info.seconds > LONG_RUN_SECONDS &&
+    !isClearOutageCause([stderr, stdout], execResult.exitCode)
+  ) {
+    return null;
   }
-  const message =
-    stderr || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
-  if (isTirionServiceText(message)) return { service: "tirion", reason: message };
+  if (execResult.timedOut) {
+    return { service: "tirion", reason: "Tirion timed out", clearOutage: false };
+  }
+  const message = stderr !== "" ? stderr : stdout;
+  if (message !== "" && isTirionServiceText(message)) {
+    return {
+      service: "tirion",
+      reason: lastErrorLines(message),
+      clearOutage: isClearOutageText(message)
+    };
+  }
   return null;
 }
 
-function withServiceProblem(result: CoderResult, problem: TirionServiceProblem | null): CoderResult {
+function withServiceProblem(
+  result: CoderResult,
+  problem: TirionServiceProblem | null,
+  workedSeconds: number
+): CoderResult & CoderServiceDetails {
   if (problem === null) return result;
   return {
     ...result,
     serviceProblem: true,
     service: problem.service,
-    reason: problem.reason
+    reason: problem.reason,
+    clearOutage: problem.clearOutage,
+    workedSeconds
   };
 }
 
@@ -328,7 +624,7 @@ function tirionArgs(
   return args;
 }
 
-async function fix(config: Config, request: CoderRequest): Promise<CoderResult> {
+async function fix(config: Config, request: CoderRequest): Promise<CoderResult & CoderServiceDetails> {
   const dir = resolve(process.cwd(), config.paths.stateDir, "coder", request.item.id, `try-${request.attempt}`);
   mkdirSync(dir, { recursive: true });
   const taskPath = join(dir, "task.md");
@@ -339,14 +635,16 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
     const changed = await changedFiles(request.workspace.path);
     if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
     const result = toCoderResult(existing, changed.files, config);
+    const noRun = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
     const problem = classifyTirionServiceProblem(
       existing,
-      { exitCode: 0, stdout: "", stderr: "", timedOut: false },
-      changed.files
+      noRun,
+      changed.files,
+      runInfoFor(noRun, 0, true)
     );
     if (problem !== null) {
       rmSync(resultPath, { force: true });
-      return withServiceProblem(result, problem);
+      return withServiceProblem({ ...result, summary: problem.reason }, problem, 0);
     }
     return result;
   }
@@ -360,30 +658,41 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
       timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS,
       env: childEnv({ keepTirion: true })
     });
-  let execResult = await runTirion(false);
+  let workedSeconds = 0;
+  const runOnce = async (
+    resumeExisting: boolean
+  ): Promise<{ result: TrackedResult; changed: ChangedFilesResult }> => {
+    const started = Date.now();
+    const result = await runTirion(resumeExisting);
+    const seconds = Math.max(0, (Date.now() - started) / 1000);
+    workedSeconds += seconds;
+    const changed = await changedFiles(request.workspace.path);
+    writeEvidence(dir, result, seconds, changed.ok ? changed.files.length : 0, resultPath);
+    return { result, changed };
+  };
+  let run = await runOnce(false);
+  let execResult = run.result;
   let parsed = parseResultFile(resultPath);
   if (parsed?.outcome?.status !== "completed" && isSessionExistsError(parsed, execResult)) {
     if (existsSync(resultPath)) rmSync(resultPath, { force: true });
-    execResult = await runTirion(true);
+    run = await runOnce(true);
+    execResult = run.result;
     parsed = parseResultFile(resultPath);
   }
-  const changed = await changedFiles(request.workspace.path);
+  const changed = run.changed;
   if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
-  const problem = classifyTirionServiceProblem(parsed, execResult, changed.files);
+  const info = runInfoFor(execResult, workedSeconds, existsSync(resultPath));
+  const problem = classifyTirionServiceProblem(parsed, execResult, changed.files, info);
   if (problem !== null) {
     if (existsSync(resultPath)) rmSync(resultPath, { force: true });
-    const summary = parsed !== null
-      ? (parsed.error ?? parsed.final_text ?? "Tirion failed")
-      : execResult.timedOut
-        ? "Tirion timed out"
-        : execResult.stderr.trim() || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
-    return withServiceProblem({ ok: false, summary, changedFiles: changed.files }, problem);
+    return withServiceProblem(
+      { ok: false, summary: problem.reason, changedFiles: changed.files },
+      problem,
+      workedSeconds
+    );
   }
   if (parsed !== null) return toCoderResult(parsed, changed.files, config);
-  const summary = execResult.timedOut
-    ? "Tirion timed out"
-    : execResult.stderr.trim() || execResult.stdout.trim() || `Tirion exited with code ${execResult.exitCode}`;
-  return { ok: false, summary, changedFiles: changed.files };
+  return { ok: false, summary: failureSummary(parsed, execResult, info), changedFiles: changed.files };
 }
 
 /** Create the coder port that runs Tirion headless in the item's workspace. */
