@@ -210,6 +210,10 @@ describe("createTirionCoder", () => {
     expect(task).toContain("Only edit the file");
     expect(task).toContain("Do not run tests, package managers or any network command");
     expect(task).toContain("because the crew runs the tests afterwards");
+    expect(task).toContain(
+      "Work only inside this folder. Everything known about the problem is written above; do not look for the crew's code, logs, reports or state."
+    );
+    expect(task).not.toContain("## Coverage");
     expect(task).not.toContain("Lessons from earlier items");
 
     const entries = readFileSync(logFile, "utf8")
@@ -229,6 +233,8 @@ describe("createTirionCoder", () => {
     expect(args[args.indexOf("--result-file") + 1]).toBe(
       join(root, "state", "coder", item.id, "try-2", "result.json")
     );
+    expect(args).not.toContain("--config-set");
+    expect(args).not.toContain("--max-model-requests");
     expect(args.some((arg) => arg.startsWith("--model") || arg.startsWith("--profile"))).toBe(false);
   });
 
@@ -347,6 +353,73 @@ describe("createTirionCoder", () => {
     expect(result.summary).toContain("Tirion exited with code 2");
   });
 
+  it("treats a request-limit stop as a failed attempt, not a service problem", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_ERROR = "model-request limit reached (60 model requests)";
+    process.env.STUB_TIRION_NO_USAGE = "1";
+    const config = makeConfig(root);
+    config.tirion.maxModelRequests = 60;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.summary).toContain("model-request limit reached");
+  });
+
+  it("treats a request-limit stop with a changed file as a failed attempt", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    process.env.STUB_TIRION_ERROR = "model-request limit reached (60 model requests)";
+    const config = makeConfig(root);
+    config.tirion.maxModelRequests = 60;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.changedFiles).toEqual(["file.js"]);
+    expect(result.summary).toContain("model-request limit reached");
+  });
+
+  it("treats a request-limit exit without a result file as a failed attempt", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "1";
+    process.env.STUB_TIRION_STDERR = "error: model-request limit reached\n";
+    const config = makeConfig(root);
+    config.tirion.maxModelRequests = 60;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.summary).toContain("model-request limit reached");
+  });
+
   it("includes the per-rule note from config in the task text", async () => {
     const { root, repo } = setupWorkspace();
     useStub(root);
@@ -438,6 +511,36 @@ describe("createTirionCoder", () => {
     });
     const task2 = readFileSync(join(root, "state", "coder", item2.id, "try-1", "task.md"), "utf8");
     expect(task2).not.toContain("## Investigator's brief");
+  });
+
+  it("adds the Coverage section only when a finding mentions new_coverage", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: ["Quality gate: new_coverage is 72.5, must not be below 80"],
+      attempt: 1
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain("## Coverage");
+    expect(task).toContain("SonarQube counts only the lines you change");
+    expect(task).toContain("do not look for coverage reports");
+
+    const item2 = makeItem("rule-file-2");
+    await createTirionCoder(config).fix({
+      item: item2,
+      workspace: makeWorkspace(item2, repo),
+      findings: ["guard: too many changed lines"],
+      attempt: 1
+    });
+    const task2 = readFileSync(join(root, "state", "coder", item2.id, "try-1", "task.md"), "utf8");
+    expect(task2).not.toContain("## Coverage");
   });
 
   it("returns a failed result when git status fails", async () => {
@@ -708,6 +811,9 @@ describe("createTirionCoder", () => {
     expect(task).toContain(
       "change only the faulty behaviour the test shows, keep everything else the same."
     );
+    expect(task).toContain(
+      "Work only inside this folder. Everything known about the problem is written above; do not look for the crew's code, logs, reports or state."
+    );
     expect(task).not.toContain("Keep behaviour the same");
     expect(task).not.toContain("For S8786");
   });
@@ -767,6 +873,37 @@ describe("createTirionCoder", () => {
     expect(first).not.toContain("--resume-existing");
     expect(second[second.indexOf("--session-id") + 1]).toBe("item-rule-file-try-1");
     expect(second[second.indexOf("--session-id") + 2]).toBe("--resume-existing");
+  });
+
+  it("passes --config-set and --max-model-requests on the first and resume calls", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    process.env.STUB_TIRION_SESSION_REFUSE = "once";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    const config = makeConfig(root);
+    config.tirion.configSet = "night-shift-coder";
+    config.tirion.maxModelRequests = 60;
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    const entries = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      const args = entry.args;
+      expect(args[args.indexOf("--config-set") + 1]).toBe("night-shift-coder");
+      expect(args[args.indexOf("--max-model-requests") + 1]).toBe("60");
+    }
+    expect(entries[1]?.args).toContain("--resume-existing");
   });
 
   it("fails as before when tirion refuses the session id twice", async () => {

@@ -206,6 +206,22 @@ function parseProfile(value: unknown, path: string): TirionProfile {
   };
 }
 
+function parseConfigSet(value: unknown): string {
+  const configSet = requireString(value, "tirion.configSet");
+  if (!/^[A-Za-z0-9_-]+$/.test(configSet)) {
+    fail("tirion.configSet must contain only letters, digits, - and _");
+  }
+  return configSet;
+}
+
+function parseMaxModelRequests(value: unknown): number {
+  const maxModelRequests = requireNumber(value, "tirion.maxModelRequests", 1);
+  if (!Number.isInteger(maxModelRequests)) {
+    fail("tirion.maxModelRequests must be a positive integer");
+  }
+  return maxModelRequests;
+}
+
 function parseTirion(value: unknown): TirionConfig {
   const raw = requireRecord(value, "tirion");
   const modelProfile = requireString(raw.modelProfile, "tirion.modelProfile");
@@ -217,7 +233,15 @@ function parseTirion(value: unknown): TirionConfig {
   if (profiles[modelProfile] === undefined) {
     fail(`tirion.modelProfile "${modelProfile}" is not defined in tirion.profiles`);
   }
-  return { modelProfile, profiles };
+  const configSet = raw.configSet === undefined ? undefined : parseConfigSet(raw.configSet);
+  const maxModelRequests =
+    raw.maxModelRequests === undefined ? undefined : parseMaxModelRequests(raw.maxModelRequests);
+  return {
+    modelProfile,
+    profiles,
+    ...(configSet !== undefined ? { configSet } : {}),
+    ...(maxModelRequests !== undefined ? { maxModelRequests } : {})
+  };
 }
 
 function isSafeRelativePath(value: string): boolean {

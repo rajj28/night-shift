@@ -1292,6 +1292,29 @@ async function checkTirion(
   return checkResult("all", "tirion", false, `${bin} failed: ${redactText(detail, secrets, 200)}`);
 }
 
+function decisionDenies(output: string): boolean {
+  return /^\s*decision\s+deny\s*$/m.test(output);
+}
+
+async function checkTirionConfigSet(
+  tirionBin: string | undefined,
+  configSet: string
+): Promise<CheckResult> {
+  const bin = tirionBin ?? "tirion";
+  const target = join(process.cwd(), "README.md");
+  const args = ["--config-set", configSet, "permissions", "check", "read", "--target", target];
+  const result = await runTracked(bin, args, { cwd: process.cwd(), timeoutMs: 10_000 });
+  const output = `${result.stdout}\n${result.stderr}`;
+  if (result.exitCode === 0 && decisionDenies(output)) {
+    return checkResult("all", "config-set", true, `config set "${configSet}" denies the crew's folder`);
+  }
+  const detail =
+    result.exitCode === 0
+      ? `config set "${configSet}" does not deny the crew's folder`
+      : `config set "${configSet}" is missing or does not deny the crew's folder (exit code ${result.exitCode})`;
+  return checkResult("all", "config-set", false, detail);
+}
+
 /** Preflight every target of the shift and the tirion binary. */
 export async function checkShift(options: CheckOptions = {}): Promise<CheckSummary> {
   const loaded = loadShiftConfig(options.shiftConfigPath ?? DEFAULT_SHIFT_CONFIG);
@@ -1318,6 +1341,16 @@ export async function checkShift(options: CheckOptions = {}): Promise<CheckSumma
     }
     recordChildrenIn(null);
     results.push(await checkTirion(options.tirionBin, options.tirionArgs, secrets));
+    const configSets = [
+      ...new Set(
+        loaded.targets
+          .map((target) => target.config.tirion.configSet)
+          .filter((configSet): configSet is string => configSet !== undefined)
+      )
+    ];
+    for (const configSet of configSets) {
+      results.push(await checkTirionConfigSet(options.tirionBin, configSet));
+    }
   } finally {
     recordChildrenIn(null);
   }

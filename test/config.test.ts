@@ -95,6 +95,8 @@ describe("loadConfig", () => {
     });
     expect(config.paths.targetDir).toBe("../moment-fork");
     expect(config.tirion.modelProfile).toBe("sarvam");
+    expect(config.tirion.configSet).toBe("night-shift-coder");
+    expect(config.tirion.maxModelRequests).toBe(60);
     expect(config.tirion.profiles.sarvam).toEqual({
       provider: "sarvam",
       model: "deepseekv4.1-flash-1214",
@@ -334,7 +336,9 @@ describe("loadConfig", () => {
     expect(files).toContain("night-shift.nodemailer.json");
     expect(files).toContain("night-shift.mathjs.json");
     for (const name of files) {
-      expect(() => loadConfig(join(process.cwd(), name))).not.toThrow();
+      const loaded = loadConfig(join(process.cwd(), name));
+      expect(loaded.tirion.configSet).toBe("night-shift-coder");
+      expect(loaded.tirion.maxModelRequests).toBe(60);
     }
     const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
     expect(nodemailer.proof?.command).toContain("--generate-only");
@@ -367,6 +371,31 @@ describe("loadConfig", () => {
     const config = validConfig();
     (config.tirion as Record<string, unknown>).modelProfile = "missing";
     expect(() => loadConfig(writeConfig(dir, config))).toThrow(/not defined in tirion.profiles/);
+  });
+
+  it("accepts tirion.configSet and tirion.maxModelRequests and rejects invalid values", () => {
+    const dir = tempDir();
+    const base = loadConfig(writeConfig(dir, validConfig()));
+    expect(base.tirion.configSet).toBeUndefined();
+    expect(base.tirion.maxModelRequests).toBeUndefined();
+
+    const withFields = validConfig();
+    (withFields.tirion as Record<string, unknown>).configSet = "night-shift-coder";
+    (withFields.tirion as Record<string, unknown>).maxModelRequests = 60;
+    const loaded = loadConfig(writeConfig(dir, withFields));
+    expect(loaded.tirion.configSet).toBe("night-shift-coder");
+    expect(loaded.tirion.maxModelRequests).toBe(60);
+
+    for (const value of ["", "has space", "bad/slash", "bad.dot", 42, null]) {
+      const config = validConfig();
+      (config.tirion as Record<string, unknown>).configSet = value;
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/tirion\.configSet/);
+    }
+    for (const value of [0, -1, 1.5, "60", null]) {
+      const config = validConfig();
+      (config.tirion as Record<string, unknown>).maxModelRequests = value;
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/tirion\.maxModelRequests/);
+    }
   });
 
   it("rejects invalid limits and rule entries", () => {

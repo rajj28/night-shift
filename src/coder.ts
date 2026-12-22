@@ -55,6 +55,16 @@ const TIRION_SERVICE_PATTERNS: readonly RegExp[] = [
   /rate.?limit|too many requests|quota|credit|insufficient|payment required|unauthorized|forbidden|invalid api key|api key|authentication|provider|unreachable|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|socket hang up|network|connection refused|connection reset|service unavailable|overloaded|timed out|timeout/i
 ];
 
+const REQUEST_LIMIT_PATTERNS: readonly RegExp[] = [
+  /model[- ]request limit/i,
+  /max(?:imum)? model requests/i,
+  /max_model_requests/i,
+  /max_turn_requests/i,
+  /model requests per turn/i,
+  /reached its limit on model requests/i,
+  /paused at the model-request limit/i
+];
+
 export interface TirionServiceProblem {
   service: string;
   reason: string;
@@ -151,6 +161,17 @@ function buildTask(request: CoderRequest, config: Config): string {
   if (note !== undefined) {
     lines.push("", "## Rule note", "", note);
   }
+  const mentionsCoverage = [...findings, ...item.messages.map((message) => message.message)].some(
+    (text) => text.includes("new_coverage")
+  );
+  if (mentionsCoverage) {
+    lines.push(
+      "",
+      "## Coverage",
+      "",
+      "SonarQube counts only the lines you change, and lines no test runs count against you; make the fix with the fewest changed lines, and, when this task asks for a proof test, make that test run every changed line; do not look for coverage reports."
+    );
+  }
   const proof = config.proof;
   const isProof = proof !== undefined && proof.rules.includes(item.rule);
   if (isProof) {
@@ -182,6 +203,8 @@ function buildTask(request: CoderRequest, config: Config): string {
       `Edit only \`${item.file}\` and create only the new test file at \`${proofFile}\`; change only the faulty behaviour the test shows, keep everything else the same. Do not touch other tests or config.`,
       "",
       "Only edit those files. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
+      "",
+      "Work only inside this folder. Everything known about the problem is written above; do not look for the crew's code, logs, reports or state.",
       ""
     );
   } else {
@@ -192,6 +215,8 @@ function buildTask(request: CoderRequest, config: Config): string {
       `Edit only this file: \`${item.file}\`. Keep behaviour the same. Do not touch tests or config.`,
       "",
       "Only edit the file. Do not run tests, package managers or any network command, because the crew runs the tests afterwards.",
+      "",
+      "Work only inside this folder. Everything known about the problem is written above; do not look for the crew's code, logs, reports or state.",
       ""
     );
   }
@@ -431,14 +456,15 @@ function failureSummary(
 
 function toCoderResult(file: TirionResultFile, changedFiles: string[], config: Config): CoderResult {
   const completed = file.outcome?.status === "completed";
+  const requestLimit = isRequestLimitText(file.error ?? "") || isRequestLimitText(file.final_text ?? "");
   const hasChanges = changedFiles.length > 0;
-  const ok = completed || hasChanges;
+  const ok = completed || (hasChanges && !requestLimit);
   const summary = completed
     ? (file.final_text ?? "")
     : (lastErrorLines(file.error ?? file.final_text ?? "") || "Tirion failed");
   const usage = parseUsage(file, config);
   const result: CoderResult = { ok, summary, changedFiles };
-  if (!completed && hasChanges) result.note = NOT_COMPLETED_NOTE;
+  if (!completed && hasChanges && !requestLimit) result.note = NOT_COMPLETED_NOTE;
   if (usage !== undefined) result.usage = usage;
   return result;
 }
@@ -450,6 +476,10 @@ function usageHasTokens(usage: TirionTurnUsage | undefined): boolean {
     toNumber(usage.cached_input_tokens) > 0 ||
     toNumber(usage.output_tokens) > 0
   );
+}
+
+function isRequestLimitText(text: string): boolean {
+  return REQUEST_LIMIT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 function isTirionServiceText(text: string): boolean {
@@ -495,13 +525,14 @@ export function classifyTirionServiceProblem(
   if (file !== null) {
     if (file.outcome?.status === "completed") return null;
     const errorText = filterErrorText(file.error ?? "");
+    const text = filterErrorText(file.error ?? file.final_text ?? "");
+    if (isRequestLimitText(errorText) || isRequestLimitText(text)) return null;
     if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
       const reason =
         errorText !== "" ? lastErrorLines(errorText) : `Tirion exited with code ${execResult.exitCode}`;
       return { service: "tirion", reason, clearOutage: true };
     }
     if (didWork) return null;
-    const text = filterErrorText(file.error ?? file.final_text ?? "");
     if (
       info.seconds > LONG_RUN_SECONDS &&
       !isClearOutageCause([errorText, text], execResult.exitCode)
@@ -521,6 +552,7 @@ export function classifyTirionServiceProblem(
   }
   const stderr = filterErrorText(execResult.stderr);
   const stdout = filterErrorText(execResult.stdout);
+  if (isRequestLimitText(stderr) || isRequestLimitText(stdout)) return null;
   if (execResult.exitCode === 75) {
     const reason = stderr !== "" ? lastErrorLines(stderr) : "Tirion exited with code 75";
     return { service: "tirion", reason, clearOutage: true };
@@ -598,6 +630,7 @@ async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> 
 }
 
 function tirionArgs(
+  config: Config,
   request: CoderRequest,
   taskPath: string,
   resultPath: string,
@@ -619,6 +652,12 @@ function tirionArgs(
     "--session-id",
     `item-${request.item.id}-try-${request.attempt}`
   ];
+  if (config.tirion.configSet !== undefined) {
+    args.push("--config-set", config.tirion.configSet);
+  }
+  if (config.tirion.maxModelRequests !== undefined) {
+    args.push("--max-model-requests", String(config.tirion.maxModelRequests));
+  }
   if (resumeExisting) args.push("--resume-existing");
   args.push("--format", "result-json", "--result-file", resultPath);
   return args;
@@ -653,7 +692,7 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
   writeFileSync(taskPath, buildTask(request, config));
   const timeoutSeconds = Math.max(1, Math.ceil(config.limits.itemTimeoutMs / 1000));
   const runTirion = (resumeExisting: boolean): Promise<TrackedResult> =>
-    runTracked("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
+    runTracked("tirion", tirionArgs(config, request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
       cwd: dir,
       timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS,
       env: childEnv({ keepTirion: true })

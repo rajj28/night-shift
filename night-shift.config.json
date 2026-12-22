@@ -50,6 +50,8 @@
   },
   "tirion": {
     "modelProfile": "sarvam",
+    "configSet": "night-shift-coder",
+    "maxModelRequests": 60,
     "profiles": {
       "sarvam": {
         "provider": "sarvam",

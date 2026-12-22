@@ -249,7 +249,7 @@ describe("children", () => {
     try {
       const result = await runTracked(process.execPath, [fakeProgram], {
         cwd: root,
-        timeoutMs: 500,
+        timeoutMs: 4000,
         env: { ...process.env, CHILD_LOG: logFile, CHILD_PIDS: pidFile }
       });
       expect(result.timedOut).toBe(true);

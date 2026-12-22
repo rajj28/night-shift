@@ -181,6 +181,19 @@ The integrations file can also set `slack.baseUrl` (http on loopback only), `jir
   ```
 
 - Install and configure Tirion. The Coder runs the `tirion` CLI headless in the item's worktree, so `tirion` must be on `PATH` and its provider credentials must be configured. Set the model profile in `night-shift.config.json` under `tirion.modelProfile` and `tirion.profiles.<name>` with `provider`, `model` and `pricing`. The repo config uses profile `sarvam`: provider `sarvam`, model `deepseekv4.1-flash-1214`, priced in INR.
+- Add the Coder's config set to `~/.tirion/config/user-settings.toml` so Tirion refuses to read the crew's folder or the secrets folder:
+
+  ```toml
+  [config_sets.night-shift-coder.permissions]
+  deny = [
+    "Read(/home/you/night-shift*/**)",
+    "Bash(*/home/you/night-shift*)",
+    "Read(/home/you/night-shift-keys*/**)",
+    "Bash(*/home/you/night-shift-keys*)"
+  ]
+  ```
+
+  Replace `/home/you/night-shift` with the crew's folder and `/home/you/night-shift-keys` with the folder that holds the secret files. Without this config set, `node src/cli.ts check` fails: it runs `tirion --config-set night-shift-coder permissions check read --target <crew folder>/README.md` and requires the decision to be `deny`.
 - Set `GITHUB_TOKEN_FILE` and `SONAR_TOKEN_FILE`. Each variable names a file that holds the secret; never put the secret itself in the environment. `.env.example` shows the shape. The GitHub token needs access to the fork (push, pull requests, checks, merge) and the SonarQube token needs access to the project's issues and scan API. `SARVAM_KEY_FILE` is optional and is used only by the Investigator; without it, items use the plain investigation.
 - Prepare the target clone at `paths.targetDir` (default `../moment-fork`). Its `origin` must point at the configured fork (`rajj28/moment`). The crew creates worktrees under `paths.worktreesDir` and adds that directory to the clone's `.git/info/exclude`. It also keeps a scan clone at `<targetDir>/.worktrees/.scan`.
 - Turn off Automatic Analysis on the target SonarQube Cloud project when `sonar.scan` is `crew`, because the crew scans pull requests itself. With `sonar.scan` set to `automatic`, the crew does not run the scanner and waits for an existing check run.
@@ -224,7 +237,7 @@ Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. 
 ## Known limits
 
 - One item is one file and one rule. Issues that need changes across files, or changes to tests or config, are not handled.
-- There is no sandbox: tests and Tirion run as the same user as the crew.
+- Tests and Tirion run as the same user as the crew. Tirion's deny rules refuse its reads and shell commands that name the crew's folder or the secrets folder; these rules match text, so they are a fence and not an operating-system sandbox.
 - The guard checks the diff with text patterns, not a parser.
 - Retries are capped by `limits.retries` (2), then the item becomes `needs-you` and is left for a human; `resume` does not pick it up again.
 - The gate only accepts a completed `success` check from the `sonarqubecloud` GitHub app on the exact pushed commit. If the app is not installed or the check never appears, the item becomes `needs-you` after two waits.

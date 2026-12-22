@@ -131,6 +131,8 @@ export interface TirionProfile {
 export interface TirionConfig {
   modelProfile: string;
   profiles: Record<string, TirionProfile>;
+  configSet?: string;
+  maxModelRequests?: number;
 }
 
 export interface ProofConfig {
