@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { reapOrphans, recordChildrenIn } from "./children.ts";
 import { loadConfig } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
+import { runDesk } from "./desk.ts";
 import { createForge } from "./forge.ts";
 import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
@@ -119,6 +120,10 @@ interface ParsedArgs {
   shiftId: string | undefined;
   runId: string | undefined;
   maxItems: number | undefined;
+  keysDir: string | undefined;
+  integrationsPath: string | undefined;
+  dryRun: boolean;
+  once: boolean;
   json: boolean;
   help: boolean;
 }
@@ -416,6 +421,10 @@ function parseArgs(argv: string[]): ParsedArgs {
     shiftId: undefined,
     runId: undefined,
     maxItems: undefined,
+    keysDir: undefined,
+    integrationsPath: undefined,
+    dryRun: false,
+    once: false,
     json: false,
     help: false
   };
@@ -431,12 +440,22 @@ function parseArgs(argv: string[]): ParsedArgs {
       parsed.json = true;
       continue;
     }
+    if (arg === "--dry-run") {
+      parsed.dryRun = true;
+      continue;
+    }
+    if (arg === "--once") {
+      parsed.once = true;
+      continue;
+    }
     if (
       arg === "--config" ||
       arg === "--run-id" ||
       arg === "--max-items" ||
       arg === "--shift-config" ||
-      arg === "--shift-id"
+      arg === "--shift-id" ||
+      arg === "--keys" ||
+      arg === "--integrations"
     ) {
       const value = argv[index + 1];
       index += 1;
@@ -445,6 +464,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       else if (arg === "--run-id") parsed.runId = value;
       else if (arg === "--shift-config") parsed.shiftConfigPath = value;
       else if (arg === "--shift-id") parsed.shiftId = value;
+      else if (arg === "--keys") parsed.keysDir = value;
+      else if (arg === "--integrations") parsed.integrationsPath = value;
       else parsed.maxItems = parseMaxItems(value);
       continue;
     }
@@ -466,6 +487,14 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
     if (arg.startsWith("--shift-id=")) {
       parsed.shiftId = arg.slice("--shift-id=".length);
+      continue;
+    }
+    if (arg.startsWith("--keys=")) {
+      parsed.keysDir = arg.slice("--keys=".length);
+      continue;
+    }
+    if (arg.startsWith("--integrations=")) {
+      parsed.integrationsPath = arg.slice("--integrations=".length);
       continue;
     }
     if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
@@ -496,12 +525,17 @@ function usage(): string {
     "  status [RUN_ID]                     Show the current run and queue status",
     "  stop                                Write the STOP file in the state directory",
     "  report [RUN_ID]                     Write the morning report",
+    "  desk [NIGHT]                        Follow a night and tell Slack and Jira",
     "",
     "Options:",
     "  --config PATH                       Config file (default night-shift.config.json)",
     "  --shift-config PATH                 Shift file (default shift.json)",
     "  --shift-id ID                       Shift id to run, resume or report",
     "  --max-items N                       Limit items for this run (kept for resume)",
+    "  --keys DIR                          Folder with slack.txt and jira.txt key files",
+    "  --integrations FILE                 Integrations JSON file",
+    "  --dry-run                           Print what would be sent, without sending",
+    "  --once                              Run a single pass and exit",
     "  --json                              Print JSON where supported"
   ].join("\n");
 }
@@ -623,6 +657,17 @@ export async function main(argv: string[]): Promise<number> {
         if (parsed.json) console.log(JSON.stringify({ stopFile: path }));
         else console.log(`STOP file written to ${path}`);
         return 0;
+      }
+      case "desk": {
+        return await runDesk({
+          ...(parsed.runId !== undefined ? { target: parsed.runId } : {}),
+          ...(parsed.configPath !== undefined ? { configPath: parsed.configPath } : {}),
+          ...(parsed.shiftConfigPath !== undefined ? { shiftConfigPath: parsed.shiftConfigPath } : {}),
+          ...(parsed.keysDir !== undefined ? { keysDir: parsed.keysDir } : {}),
+          ...(parsed.integrationsPath !== undefined ? { integrationsPath: parsed.integrationsPath } : {}),
+          dryRun: parsed.dryRun,
+          once: parsed.once
+        });
       }
       case "report": {
         const useShift =
