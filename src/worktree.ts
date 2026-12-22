@@ -19,6 +19,7 @@ import { runTracked, type TrackedResult } from "./children.ts";
 import { tokenize } from "./command.ts";
 import { readSecret } from "./config.ts";
 import { clearStaleGitLocks } from "./git-recovery.ts";
+import { itemBranch, itemWorktreeName, nightTag } from "./night-tag.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import type {
   CommandResult,
@@ -196,20 +197,26 @@ async function resolveBaseRef(repoRoot: string, baseBranch: string): Promise<str
   return baseBranch;
 }
 
+function nightTagFor(config: Config): string {
+  return nightTag(resolve(process.cwd(), config.paths.stateDir));
+}
+
 function workspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  const tag = nightTagFor(config);
   return {
     itemId: item.id,
-    branch: `night-shift/${item.id}`,
-    path: resolve(repoRoot, config.paths.worktreesDir, item.id),
+    branch: itemBranch(item.id, tag),
+    path: resolve(repoRoot, config.paths.worktreesDir, itemWorktreeName(item.id, tag)),
     baseBranch: config.target.branch
   };
 }
 
 function proofWorkspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  const tag = nightTagFor(config);
   return {
     itemId: `${item.id}-proof`,
     branch: `proof/${item.id}`,
-    path: resolve(repoRoot, config.paths.worktreesDir, `${item.id}-proof`),
+    path: resolve(repoRoot, config.paths.worktreesDir, itemWorktreeName(`${item.id}-proof`, tag)),
     baseBranch: config.target.branch
   };
 }
@@ -406,7 +413,8 @@ function parseRemoteSha(output: string): string | null {
 }
 
 function repoRefs(config: Config, item: Item): string[] {
-  return [`refs/heads/night-shift/${item.id}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
+  const tag = nightTagFor(config);
+  return [`refs/heads/${itemBranch(item.id, tag)}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
 }
 
 async function prepare(

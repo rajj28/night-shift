@@ -30,6 +30,7 @@ import { checkDiff } from "./guard.ts";
 import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
+import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
 import { issuesToItems, type DurableQueue } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
@@ -424,6 +425,10 @@ function runDirFor(config: Config, runId: string): string {
 
 function stateDirFor(config: Config): string {
   return resolve(process.cwd(), config.paths.stateDir);
+}
+
+function nightTagFor(config: Config): string {
+  return nightTag(stateDirFor(config));
 }
 
 function coverageDirFor(config: Config, itemId: string): string {
@@ -1790,7 +1795,7 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   const branch =
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
-      : `night-shift/${item.id}`;
+      : itemBranch(item.id, nightTagFor(deps.config));
   const pushedSha = stringField(previous, "sha") ?? stringField(previous, "commitSha") ?? "";
   const base = deps.config.target.branch;
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
@@ -1878,7 +1883,7 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
   const branch =
     typeof previous.branch === "string" && previous.branch !== ""
       ? previous.branch
-      : `night-shift/${item.id}`;
+      : itemBranch(item.id, nightTagFor(deps.config));
   const expectedSha =
     stringField(previous, "sha") ??
     stringField(previous, "pushedSha") ??
@@ -2755,6 +2760,7 @@ async function runNight(
   resume: boolean
 ): Promise<CrewResult> {
   const now = nowOf(deps);
+  ensureNightTag(stateDirFor(deps.config), now());
   const shouldResume = resume || isInterrupted(deps.ledger.read());
   const startedAt = shouldResume ? nightStart(deps.ledger, now()) : now();
   const nightEnd =

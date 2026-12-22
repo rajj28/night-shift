@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { itemBranch, nightTag } from "../src/night-tag.ts";
 import { RefusedError } from "../src/worktree.ts";
 import { createLessons } from "../src/lessons.ts";
 import { openLedger } from "../src/ledger.ts";
@@ -1501,6 +1502,43 @@ describe("createCrew", () => {
     expect(h.forge.mergeCalls).toEqual([
       { number: 1, sha: "sha-javascript-s7773-src-lib-a-js" }
     ]);
+  });
+
+  it("does not pick up a merged pull request from an earlier night", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    const itemId = "javascript-s7773-src-lib-a-js";
+    h.forge.prs.push({
+      number: 1,
+      url: "https://github.com/rajj28/express/pull/1",
+      branch: `night-shift/${itemId}`,
+      baseBranch: "master",
+      headSha: "old-sha",
+      state: "closed",
+      merged: true
+    });
+    const branchFor = (item: Item): string =>
+      itemBranch(item.id, nightTag(h.config.paths.stateDir));
+    h.workspace.prepare = async (item: Item): Promise<Workspace> => ({
+      itemId: item.id,
+      branch: branchFor(item),
+      path: join(h.repo, ".worktrees", item.id),
+      baseBranch: "master"
+    });
+    h.workspace.push = async (item: Item): Promise<PushResult> => {
+      const sha = `sha-${item.id}`;
+      h.shared.headSha = sha;
+      return { branch: branchFor(item), sha, pushed: true };
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.forge.prs).toHaveLength(2);
+    const created = h.forge.prs[1];
+    expect(created?.branch).toMatch(/^night-shift\/n\d{8}-\d{6}-[0-9a-f]{4}\//);
+    expect(created?.branch).not.toBe(`night-shift/${itemId}`);
+    expect(h.forge.createCalls).toHaveLength(1);
+    expect(h.forge.mergeCalls).toEqual([{ number: 2, sha: `sha-${itemId}` }]);
   });
 
   it("gives up as a service problem when the PR head never reaches the pushed sha", async () => {
