@@ -23,6 +23,7 @@ import type {
   LessonsPort,
   MergeResult,
   PullRequest,
+  PullRequestFindings,
   PushResult,
   RepoInfo,
   ScanBranchInput,
@@ -105,6 +106,10 @@ class FakeSonar implements SonarPort {
   onList?: () => void;
   getIssueError?: (key: string) => unknown;
   countIssues?: (options?: { allRules?: boolean }) => Promise<number>;
+  pullRequestFindingsCalls: number[] = [];
+  pullRequestFindingsResult?: PullRequestFindings;
+  pullRequestFindingsError?: unknown;
+  pullRequestFindingsFor?: (prNumber: number) => PullRequestFindings | undefined;
 
   constructor(issues: SonarIssue[]) {
     this.issues = issues;
@@ -123,6 +128,14 @@ class FakeSonar implements SonarPort {
     const issue = this.issues.find((entry) => entry.key === key);
     if (issue === undefined) throw new Error(`Sonar issue not found: ${key}`);
     return { ...issue };
+  }
+
+  async pullRequestFindings(prNumber: number): Promise<PullRequestFindings> {
+    this.pullRequestFindingsCalls.push(prNumber);
+    if (this.pullRequestFindingsError !== undefined) throw this.pullRequestFindingsError;
+    const custom = this.pullRequestFindingsFor?.(prNumber);
+    if (custom !== undefined) return custom;
+    return this.pullRequestFindingsResult ?? { issues: [], conditions: [] };
   }
 }
 
@@ -711,6 +724,161 @@ describe("createCrew", () => {
     expect(result.merged).toEqual([]);
     expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
     expect(h.forge.mergeCalls).toHaveLength(0);
+  });
+
+  it("passes SonarQube gate findings to the next coder attempt", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsResult = {
+      issues: [
+        {
+          key: "k9",
+          rule: "javascript:S1234",
+          file: "src/lib/a.js",
+          line: 7,
+          message: "Fix this",
+          status: "OPEN"
+        }
+      ],
+      totalIssues: 1,
+      conditions: [
+        { metric: "new_coverage", actual: "72.5", threshold: "80", comparator: "LT" }
+      ]
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls).toHaveLength(2);
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings[0]).toBe("SonarQube check concluded failure");
+    expect(findings).toContain("Quality gate: new_coverage is 72.5, must not be below 80");
+    expect(findings).toContain("New issue javascript:S1234 at src/lib/a.js:7: Fix this");
+    expect(h.sonar.pullRequestFindingsCalls).toEqual([1, 1]);
+    const gateEvent = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "gate");
+    expect(gateEvent?.data?.error).toBe("SonarQube check concluded failure");
+    expect(gateEvent?.data?.findings).toEqual(findings);
+  });
+
+  it("caps gate findings and reports how many more new issues there are", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    const conditions = Array.from({ length: 7 }, (_, index) => ({
+      metric: `metric_${index + 1}`,
+      actual: String(index + 1),
+      threshold: "10",
+      comparator: "GT"
+    }));
+    const issues = Array.from({ length: 12 }, (_, index) => ({
+      key: `k${index + 1}`,
+      rule: `javascript:S${index + 1}`,
+      file: "src/lib/a.js",
+      line: index + 1,
+      message: `message ${index + 1}`,
+      status: "OPEN"
+    }));
+    h.sonar.pullRequestFindingsResult = { issues, totalIssues: 25, conditions };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings).toHaveLength(17);
+    expect(findings[0]).toBe("SonarQube check concluded failure");
+    expect(findings[1]).toBe("Quality gate: metric_1 is 1, must not be above 10");
+    expect(findings[5]).toBe("Quality gate: metric_5 is 5, must not be above 10");
+    expect(findings[6]).toBe("New issue javascript:S1 at src/lib/a.js:1: message 1");
+    expect(findings[15]).toBe("New issue javascript:S10 at src/lib/a.js:10: message 10");
+    expect(findings[16]).toBe("and 15 more new issues");
+    expect(findings.join("\n")).not.toContain("metric_6");
+    expect(findings.join("\n")).not.toContain("javascript:S11");
+  });
+
+  it("sanitizes gate issue messages to one line without secrets", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    const token = `ghp_${"a".repeat(36)}`;
+    h.sonar.pullRequestFindingsResult = {
+      issues: [
+        {
+          key: "k1",
+          rule: "javascript:S1",
+          file: "src/lib/a.js",
+          line: 3,
+          message: `first line\nsecond line\twith   spaces ${token}`,
+          status: "OPEN"
+        }
+      ],
+      totalIssues: 1,
+      conditions: []
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    const findings = h.coder.calls[1]?.findings ?? [];
+    expect(findings).toHaveLength(2);
+    expect(findings[1]).toBe(
+      "New issue javascript:S1 at src/lib/a.js:3: first line second line with spaces [redacted]"
+    );
+    expect(findings[1]).not.toContain(token);
+  });
+
+  it("keeps today's gate findings when the findings call throws", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsError = new Error("boom");
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(false);
+  });
+
+  it("keeps today's gate findings when the port has no findings method", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    (h.sonar as unknown as { pullRequestFindings?: unknown }).pullRequestFindings = undefined;
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+  });
+
+  it("keeps today's gate findings when nothing comes back", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsResult = { issues: [], conditions: [] };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+
+    expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
+  });
+
+  it("does not fetch findings on a passing gate, a missing check or a timeout", async () => {
+    const passing = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    await createCrew(passing.deps, crewOptions(passing, 1)).run(passing.runId);
+    expect(passing.sonar.pullRequestFindingsCalls).toEqual([]);
+
+    const missing = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    missing.forge.checkRunsFor = () => [];
+    await createCrew(missing.deps, {
+      ...crewOptions(missing, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    }).run(missing.runId);
+    expect(missing.sonar.pullRequestFindingsCalls).toEqual([]);
+
+    const timeout = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    timeout.forge.checkStatus = "in_progress";
+    timeout.forge.checkConclusion = null;
+    await createCrew(timeout.deps, {
+      ...crewOptions(timeout, 1),
+      gateTimeoutMs: 100,
+      gatePollMs: 10
+    }).run(timeout.runId);
+    expect(timeout.sonar.pullRequestFindingsCalls).toEqual([]);
   });
 
   it("marks an item needs-you when the issue no longer exists", async () => {

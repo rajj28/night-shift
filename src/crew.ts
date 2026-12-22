@@ -46,6 +46,7 @@ import type {
   LessonRecord,
   LessonsPort,
   PullRequest,
+  PullRequestFindings,
   Queue,
   ScanResult,
   SonarIssue,
@@ -128,6 +129,7 @@ interface GateWaitResult {
   ok: boolean;
   findings: string[];
   missingCheck?: boolean;
+  completedFailure?: boolean;
 }
 
 interface ServiceProblem {
@@ -1154,7 +1156,8 @@ async function waitForGate(ctx: StepContext, sha: string): Promise<GateWaitResul
       if (failed !== undefined) {
         return {
           ok: false,
-          findings: [`SonarQube check concluded ${failed.conclusion ?? "unknown"}`]
+          findings: [`SonarQube check concluded ${failed.conclusion ?? "unknown"}`],
+          completedFailure: true
         };
       }
       if (sonarRuns.every((run) => run.status === "completed" && run.conclusion === "success")) {
@@ -1616,6 +1619,61 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   return result;
 }
 
+const MAX_GATE_CONDITIONS = 5;
+const MAX_GATE_ISSUES = 10;
+
+function formatGateCondition(condition: PullRequestFindings["conditions"][number]): string {
+  let line = `Quality gate: ${condition.metric}`;
+  if (condition.actual !== undefined && condition.actual !== "") {
+    line += ` is ${condition.actual}`;
+  }
+  if (condition.threshold !== undefined && condition.threshold !== "") {
+    const comparator = condition.comparator?.toUpperCase();
+    if (comparator === "GT") line += `, must not be above ${condition.threshold}`;
+    else if (comparator === "LT") line += `, must not be below ${condition.threshold}`;
+    else line += `, required ${condition.threshold}`;
+  }
+  return line;
+}
+
+function formatGateIssue(issue: SonarIssue): string {
+  const location = issue.line === undefined ? issue.file : `${issue.file}:${issue.line}`;
+  return `New issue ${issue.rule} at ${location}: ${issue.message}`;
+}
+
+async function gateFindingsWithDetails(
+  ctx: StepContext,
+  prNumber: number,
+  base: string[]
+): Promise<string[]> {
+  const port = ctx.deps.sonar;
+  if (typeof port.pullRequestFindings !== "function") return base;
+  let result: PullRequestFindings | null | undefined;
+  try {
+    result = await port.pullRequestFindings(prNumber);
+  } catch {
+    return base;
+  }
+  if (result === undefined || result === null) return base;
+  const lines: string[] = [];
+  const conditions = Array.isArray(result.conditions) ? result.conditions : [];
+  for (const condition of conditions.slice(0, MAX_GATE_CONDITIONS)) {
+    lines.push(sanitizeLesson(formatGateCondition(condition)));
+  }
+  const issues = Array.isArray(result.issues) ? result.issues : [];
+  const shown = issues.slice(0, MAX_GATE_ISSUES);
+  for (const issue of shown) {
+    lines.push(sanitizeLesson(formatGateIssue(issue)));
+  }
+  const total =
+    typeof result.totalIssues === "number" && Number.isFinite(result.totalIssues)
+      ? result.totalIssues
+      : issues.length;
+  const more = total - shown.length;
+  if (more > 0) lines.push(sanitizeLesson(`and ${more} more new issues`));
+  return [...base, ...lines];
+}
+
 async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult> {
   const { deps, item } = ctx;
   const previous = contentOf(input);
@@ -1772,14 +1830,19 @@ async function gateStep(ctx: StepContext, input: JsonObject): Promise<StepResult
         findings: gate.findings
       };
     }
+    const shortError = gate.findings[0] ?? `SonarQube check concluded failure`;
+    const findings =
+      gate.completedFailure === true
+        ? await gateFindingsWithDetails(ctx, pr.number, gate.findings)
+        : gate.findings;
     return {
       ok: false,
       prNumber: pr.number,
       prUrl: pr.url,
       headSha,
       gateUrl,
-      findings: gate.findings,
-      error: gate.findings.join("; ")
+      findings,
+      error: shortError
     };
   }
   return { ok: true, prNumber: pr.number, prUrl: pr.url, headSha, gateUrl };
