@@ -1276,6 +1276,56 @@ describe("createCrew", () => {
     expect(logLines.filter((line) => line.includes("service.recovered"))).toHaveLength(1);
   });
 
+  it("caps repeated non-outage coder service waits and marks the item needs-you", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.coder.resultFor = () => ({
+      ok: false,
+      summary: "Tirion exited with code 1 after 420 s without a result",
+      changedFiles: [],
+      serviceProblem: true,
+      service: "tirion",
+      reason: "Tirion exited with code 1 after 420 s without a result"
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(3);
+    expect(h.coder.calls).toHaveLength(4);
+    const item = h.queue.get("javascript-s7773-src-lib-a-js");
+    expect(item?.status).toBe("needs-you");
+    expect(item?.reason).toContain("Tirion exited with code 1");
+  });
+
+  it("keeps waiting on a clear coder outage beyond three waits", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let calls = 0;
+    h.coder.resultFor = () => {
+      calls += 1;
+      if (calls <= 5) {
+        return {
+          ok: false,
+          summary: "provider request failed: HTTP 402",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "provider request failed: HTTP 402"
+        };
+      }
+      return undefined;
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(result.needsYou).toEqual([]);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(5);
+    expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
+  });
+
   it("stops waiting on STOP and resumes the same step without burning a try", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });
     let failed = false;
@@ -1309,16 +1359,27 @@ describe("createCrew", () => {
   });
 
   it("stops waiting at the end of the night without burning a try", async () => {
-    const h = setupHarness({ issues: [defaultIssues()[0]!], nightHours: 0.0001 });
-    h.sonar.getIssueError = () => Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
-    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    let firstAttemptStarted = false;
+    h.sonar.getIssueError = () => {
+      firstAttemptStarted = true;
+      return Object.assign(new Error("HTTP 503 from SonarQube"), { status: 503 });
+    };
+    const nightEnd = new Date(h.now().getTime() + 3_600_000);
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      nightEnd,
+      sleep: async (ms) => {
+        await h.sleep(firstAttemptStarted ? 3_600_001 : ms);
+      }
+    });
     const result = await crew.run(h.runId);
 
     expect(result.stopped).toBe(false);
     expect(result.merged).toEqual([]);
     expect(h.queue.get("javascript-s7773-src-lib-a-js")?.attempts).toBe(1);
     expect(h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "investigate")).toBe(false);
-  });
+  }, 6000);
 
   it("carries the pushed sha through pr to gate and waits for the PR head to match", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });

@@ -29,9 +29,9 @@ describe("stripTrailingSlashes", () => {
 
   it("handles a 50,000-character hostile input quickly", () => {
     const hostile = `${"a".repeat(50_000)}${"/".repeat(50_000)}`;
-    const started = Date.now();
+    const started = performance.now();
     expect(stripTrailingSlashes(hostile)).toBe("a".repeat(50_000));
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
 
@@ -60,9 +60,9 @@ describe("matchesStatusPattern", () => {
 
   it("handles a 50,000-character hostile input quickly", () => {
     const hostile = `status${" ".repeat(50_000)}x`;
-    const started = Date.now();
+    const started = performance.now();
     expect(matchesStatusPattern(hostile)).toBe(false);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
 
@@ -123,8 +123,8 @@ describe("matchesStatusCodes", () => {
     expect(matchesStatusCodes("status 500", ["429", "502", "503", "504"])).toBe(false);
     expect(matchesStatusCodes("xstatus 429", ["429"])).toBe(false);
     const hostile = `status${" ".repeat(50_000)}x`;
-    const started = Date.now();
+    const started = performance.now();
     expect(matchesStatusCodes(hostile, ["429"])).toBe(false);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

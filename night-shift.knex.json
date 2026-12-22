@@ -17,7 +17,7 @@
     "exclusions": "test/**"
   },
   "commands": {
-    "test": "npm run test:unit-only && npm run test:sqlite",
+    "test": "bash -c 'npm run test:unit-only && npm run test:sqlite'",
     "lint": "npm run lint"
   },
   "rules": {
@@ -87,6 +87,7 @@
     "stateDir": "state/knex",
     "runsDir": "runs",
     "worktreesDir": ".worktrees",
-    "targetDir": "../knex-fork"
+    "targetDir": "../knex-fork",
+    "linkNodeModules": true
   }
 }

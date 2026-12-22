@@ -151,14 +151,14 @@ describe("createOmegaInvestigator", () => {
     const model = functionModel({
       respond: () => new Promise(() => undefined)
     });
-    const started = Date.now();
+    const started = performance.now();
     const result = await createOmegaInvestigator(makeConfig(root, { timeoutMs: 50 }), {
       provider: model
     }).investigate({
       item: makeItem(),
       workspace: makeWorkspace(root)
     });
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
 
     expect(result.ok).toBe(false);
     expect(result.reason).toMatch(/timed out/i);
@@ -726,13 +726,13 @@ describe("code fence parsing", () => {
     const model = functionModel({
       respond: () => "```json" + " ".repeat(50_000) + JSON.stringify(BRIEF) + "```"
     });
-    const started = Date.now();
+    const started = performance.now();
     const result = await createOmegaInvestigator(makeConfig(root), { provider: model }).investigate({
       item: makeItem(),
       workspace: makeWorkspace(root)
     });
     expect(result.ok).toBe(true);
     expect(result.brief).toEqual(BRIEF);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

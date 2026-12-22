@@ -1,9 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { main, report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
+import { check, main, report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
 import { openQueue } from "../src/queue.ts";
 import { processIdentity } from "../src/process-id.ts";
@@ -643,6 +643,119 @@ describe("cli", () => {
     expect(events.some((event) => event.kind === "service.recovered")).toBe(true);
     expect(events.some((event) => event.kind === "crew.start-failed")).toBe(false);
     expect(events.some((event) => event.kind === "crew.stopped")).toBe(true);
+  });
+
+  it("check --tests runs the baseline on the base commit and reports each command", async () => {
+    const root = tempDir();
+    const remote = join(root, "github.com", "rajj28", "express.git");
+    mkdirSync(remote, { recursive: true });
+    git(root, ["init", "-q", "--bare", "-b", "master", remote]);
+    const repo = join(root, "express-fork");
+    mkdirSync(join(repo, "src", "lib"), { recursive: true });
+    writeFileSync(join(repo, "src", "lib", "a.js"), "const value = 1;\n");
+    writeFileSync(
+      join(repo, "package.json"),
+      JSON.stringify({ name: "express", engines: { node: ">=22.18" } })
+    );
+    writeFileSync(join(repo, ".gitignore"), "node_modules\n.worktrees\n");
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    git(repo, ["init", "-q", "-b", "master"]);
+    git(repo, ["config", "user.name", "Test"]);
+    git(repo, ["config", "user.email", "test@example.com"]);
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-q", "-m", "initial"]);
+    git(repo, ["remote", "add", "origin", remote]);
+    git(remote, ["fetch", repo, "refs/heads/master:refs/heads/master"]);
+    git(repo, ["fetch", "origin"]);
+    const config = {
+      target: { owner: "rajj28", repo: "express", branch: "master" },
+      github: { apiUrl: "https://api.github.com" },
+      sonar: {
+        hostUrl: "https://sonarcloud.io",
+        organization: "rajj28",
+        projectKey: "rajj28_express",
+        scan: "automatic"
+      },
+      commands: {
+        test: "node -e \"process.exit(0)\"",
+        lint: "node -e \"process.exit(0)\""
+      },
+      rules: { allow: ["javascript:S7773"], include: ["src/lib/"], exclude: [] },
+      limits: { retries: 2, maxChangedLines: 200, itemTimeoutMs: 5000, nightHours: 1 },
+      tirion: {
+        modelProfile: "sarvam",
+        profiles: {
+          sarvam: {
+            provider: "sarvam",
+            model: "deepseekv4.1-flash-1214",
+            pricing: {
+              currency: "INR",
+              inputPerMillion: 14,
+              cachedInputPerMillion: 0.25,
+              outputPerMillion: 55
+            }
+          }
+        }
+      },
+      paths: {
+        stateDir: join(root, "state"),
+        runsDir: join(root, "runs"),
+        worktreesDir: join(root, "worktrees"),
+        targetDir: repo
+      }
+    };
+    const configPath = join(root, "config.json");
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    const shiftConfigPath = join(root, "shift.json");
+    writeFileSync(shiftConfigPath, JSON.stringify({ nightHours: 8, targets: [configPath] }, null, 2));
+    const tirionPath = join(root, "tirion.sh");
+    writeFileSync(tirionPath, "#!/bin/sh\necho tirion 1.0\n");
+    chmodSync(tirionPath, 0o755);
+    const fetch = async (url: string): Promise<Response> => {
+      if (url.includes("/repos/")) {
+        return new Response(JSON.stringify({ permissions: { push: true } }), { status: 200 });
+      }
+      if (url.includes("/api/authentication/validate")) {
+        return new Response(JSON.stringify({ valid: true }), { status: 200 });
+      }
+      if (url.includes("/api/components/show")) {
+        const component = new URL(url).searchParams.get("component") ?? "";
+        return new Response(JSON.stringify({ component: { key: component } }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+    const options = {
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin: tirionPath
+    };
+    const baselinePath = join(root, "worktrees", "baseline-check");
+
+    const withoutTests = await check(options);
+    expect(withoutTests.ok).toBe(true);
+    expect(withoutTests.results.some((result) => result.check.startsWith("baseline"))).toBe(false);
+    expect(existsSync(baselinePath)).toBe(false);
+
+    const withTests = await check({ ...options, tests: true });
+    expect(withTests.ok).toBe(true);
+    const baseline = withTests.results.filter((result) => result.check.startsWith("baseline"));
+    expect(baseline.map((result) => result.check)).toEqual(["baseline-test", "baseline-lint"]);
+    expect(baseline.every((result) => result.ok)).toBe(true);
+    expect(baseline.every((result) => /^\d+ms$/.test(result.detail))).toBe(true);
+    expect(existsSync(baselinePath)).toBe(false);
+
+    config.commands.test = "node -e \"console.error('baseline boom'); process.exit(1)\"";
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    const failing = await check({ ...options, tests: true });
+    expect(failing.ok).toBe(false);
+    const failedTest = failing.results.find((result) => result.check === "baseline-test");
+    expect(failedTest?.ok).toBe(false);
+    expect(failedTest?.detail).toContain("baseline boom");
+    expect(failedTest?.detail).toMatch(/\d+ms/);
+    expect(existsSync(baselinePath)).toBe(false);
   });
 
   it("keeps the same run id after a failed start check", async () => {

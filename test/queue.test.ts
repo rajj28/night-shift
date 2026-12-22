@@ -324,10 +324,10 @@ describe("issuesToItems", () => {
     const edge = issuesToItems([issue("k2", "javascript:S7773", "src/lib/---a.js---")], config());
     expect(edge[0]?.id).toBe("javascript-s7773-src-lib-a-js");
     const hostileFile = `src/lib/${"-".repeat(50_000)}a${"-".repeat(50_000)}`;
-    const started = Date.now();
+    const started = performance.now();
     const hostile = issuesToItems([issue("k3", "javascript:S7773", hostileFile)], config());
     expect(hostile[0]?.id).toBe("javascript-s7773-src-lib-a");
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 
   it("sorts files by code units, not locale", () => {
@@ -349,8 +349,8 @@ describe("compareStrings", () => {
     expect(compareStrings("a", "a")).toBe(0);
     expect(compareStrings("", "a")).toBe(-1);
     const hostile = "a".repeat(50_000);
-    const started = Date.now();
+    const started = performance.now();
     expect(compareStrings(hostile, `${hostile}b`)).toBe(-1);
-    expect(Date.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });

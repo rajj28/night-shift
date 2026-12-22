@@ -27,7 +27,7 @@ import type {
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
 import { checkDiff } from "./guard.ts";
-import { stripTrailingSlashes } from "./http.ts";
+import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
@@ -249,12 +249,101 @@ function shortReason(text: string): string {
   return clean.length > 200 ? clean.slice(0, 200) : clean;
 }
 
-function serviceResult(service: string, reason: string): StepResult {
+function isClearOutageReason(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  if (lower.includes("provider request failed")) return true;
+  if (
+    lower.includes("rate limit") ||
+    lower.includes("rate-limit") ||
+    lower.includes("too many requests")
+  ) {
+    return true;
+  }
+  if (
+    lower.includes("insufficient credit") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("quota")
+  ) {
+    return true;
+  }
+  if (lower.includes("connection refused") || lower.includes("connection reset")) return true;
+  if (
+    lower.includes("econnrefused") ||
+    lower.includes("econnreset") ||
+    lower.includes("enotfound") ||
+    lower.includes("eai_again") ||
+    lower.includes("etimedout")
+  ) {
+    return true;
+  }
+  if (
+    lower.includes("fetch failed") ||
+    lower.includes("socket hang up") ||
+    lower.includes("network") ||
+    lower.includes("dns")
+  ) {
+    return true;
+  }
+  if (lower.includes("service unavailable") || lower.includes("overloaded")) return true;
+  if (
+    lower.includes("unauthorized") ||
+    lower.includes("forbidden") ||
+    lower.includes("payment required") ||
+    lower.includes("invalid api key") ||
+    lower.includes("authentication")
+  ) {
+    return true;
+  }
+  if (
+    lower.includes("http 401") ||
+    lower.includes("http 402") ||
+    lower.includes("http 403") ||
+    lower.includes("http 429") ||
+    lower.includes("http 5")
+  ) {
+    return true;
+  }
+  return matchesStatusPattern(reason);
+}
+
+function coderServiceWaitCapReached(deps: CrewDeps, item: Item, attempt: number): boolean {
+  const events = deps.ledger.read();
+  const prior: LedgerEvent[] = [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.kind === "service.recovered") break;
+    if (event.kind !== "service.waiting") continue;
+    if (event.itemId !== item.id || event.attempt !== attempt || event.step !== "code") break;
+    prior.push(event);
+    if (prior.length >= 3) break;
+  }
+  if (prior.length < 3) return false;
+  return prior.every((event) => {
+    const data = isRecord(event.data) ? event.data : {};
+    const clearOutage =
+      typeof data.clearOutage === "boolean"
+        ? data.clearOutage
+        : isClearOutageReason(stringField(data, "reason") ?? "");
+    const workedSeconds =
+      typeof data.workedSeconds === "number" && Number.isFinite(data.workedSeconds)
+        ? data.workedSeconds
+        : 0;
+    return !clearOutage || workedSeconds > 60;
+  });
+}
+
+function serviceResult(
+  service: string,
+  reason: string,
+  extra: Record<string, unknown> = {}
+): StepResult {
   return {
     ok: false,
     serviceProblem: true,
     service,
-    reason: shortReason(reason)
+    reason: shortReason(reason),
+    ...extra
   };
 }
 
@@ -1544,7 +1633,13 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     ...(brief !== undefined ? { brief } : {})
   });
   if (result.serviceProblem === true) {
-    return serviceResult(result.service ?? "tirion", result.reason ?? result.summary);
+    const details = result as unknown as { clearOutage?: unknown; workedSeconds?: unknown };
+    const extra: Record<string, unknown> = {};
+    if (typeof details.clearOutage === "boolean") extra.clearOutage = details.clearOutage;
+    if (typeof details.workedSeconds === "number" && Number.isFinite(details.workedSeconds)) {
+      extra.workedSeconds = details.workedSeconds;
+    }
+    return serviceResult(result.service ?? "tirion", result.reason ?? result.summary, extra);
   }
   const data: StepResult = {
     ok: result.ok,
@@ -2160,7 +2255,15 @@ function activateItem(deps: CrewDeps, item: Item): Item {
 type StepOutcome =
   | { kind: "done"; outcome: ItemOutcome }
   | { kind: "retry"; item: Item }
-  | { kind: "service"; service: string; reason: string; step: StepName; missingCheck?: boolean };
+  | {
+      kind: "service";
+      service: string;
+      reason: string;
+      step: StepName;
+      missingCheck?: boolean;
+      clearOutage?: boolean;
+      workedSeconds?: number;
+    };
 
 async function handleStepOutcome(
   deps: CrewDeps,
@@ -2191,7 +2294,32 @@ async function handleStepOutcome(
       }
       return { kind: "service", service, reason, step, missingCheck: true };
     }
-    return { kind: "service", service, reason, step };
+    const clearOutage =
+      typeof content.clearOutage === "boolean"
+        ? content.clearOutage
+        : isClearOutageReason(reason);
+    const workedSeconds =
+      typeof content.workedSeconds === "number" && Number.isFinite(content.workedSeconds)
+        ? content.workedSeconds
+        : 0;
+    const capWorthy = !clearOutage || workedSeconds > 60;
+    if (
+      step === "code" &&
+      service === "tirion" &&
+      capWorthy &&
+      coderServiceWaitCapReached(deps, item, item.attempts)
+    ) {
+      content = {
+        ...content,
+        ok: false,
+        serviceProblem: false,
+        findings: [reason],
+        error: reason,
+        retryable: true
+      };
+    } else {
+      return { kind: "service", service, reason, step, clearOutage, workedSeconds };
+    }
   }
   if (content.ok === true) {
     if (step === "merge") {
@@ -2319,6 +2447,8 @@ async function processItem(
         waitMs
       };
       if (outcome.missingCheck === true) waitData.missingCheck = true;
+      if (outcome.clearOutage !== undefined) waitData.clearOutage = outcome.clearOutage;
+      if (outcome.workedSeconds !== undefined) waitData.workedSeconds = outcome.workedSeconds;
       deps.ledger.append({
         ts: nowOf(deps)().toISOString(),
         runId,

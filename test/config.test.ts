@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -99,6 +99,70 @@ describe("loadConfig", () => {
     });
   });
 
+  it("defaults paths.linkNodeModules to false and accepts a boolean", () => {
+    const dir = tempDir();
+    expect(loadConfig(writeConfig(dir, validConfig())).paths.linkNodeModules).toBe(false);
+
+    const enabled = validConfig();
+    (enabled.paths as Record<string, unknown>).linkNodeModules = true;
+    expect(loadConfig(writeConfig(dir, enabled)).paths.linkNodeModules).toBe(true);
+
+    const bad = validConfig();
+    (bad.paths as Record<string, unknown>).linkNodeModules = "yes";
+    expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/paths\.linkNodeModules/);
+  });
+
+  it("rejects unquoted shell operators in commands and proof.command", () => {
+    const dir = tempDir();
+    const cases: [string, (config: Record<string, unknown>) => void][] = [
+      ["commands.test", (config) => {
+        (config.commands as Record<string, unknown>).test = "npm test && npm run lint";
+      }],
+      ["commands.lint", (config) => {
+        (config.commands as Record<string, unknown>).lint = "npm run lint || true";
+      }],
+      ["commands.test", (config) => {
+        (config.commands as Record<string, unknown>).test = "npm test; npm run lint";
+      }],
+      ["commands.lint", (config) => {
+        (config.commands as Record<string, unknown>).lint = "npm run lint | tee log";
+      }]
+    ];
+    for (const [path, mutate] of cases) {
+      const config = validConfig();
+      mutate(config);
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(
+        new RegExp(`${path.replace(".", "\\.")}.*bash -c`)
+      );
+    }
+    const proof = validConfig();
+    proof.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file} && echo done",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, proof))).toThrow(/proof\.command.*bash -c/);
+  });
+
+  it("accepts a bash -c command with quoted shell operators", () => {
+    const dir = tempDir();
+    const config = validConfig();
+    (config.commands as Record<string, unknown>).test =
+      "bash -c 'npm run test:unit-only && npm run test:sqlite'";
+    (config.commands as Record<string, unknown>).lint = 'bash -c "npm run lint || true"';
+    config.proof = {
+      rules: ["javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "bash -c 'node --test {file}; echo done'",
+      hint: "Use node:test."
+    };
+    const loaded = loadConfig(writeConfig(dir, config));
+    expect(loaded.commands.test).toBe("bash -c 'npm run test:unit-only && npm run test:sqlite'");
+    expect(loaded.commands.lint).toBe('bash -c "npm run lint || true"');
+    expect(loaded.proof?.command).toBe("bash -c 'node --test {file}; echo done'");
+  });
+
   it("defaults sonar.sources and sonar.exclusions and accepts custom values", () => {
     const dir = tempDir();
     const defaults = loadConfig(writeConfig(dir, validConfig()));
@@ -129,7 +193,7 @@ describe("loadConfig", () => {
     expect(knex.sonar.sources).toBe("lib");
     expect(knex.sonar.exclusions).toBe("test/**");
     expect(knex.commands).toEqual({
-      test: "npm run test:unit-only && npm run test:sqlite",
+      test: "bash -c 'npm run test:unit-only && npm run test:sqlite'",
       lint: "npm run lint"
     });
     expect(knex.rules.allow).toEqual([
@@ -195,7 +259,7 @@ describe("loadConfig", () => {
     expect(nodemailer.proof).toEqual({
       rules: ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
       file: "test/night-shift/{id}-test.ts",
-      command: "node --import tsx --test {file}",
+      command: "bash -c 'node scripts/build.js --generate-only && node --import tsx --test {file}'",
       hint: expect.stringContaining("node:test"),
       timeoutMs: 120000
     });
@@ -205,6 +269,25 @@ describe("loadConfig", () => {
     expect(nodemailer.rules.allow.some((rule) => rule.startsWith("javascript:"))).toBe(false);
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
+    expect(nodemailer.paths.linkNodeModules).toBe(true);
+    expect(knex.paths.linkNodeModules).toBe(true);
+  });
+
+  it("accepts every night-shift config in the repository root", () => {
+    const files = readdirSync(process.cwd())
+      .filter((name) => /^night-shift.*\.json$/.test(name))
+      .sort();
+    expect(files).toContain("night-shift.config.json");
+    expect(files).toContain("night-shift.knex.json");
+    expect(files).toContain("night-shift.nodemailer.json");
+    for (const name of files) {
+      expect(() => loadConfig(join(process.cwd(), name))).not.toThrow();
+    }
+    const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
+    expect(nodemailer.proof?.command).toContain("--generate-only");
+    expect(nodemailer.paths.linkNodeModules).toBe(true);
+    const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
+    expect(knex.paths.linkNodeModules).toBe(true);
   });
 
   it("defaults sonar.scan to automatic and rejects unknown modes", () => {
