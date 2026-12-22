@@ -11,11 +11,16 @@ import { writeJsonAtomic } from "../src/store.ts";
 import type {
   CheckRun,
   CoderPort,
+  CoderRequest,
   CommandResult,
   CommitResult,
   Config,
   CreatePullRequestInput,
   ForgePort,
+  InvestigationBrief,
+  InvestigatorPort,
+  InvestigatorRequest,
+  InvestigatorResult,
   Item,
   MergeResult,
   PullRequest,
@@ -228,9 +233,11 @@ class FakeWorkspace implements WorkspacePort {
 
 class FakeCoder implements CoderPort {
   calls = 0;
+  requests: CoderRequest[] = [];
 
-  async fix(request: { item: Item }) {
+  async fix(request: CoderRequest) {
     this.calls += 1;
+    this.requests.push(request);
     return {
       ok: true,
       summary: "fixed",
@@ -240,7 +247,32 @@ class FakeCoder implements CoderPort {
   }
 }
 
-function setupCliHarness(): CliHarness {
+const CLI_BRIEF: InvestigationBrief = {
+  wrong: "The variable is unused.",
+  cause: "It was left behind after a refactor.",
+  mustNotChange: ["public API"],
+  tests: ["test/foo.test.js"],
+  risk: "low",
+  riskReason: "Only removes an unused local."
+};
+
+class FakeInvestigator implements InvestigatorPort {
+  calls: InvestigatorRequest[] = [];
+  result: InvestigatorResult = {
+    ok: true,
+    brief: { ...CLI_BRIEF },
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5
+  };
+
+  async investigate(request: InvestigatorRequest): Promise<InvestigatorResult> {
+    this.calls.push(request);
+    return { ...this.result };
+  }
+}
+
+function setupCliHarness(options: { investigator?: boolean } = {}): CliHarness {
   const root = tempDir();
   const repo = join(root, "repo");
   mkdirSync(join(repo, "src", "lib"), { recursive: true });
@@ -283,6 +315,9 @@ function setupCliHarness(): CliHarness {
         }
       }
     },
+    ...(options.investigator === true
+      ? { investigator: { baseUrl: "https://api.sarvam.ai/v2", maxModelCalls: 6, timeoutMs: 60000 } }
+      : {}),
     paths: {
       stateDir: join(root, "state"),
       runsDir: join(root, "runs"),
@@ -551,6 +586,42 @@ describe("cli", () => {
     await expect(resume({ configPath: h.configPath, ports: h.ports })).rejects.toThrow(
       /No run to resume/
     );
+  });
+
+  it("uses the investigator port and passes its brief to the coder", async () => {
+    const h = setupCliHarness({ investigator: true });
+    const investigator = new FakeInvestigator();
+    h.ports.investigator = investigator;
+    const result = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(result.merged).toHaveLength(1);
+    expect(investigator.calls).toHaveLength(1);
+    expect(h.coder.requests[0]?.brief).toEqual(CLI_BRIEF);
+    const events = openLedger(join(h.root, "runs", result.runId)).read();
+    const investigate = events.find(
+      (event) => event.kind === "step.finished" && event.step === "investigate"
+    );
+    expect(investigate?.data?.investigator).toMatchObject({ mode: "agent" });
+  });
+
+  it("does not create the real investigator when a coder port is given", async () => {
+    const h = setupCliHarness({ investigator: true });
+    const result = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(result.merged).toHaveLength(1);
+    const events = openLedger(join(h.root, "runs", result.runId)).read();
+    const investigate = events.find(
+      (event) => event.kind === "step.finished" && event.step === "investigate"
+    );
+    expect(investigate?.data?.investigator).toBeUndefined();
   });
 
   it("keeps the same run id after a failed start check", async () => {

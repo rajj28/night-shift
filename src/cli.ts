@@ -5,6 +5,7 @@ import { reapOrphans, recordChildrenIn } from "./children.ts";
 import { loadConfig } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
+import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
@@ -35,6 +36,7 @@ import type {
   CrewDeps,
   CrewResult,
   ForgePort,
+  InvestigatorPort,
   LedgerEvent,
   ScanPort,
   SonarPort,
@@ -46,6 +48,7 @@ export interface CliPorts {
   forge?: ForgePort;
   workspace?: WorkspacePort;
   coder?: CoderPort;
+  investigator?: InvestigatorPort;
   scan?: ScanPort;
 }
 
@@ -239,8 +242,14 @@ function buildDeps(
     options.ports?.workspace ??
     createWorkspace(config, { repoDir: resolve(process.cwd(), config.paths.targetDir) });
   const coder = options.ports?.coder ?? createTirionCoder(config);
+  const investigator =
+    options.ports?.investigator ??
+    (config.investigator !== undefined && options.ports?.coder === undefined
+      ? createOmegaInvestigator(config)
+      : undefined);
   const scan = options.ports?.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
+  if (investigator !== undefined) deps.investigator = investigator;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

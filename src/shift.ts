@@ -4,6 +4,7 @@ import { reapOrphans, recordChildrenIn, runTracked } from "./children.ts";
 import { loadConfig, readSecret } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
+import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock, type StateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
@@ -19,6 +20,7 @@ import type {
   CrewDeps,
   CrewResult,
   ForgePort,
+  InvestigatorPort,
   LedgerEvent,
   ScanPort,
   SonarPort,
@@ -50,6 +52,7 @@ export interface ShiftPorts {
   forge?: ForgePort;
   workspace?: WorkspacePort;
   coder?: CoderPort;
+  investigator?: InvestigatorPort;
   scan?: ScanPort;
 }
 
@@ -434,7 +437,7 @@ function redactText(text: string, secrets: string[], maxLength = 500): string {
 
 function secretsFromEnv(): string[] {
   const secrets: string[] = [];
-  for (const name of ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE"]) {
+  for (const name of ["GITHUB_TOKEN_FILE", "SONAR_TOKEN_FILE", "SARVAM_KEY_FILE"]) {
     try {
       secrets.push(readSecret(name));
     } catch {
@@ -483,8 +486,14 @@ function buildDepsForTarget(
     ports.workspace ??
     createWorkspace(config, { repoDir: resolve(process.cwd(), config.paths.targetDir) });
   const coder = ports.coder ?? createTirionCoder(config);
+  const investigator =
+    ports.investigator ??
+    (config.investigator !== undefined && ports.coder === undefined
+      ? createOmegaInvestigator(config)
+      : undefined);
   const scan = ports.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
+  if (investigator !== undefined) deps.investigator = investigator;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }
