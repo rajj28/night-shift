@@ -1,11 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
+import { main, report, resume, run, status, stop, type CliPorts } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
 import { openQueue } from "../src/queue.ts";
+import { processIdentity } from "../src/process-id.ts";
+import { writeJsonAtomic } from "../src/store.ts";
 import type {
   CheckRun,
   CoderPort,
@@ -100,8 +102,14 @@ class FakeForge implements ForgePort {
   prs: PullRequest[] = [];
   mergeCalls: { number: number; sha: string }[] = [];
   headSha = "";
+  failGetRepoOnce?: Error;
 
   async getRepo(): Promise<RepoInfo> {
+    if (this.failGetRepoOnce !== undefined) {
+      const error = this.failGetRepoOnce;
+      this.failGetRepoOnce = undefined;
+      throw error;
+    }
     return {
       owner: "rajj28",
       name: "express",
@@ -404,7 +412,8 @@ describe("cli", () => {
     const second = await resume({
       configPath: h.configPath,
       ports: h.ports,
-      crewOptions: { ...FAST_CREW, maxItems: 2 }
+      maxItems: 2,
+      crewOptions: FAST_CREW
     });
     expect(second.runId).toBe(first.runId);
     expect(second.merged).toHaveLength(2);
@@ -412,6 +421,75 @@ describe("cli", () => {
     expect(events.some((event) => event.kind === "crew.resumed")).toBe(true);
     const queue = openQueue(join(h.root, "state"));
     expect(queue.list().every((item) => item.status === "merged")).toBe(true);
+  });
+
+  it("keeps the run limit across resume and lets an explicit limit win", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(first.merged).toHaveLength(1);
+    const optionsPath = join(h.root, "runs", first.runId, "run-options.json");
+    expect(JSON.parse(readFileSync(optionsPath, "utf8"))).toEqual({ maxItems: 1 });
+
+    const second = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      crewOptions: FAST_CREW
+    });
+    expect(second.runId).toBe(first.runId);
+    expect(second.merged).toHaveLength(1);
+    expect(h.coder.calls).toBe(1);
+
+    const third = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 2,
+      crewOptions: FAST_CREW
+    });
+    expect(third.runId).toBe(first.runId);
+    expect(third.merged).toHaveLength(2);
+    expect(h.coder.calls).toBe(2);
+    expect(JSON.parse(readFileSync(optionsPath, "utf8"))).toEqual({ maxItems: 2 });
+  });
+
+  it("treats an invalid run-options file as no stored limit", async () => {
+    const h = setupCliHarness();
+    const first = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    writeFileSync(join(h.root, "runs", first.runId, "run-options.json"), "{ not json");
+    const second = await resume({
+      configPath: h.configPath,
+      ports: h.ports,
+      crewOptions: { ...FAST_CREW, maxItems: 2 }
+    });
+    expect(second.merged).toHaveLength(2);
+  });
+
+  it("main passes --max-items to resume", async () => {
+    const h = setupCliHarness();
+    const config = JSON.parse(readFileSync(h.configPath, "utf8")) as Config;
+    config.paths.targetDir = join(h.root, "missing-repo");
+    const configPath = join(h.root, "config-missing.json");
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(
+      join(h.root, "state", "current-run.json"),
+      JSON.stringify({ runId: "night-main", startedAt: new Date().toISOString() })
+    );
+    const code = await main(["resume", "--config", configPath, "--max-items", "2"]);
+    expect(code).toBe(1);
+    const stored = JSON.parse(
+      readFileSync(join(h.root, "runs", "night-main", "run-options.json"), "utf8")
+    );
+    expect(stored).toEqual({ maxItems: 2 });
   });
 
   it("starts a new run when the current run already stopped", async () => {
@@ -441,6 +519,66 @@ describe("cli", () => {
     expect(existsSync(path)).toBe(true);
     const currentStatus = await status({ configPath: h.configPath });
     expect(currentStatus.stopFile).toBe(true);
+  });
+
+  it("reaps an orphan recorded in the state dir before the workspace port's first call", async () => {
+    const h = setupCliHarness();
+    const stateDir = join(h.root, "state");
+    const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore"
+    });
+    const pid = orphan.pid!;
+    try {
+      const identity = processIdentity(pid);
+      expect(identity).not.toBeNull();
+      const recordPath = join(stateDir, "children", `${pid}.json`);
+      writeJsonAtomic(recordPath, {
+        pid,
+        startTime: identity!.startTime,
+        bootId: identity!.bootId,
+        program: "node"
+      });
+      let orphanGoneAtPrepare = false;
+      const base = h.ports.workspace!;
+      const workspace: WorkspacePort = {
+        prepare: async (item) => {
+          orphanGoneAtPrepare = processIdentity(pid) === null;
+          return base.prepare(item);
+        },
+        diff: (item) => base.diff(item),
+        run: (item, command, timeoutMs) => base.run(item, command, timeoutMs),
+        commit: (item, message) => base.commit(item, message),
+        push: (item) => base.push(item),
+        cleanup: (item) => base.cleanup(item),
+        prepareProof: (item) => base.prepareProof(item),
+        copyProofFile: (item, relativePath) => base.copyProofFile(item, relativePath),
+        runProof: (item, command, timeoutMs) => base.runProof(item, command, timeoutMs),
+        cleanupProof: (item) => base.cleanupProof(item),
+        proofFileExists: (item, relativePath) => base.proofFileExists(item, relativePath)
+      };
+      const result = await run({
+        configPath: h.configPath,
+        ports: { ...h.ports, workspace },
+        maxItems: 1,
+        crewOptions: FAST_CREW
+      });
+      expect(result.merged).toHaveLength(1);
+      expect(orphanGoneAtPrepare).toBe(true);
+      expect(processIdentity(pid)).toBeNull();
+      expect(existsSync(recordPath)).toBe(false);
+    } finally {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // The group may already be gone.
+      }
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // The process may already be gone.
+      }
+    }
   });
 
   it("throws when resuming with no current run", async () => {
@@ -484,5 +622,34 @@ describe("cli", () => {
       (event) => event.kind === "step.finished" && event.step === "investigate"
     );
     expect(investigate?.data?.investigator).toBeUndefined();
+  });
+
+  it("keeps the same run id after a failed start check", async () => {
+    const h = setupCliHarness();
+    h.forge.failGetRepoOnce = new Error("network down");
+    await expect(
+      run({ configPath: h.configPath, ports: h.ports, maxItems: 1, crewOptions: FAST_CREW })
+    ).rejects.toThrow(/network down/);
+    const current = JSON.parse(
+      readFileSync(join(h.root, "state", "current-run.json"), "utf8")
+    ) as { runId: string };
+    const events = openLedger(join(h.root, "runs", current.runId)).read();
+    expect(events.some((event) => event.kind === "crew.start-failed")).toBe(true);
+    expect(events.some((event) => event.kind === "crew.stopped")).toBe(false);
+    const currentStatus = await status({ configPath: h.configPath });
+    expect(currentStatus.runId).toBe(current.runId);
+    expect(currentStatus.stopped).toBe(false);
+
+    const second = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    expect(second.runId).toBe(current.runId);
+    expect(second.merged).toHaveLength(1);
+    const after = openLedger(join(h.root, "runs", current.runId)).read();
+    expect(after.some((event) => event.kind === "crew.started")).toBe(true);
+    expect(after.some((event) => event.kind === "crew.stopped")).toBe(true);
   });
 });

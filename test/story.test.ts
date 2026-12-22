@@ -658,6 +658,67 @@ describe("story", () => {
     expect(buildStory(events)).not.toContain("went down");
   });
 
+  it("reports a failed start check that later started without counting a crash", () => {
+    const events = [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.start-failed", data: { error: "network down" } }),
+      event({ ts: "2026-01-02T00:00:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({ ts: "2026-01-02T00:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),
+      event({ ts: "2026-01-02T00:30:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ];
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("- The crew could not start: network down. It started on a later try.");
+    expect(markdown).toContain("- Crashes survived: 0");
+    expect(markdown).toContain("- Time the crew was running: 0.50 h");
+    expect(markdown).toContain("- Total time from first to last event: 2.50 h");
+    expect(buildStory(events)).not.toContain("went down");
+  });
+
+  it("counts one crash when a start check fails after the crew started", () => {
+    const events = [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),
+      event({ ts: "2026-01-01T22:10:00.000Z", agent: "dispatcher", kind: "crew.start-failed", data: { error: "network down" } }),
+      event({ ts: "2026-01-01T22:20:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({ ts: "2026-01-01T22:30:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ];
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("- Crashes survived: 1");
+    expect(markdown).toContain("- The crew could not start: network down. It started on a later try.");
+  });
+
+  it("counts one crash and keeps the before counts when killed during the opening scan", () => {
+    const events = [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "scan.started", data: { scanKind: "branch" } }),
+      event({ ts: "2026-01-02T00:00:00.000Z", agent: "dispatcher", kind: "scan.started", data: { scanKind: "branch" } }),
+      event({ ts: "2026-01-02T00:00:00.000Z", agent: "dispatcher", kind: "scan.finished", data: { scanKind: "branch", result: "success" } }),
+      event({ ts: "2026-01-02T00:00:00.000Z", agent: "dispatcher", kind: "crew.resumed" }),
+      event({
+        ts: "2026-01-02T00:00:00.000Z",
+        agent: "dispatcher",
+        kind: "crew.started",
+        data: { repo: "express", sonarBefore: 10, sonarBeforeAll: 15, sonarIssues: 10, sonarIssuesAll: 15, sonarSources: "src" }
+      }),
+      event({ ts: "2026-01-02T00:30:00.000Z", agent: "dispatcher", kind: "crew.stopped", data: { sonarAfter: 8, sonarAfterAll: 12 } })
+    ];
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("- Crashes survived: 1");
+    expect(markdown).toContain("- Open issues in src (all rules): before 15, after 12");
+    expect(markdown).toContain("- Open issues in src (allowed rules only): before 10, after 8");
+    expect(markdown).toContain("- Time the crew was running: 0.50 h");
+    expect(markdown).toContain("- Total time from first to last event: 2.50 h");
+  });
+
+  it("says the shift stopped with an error when only a failed start check is recorded", () => {
+    const events = [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.start-failed", data: { error: "network down" } })
+    ];
+    const story = buildStory(events);
+    expect(story).toContain("The shift stopped with an error.");
+    expect(story).not.toContain("does not show the shift ending");
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("- The crew could not start: network down.");
+    expect(markdown).toContain("- Crashes survived: 0");
+  });
+
   it("prints needs-you items with a PR and gate, or with the SonarQube finding when there is none", () => {
     const events = [
       event({ agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),

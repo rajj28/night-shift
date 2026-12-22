@@ -28,6 +28,7 @@ export type LedgerKind =
   | "handoff"
   | "crew.started"
   | "crew.resumed"
+  | "crew.start-failed"
   | "crew.stopped"
   | "item.merged"
   | "item.needs-you"

@@ -1,8 +1,18 @@
-import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { runTracked, type TrackedResult } from "./children.ts";
 import { readSecret } from "./config.ts";
+import { clearStaleGitLocks } from "./git-recovery.ts";
 import type {
   Config,
   ScanBranchInput,
@@ -25,19 +35,6 @@ export interface ScanOptions {
   taskTimeoutMs?: number;
   taskPollMs?: number;
   targetDir?: string;
-}
-
-interface ExecOptions {
-  cwd: string;
-  timeoutMs: number;
-  env?: NodeJS.ProcessEnv;
-}
-
-interface ExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
 }
 
 interface GitOptions {
@@ -203,42 +200,11 @@ export function resolveScannerBin(): string {
   return join(dirname(packagePath), "bin", "sonar-scanner.js");
 }
 
-function runFile(file: string, args: string[], options: ExecOptions): Promise<ExecResult> {
-  return new Promise((resolveResult) => {
-    execFile(
-      file,
-      args,
-      {
-        cwd: options.cwd,
-        timeout: options.timeoutMs,
-        killSignal: "SIGKILL",
-        maxBuffer: 10 * 1024 * 1024,
-        env: options.env ?? process.env
-      },
-      (error, stdout, stderr) => {
-        if (error === null) {
-          resolveResult({ exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false });
-          return;
-        }
-        const killed = (error as { killed?: boolean }).killed === true;
-        const code = (error as { code?: unknown }).code;
-        const exitCode = typeof code === "number" ? code : 1;
-        resolveResult({
-          exitCode,
-          stdout: String(stdout),
-          stderr: String(stderr) || error.message,
-          timedOut: killed
-        });
-      }
-    );
-  });
-}
-
 async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   const retries = options.retries ?? 0;
   let lastMessage = "";
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const result = await runFile("git", args, {
+    const result = await runTracked("git", args, {
       cwd,
       timeoutMs: GIT_TIMEOUT_MS,
       env: options.env
@@ -251,7 +217,7 @@ async function git(cwd: string, args: string[], options: GitOptions = {}): Promi
 }
 
 async function refExists(cwd: string, ref: string): Promise<boolean> {
-  const result = await runFile("git", ["rev-parse", "--verify", "--quiet", ref], {
+  const result = await runTracked("git", ["rev-parse", "--verify", "--quiet", ref], {
     cwd,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -282,7 +248,7 @@ function isOrdinaryClone(path: string): boolean {
 }
 
 async function isInsideWorkTree(path: string): Promise<boolean> {
-  const result = await runFile("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
+  const result = await runTracked("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
     cwd: path,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -290,7 +256,7 @@ async function isInsideWorkTree(path: string): Promise<boolean> {
 }
 
 async function originUrlOf(targetDir: string): Promise<string> {
-  const result = await runFile("git", ["-C", targetDir, "remote", "get-url", REMOTE], {
+  const result = await runTracked("git", ["-C", targetDir, "remote", "get-url", REMOTE], {
     cwd: targetDir,
     timeoutMs: GIT_TIMEOUT_MS
   });
@@ -317,18 +283,46 @@ async function ensureExcluded(targetDir: string, scanDir: string, worktreesDir: 
   writeFileSync(excludePath, `${prefix}${pattern}\n`, "utf8");
 }
 
+let cloneCounter = 0;
+
+function removeTempClones(scanDir: string): void {
+  const parent = dirname(scanDir);
+  const prefix = `${basename(scanDir)}.tmp-`;
+  let entries: string[];
+  try {
+    entries = readdirSync(parent);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.startsWith(prefix)) {
+      rmSync(join(parent, entry), { recursive: true, force: true });
+    }
+  }
+}
+
 async function ensureClone(targetDir: string, scanDir: string, worktreesDir: string): Promise<void> {
   if (isOrdinaryClone(scanDir) && (await isInsideWorkTree(scanDir))) {
+    await clearStaleGitLocks(scanDir);
     await ensureExcluded(targetDir, scanDir, worktreesDir);
     return;
   }
   if (existsSync(scanDir)) rmSync(scanDir, { recursive: true, force: true });
   mkdirSync(dirname(scanDir), { recursive: true });
+  removeTempClones(scanDir);
   const url = await originUrlOf(targetDir);
-  await git(dirname(scanDir), ["clone", "--quiet", url, scanDir], {
-    env: authEnv(),
-    retries: NETWORK_RETRIES
-  });
+  cloneCounter += 1;
+  const tempDir = `${scanDir}.tmp-${process.pid}-${cloneCounter}`;
+  try {
+    await git(dirname(scanDir), ["clone", "--quiet", url, tempDir], {
+      env: authEnv(),
+      retries: NETWORK_RETRIES
+    });
+    renameSync(tempDir, scanDir);
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
   await ensureExcluded(targetDir, scanDir, worktreesDir);
 }
 
@@ -464,7 +458,7 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
   async function runScanner(
     properties: Record<string, string>,
     token: string
-  ): Promise<ExecResult & { output: string }> {
+  ): Promise<TrackedResult & { output: string }> {
     const pairs: string[] = [];
     for (const [key, value] of Object.entries(properties)) {
       if (/token|login/i.test(key)) continue;
@@ -472,7 +466,7 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
     }
     const args = pairs.length === 0 ? [] : ["-D", ...pairs];
     const env: NodeJS.ProcessEnv = { ...process.env, SONAR_TOKEN: token };
-    const result = await runFile(process.execPath, [scannerBin(), ...args], {
+    const result = await runTracked(process.execPath, [scannerBin(), ...args], {
       cwd: scanDir,
       timeoutMs: scanTimeoutMs,
       env
