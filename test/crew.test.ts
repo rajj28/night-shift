@@ -910,6 +910,42 @@ describe("createCrew", () => {
     expect(h.coder.calls[1]?.findings).toEqual(["SonarQube check concluded failure"]);
   });
 
+  it("retries gate findings when SonarQube details lag behind the failed check", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.forge.checkConclusion = "failure";
+    let calls = 0;
+    h.sonar.pullRequestFindingsFor = () => {
+      calls += 1;
+      if (calls === 1) return { issues: [], conditions: [] };
+      return {
+        issues: [
+          {
+            key: "k9",
+            rule: "javascript:S1234",
+            file: "src/lib/a.js",
+            line: 7,
+            message: "Fix this",
+            status: "OPEN"
+          }
+        ],
+        conditions: []
+      };
+    };
+    const sleeps: number[] = [];
+    const crew = createCrew(h.deps, {
+      ...crewOptions(h, 1),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await h.sleep(ms);
+      }
+    });
+    await crew.run(h.runId);
+
+    expect(h.sonar.pullRequestFindingsCalls).toEqual([1, 1, 1]);
+    expect(h.coder.calls[1]?.findings).toContain("New issue javascript:S1234 at src/lib/a.js:7: Fix this");
+    expect(sleeps).toContain(5000);
+  });
+
   it("does not fetch findings on a passing gate, a missing check or a timeout", async () => {
     const passing = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
     await createCrew(passing.deps, crewOptions(passing, 1)).run(passing.runId);
@@ -1405,6 +1441,43 @@ describe("createCrew", () => {
     const item = h.queue.get("javascript-s7773-src-lib-a-js");
     expect(item?.status).toBe("needs-you");
     expect(item?.reason).toContain("Tirion exited with code 1");
+  });
+
+  it("records a capped coder service problem as a failed code step with usage once", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    const usage = { inputTokens: 100, cachedInputTokens: 20, outputTokens: 10, costInr: 0.001675 };
+    h.coder.resultFor = () => ({
+      ok: false,
+      summary: "Tirion exited with code 1 after 420 s without a result",
+      changedFiles: [],
+      serviceProblem: true,
+      service: "tirion",
+      reason: "Tirion exited with code 1 after 420 s without a result",
+      usage
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+
+    expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    const failed = h.ledger.read().filter((event) => event.kind === "step.finished" && event.step === "code");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ agent: "coder", itemId: "javascript-s7773-src-lib-a-js", attempt: 1 });
+    expect(failed[0]?.data).toMatchObject({
+      ok: false,
+      findings: ["Tirion exited with code 1 after 420 s without a result"],
+      error: "Tirion exited with code 1 after 420 s without a result",
+      usage
+    });
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(3);
+    expect(waits.every((event) => event.data?.usage !== undefined)).toBe(true);
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("## What went wrong");
+    expect(markdown).toContain("Tirion exited with code 1 after 420 s without a result");
+    expect(markdown).toContain("- Input tokens: 400");
+    expect(markdown).toContain("- Cached input tokens: 80");
+    expect(markdown).toContain("- Output tokens: 40");
+    expect(markdown).toContain("- Cost: 0.01 INR");
   });
 
   it("keeps waiting on a clear coder outage beyond three waits", async () => {

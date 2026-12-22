@@ -723,12 +723,11 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
   const info = runInfoFor(execResult, workedSeconds, existsSync(resultPath));
   const problem = classifyTirionServiceProblem(parsed, execResult, changed.files, info);
   if (problem !== null) {
+    const usage = parsed === null ? undefined : parseUsage(parsed, config);
     if (existsSync(resultPath)) rmSync(resultPath, { force: true });
-    return withServiceProblem(
-      { ok: false, summary: problem.reason, changedFiles: changed.files },
-      problem,
-      workedSeconds
-    );
+    const result: CoderResult = { ok: false, summary: problem.reason, changedFiles: changed.files };
+    if (usage !== undefined) result.usage = usage;
+    return withServiceProblem(result, problem, workedSeconds);
   }
   if (parsed !== null) return toCoderResult(parsed, changed.files, config);
   return { ok: false, summary: failureSummary(parsed, execResult, info), changedFiles: changed.files };

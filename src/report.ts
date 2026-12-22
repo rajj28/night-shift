@@ -356,7 +356,42 @@ function crewEndedExplains(nightEvents: NightEvent[], index: number, lastSeen: s
   return false;
 }
 
-function renderNightWrongLines(nightEvents: NightEvent[]): string[] {
+function newestEventBefore(
+  resumeTs: string,
+  nightEvents: NightEvent[],
+  resumeIndex: number,
+  targetEvents: LedgerEvent[]
+): string | null {
+  const resumeMs = Date.parse(resumeTs);
+  if (!Number.isFinite(resumeMs)) return null;
+  let newestMs = -Infinity;
+  let newestTs: string | null = null;
+  const consider = (ts: string): void => {
+    const ms = Date.parse(ts);
+    if (!Number.isFinite(ms) || ms >= resumeMs) return;
+    if (ms > newestMs) {
+      newestMs = ms;
+      newestTs = ts;
+    }
+  };
+  for (let index = 0; index < resumeIndex; index += 1) {
+    const event = nightEvents[index];
+    if (event !== undefined) consider(event.ts);
+  }
+  for (const event of targetEvents) consider(event.ts);
+  return newestTs;
+}
+
+function newerTimestamp(candidate: string | null, current: string): string {
+  if (candidate === null) return current;
+  const candidateMs = Date.parse(candidate);
+  const currentMs = Date.parse(current);
+  if (!Number.isFinite(candidateMs)) return current;
+  if (!Number.isFinite(currentMs)) return candidate;
+  return candidateMs > currentMs ? candidate : current;
+}
+
+function renderNightWrongLines(nightEvents: NightEvent[], targetEvents: LedgerEvent[]): string[] {
   const entries: { ts: number; text: string }[] = [];
   const add = (ts: string, text: string): void => {
     const ms = Date.parse(ts);
@@ -372,7 +407,9 @@ function renderNightWrongLines(nightEvents: NightEvent[]): string[] {
     } else if (event.kind === "night.resumed") {
       const lastSeen = firstString(event.data ?? {}, ["lastSeen"]);
       if (lastSeen !== null && !crewEndedExplains(nightEvents, index, lastSeen)) {
-        add(lastSeen, `the supervisor was killed. ${resumedSentence(event, lastSeen)}`);
+        const newest = newestEventBefore(event.ts, nightEvents, index, targetEvents);
+        const fromTs = newerTimestamp(newest, lastSeen);
+        add(fromTs, `the supervisor was killed. ${resumedSentence(event, fromTs)}`);
       }
     } else if (event.kind === "night.gave-up" || event.kind === "night.stopped") {
       add(event.ts, lowerFirst(describeNightEvent(event)));
@@ -462,7 +499,7 @@ function buildShiftMorningReport(
       return line === null ? [] : [line];
     }),
     ...data.flatMap((entry) => renderServiceWaitLines(entry.events, entry.repo)),
-    ...renderNightWrongLines(nightEvents)
+    ...renderNightWrongLines(nightEvents, allEvents)
   ];
   if (wrongLines.length > 0) parts.push("## What went wrong", "", ...wrongLines, "");
   const needsHumanEntries = data.flatMap((entry) => renderNeedsHumanEntries(entry.events, entry.repo));

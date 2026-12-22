@@ -1072,6 +1072,55 @@ describe("writeMorningReport", () => {
     expect(markdown).toContain("- What went wrong: 2 restarts");
   });
 
+  it("measures a killed supervisor restart from the newest target ledger event", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-supervisor-newer");
+    const targetDir = join(root, "shift-supervisor-newer-moment");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-12-22T03:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-supervisor-newer",
+        data: { targets: [{ repo: "moment", runId: "run-1", runDir: targetDir }] }
+      })}\n`
+    );
+    writeLedger(targetDir, [
+      event({
+        ts: "2026-12-22T03:02:49.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "code",
+        kind: "step.finished",
+        data: { ok: true }
+      })
+    ]);
+    writeNightEvents(shiftDir, [
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-supervisor-newer", kind: "night.started", data: { pid: 1, by: "hand" } },
+      { ts: "2026-12-22T03:00:00.000Z", shiftId: "shift-supervisor-newer", kind: "night.crew-started", data: { pid: 2, restart: 0 } },
+      {
+        ts: "2026-12-22T03:03:10.000Z",
+        shiftId: "shift-supervisor-newer",
+        kind: "night.resumed",
+        data: { pid: 3, by: "hand", lastSeen: "2026-12-22T03:00:00.000Z" }
+      },
+      { ts: "2026-12-22T03:03:11.000Z", shiftId: "shift-supervisor-newer", kind: "night.crew-started", data: { pid: 4, restart: 1 } },
+      {
+        ts: "2026-12-22T03:10:00.000Z",
+        shiftId: "shift-supervisor-newer",
+        kind: "night.crew-ended",
+        data: { pid: 4, exitCode: 0, signal: null, ranMs: 409000, known: true }
+      },
+      { ts: "2026-12-22T03:10:00.100Z", shiftId: "shift-supervisor-newer", kind: "night.finished", data: { reason: "finished" } }
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain(
+      ": the supervisor was killed. The night was started again by hand 21 s later."
+    );
+  });
+
   it("reports a night started again automatically by the script", () => {
     const root = tempDir();
     const shiftDir = join(root, "shift-script");

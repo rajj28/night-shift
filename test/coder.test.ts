@@ -672,6 +672,23 @@ describe("createTirionCoder", () => {
     expect(entries).toHaveLength(2);
   });
 
+  it("keeps usage on a service problem result when the result file has it", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_MODE = "failed";
+    process.env.STUB_TIRION_ERROR = "provider request failed: HTTP 401 Unauthorized";
+    const config = makeConfig(root);
+    const item = makeItem();
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(result.serviceProblem).toBe(true);
+    expect(result.usage).toMatchObject({ inputTokens: 100, cachedInputTokens: 20, outputTokens: 10 });
+  });
+
   it("marks a 402 provider refusal after tokens and a changed file as a service problem", async () => {
     const { root, repo } = setupWorkspace();
     useStub(root);
