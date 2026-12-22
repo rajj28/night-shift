@@ -1,0 +1,277 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { readSecret } from "./config.ts";
+import type {
+  CommandResult,
+  CommitResult,
+  Config,
+  Item,
+  PushResult,
+  Workspace,
+  WorkspacePort
+} from "./types.ts";
+
+const GIT_TIMEOUT_MS = 120_000;
+const NETWORK_RETRIES = 2;
+const RETRY_BACKOFF_MS = 200;
+const REMOTE = "origin";
+
+export interface WorkspaceOptions {
+  repoDir?: string;
+}
+
+interface ExecOptions {
+  cwd: string;
+  timeoutMs: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface GitOptions {
+  env?: NodeJS.ProcessEnv;
+  retries?: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+function runFile(file: string, args: string[], options: ExecOptions): Promise<CommandResult> {
+  return new Promise((resolveResult) => {
+    execFile(
+      file,
+      args,
+      {
+        cwd: options.cwd,
+        timeout: options.timeoutMs,
+        killSignal: "SIGKILL",
+        maxBuffer: 10 * 1024 * 1024,
+        env: options.env ?? process.env
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolveResult({ exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false });
+          return;
+        }
+        const killed = (error as { killed?: boolean }).killed === true;
+        const code = (error as { code?: unknown }).code;
+        const exitCode = typeof code === "number" ? code : 1;
+        resolveResult({
+          exitCode,
+          stdout: String(stdout),
+          stderr: String(stderr) || error.message,
+          timedOut: killed
+        });
+      }
+    );
+  });
+}
+
+async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
+  const retries = options.retries ?? 0;
+  let lastMessage = "";
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const result = await runFile("git", args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: options.env });
+    if (result.exitCode === 0) return result.stdout;
+    lastMessage = result.stderr.trim() || `exit code ${result.exitCode}`;
+    if (attempt < retries) await sleep(RETRY_BACKOFF_MS * (attempt + 1));
+  }
+  throw new Error(`git ${args.join(" ")} failed: ${lastMessage}`);
+}
+
+async function refExists(cwd: string, ref: string): Promise<boolean> {
+  const result = await runFile("git", ["rev-parse", "--verify", "--quiet", ref], {
+    cwd,
+    timeoutMs: GIT_TIMEOUT_MS
+  });
+  return result.exitCode === 0;
+}
+
+async function isWorktree(path: string): Promise<boolean> {
+  if (!existsSync(join(path, ".git"))) return false;
+  const result = await runFile("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
+    cwd: path,
+    timeoutMs: GIT_TIMEOUT_MS
+  });
+  return result.exitCode === 0 && result.stdout.trim() === "true";
+}
+
+async function fetchOrigin(repoRoot: string, baseBranch: string): Promise<void> {
+  const remotes = await git(repoRoot, ["remote"]);
+  const names = remotes.split("\n").map((line) => line.trim());
+  if (!names.includes(REMOTE)) return;
+  await git(repoRoot, ["fetch", REMOTE, baseBranch], { retries: NETWORK_RETRIES });
+}
+
+async function resolveBaseRef(repoRoot: string, baseBranch: string): Promise<string> {
+  const remoteRef = `refs/remotes/${REMOTE}/${baseBranch}`;
+  if (await refExists(repoRoot, remoteRef)) return `${REMOTE}/${baseBranch}`;
+  return baseBranch;
+}
+
+function workspaceFor(config: Config, repoRoot: string, item: Item): Workspace {
+  return {
+    itemId: item.id,
+    branch: `night-shift/${item.id}`,
+    path: resolve(repoRoot, config.paths.worktreesDir, item.id),
+    baseBranch: config.target.branch
+  };
+}
+
+function authEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const tokenFile = process.env.GITHUB_TOKEN_FILE;
+  if (tokenFile === undefined || tokenFile.trim() === "") return env;
+  const token = readSecret("GITHUB_TOKEN_FILE");
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_CONFIG_COUNT = "1";
+  env.GIT_CONFIG_KEY_0 = "http.extraHeader";
+  env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
+  return env;
+}
+
+function tokenize(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let hasToken = false;
+  for (const char of command) {
+    if (quote !== null) {
+      if (char === quote) quote = null;
+      else current += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      hasToken = true;
+    } else if (/\s/.test(char)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+    } else {
+      current += char;
+      hasToken = true;
+    }
+  }
+  if (quote !== null) throw new Error(`Unterminated quote in command: ${command}`);
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function withTrailer(message: string, itemId: string): string {
+  const trailer = `Night-Shift-Item: ${itemId}`;
+  if (message.includes(trailer)) return message;
+  const trimmed = message.trimEnd();
+  return trimmed === "" ? trailer : `${trimmed}\n\n${trailer}`;
+}
+
+function parseRemoteSha(output: string): string | null {
+  const line = output.split("\n").find((entry) => entry.trim() !== "");
+  if (line === undefined) return null;
+  const sha = line.split("\t")[0]?.trim();
+  return sha === undefined || sha === "" ? null : sha;
+}
+
+async function prepare(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  await fetchOrigin(repoRoot, workspace.baseBranch);
+  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
+  await git(repoRoot, ["worktree", "prune"]);
+  if (await isWorktree(workspace.path)) return workspace;
+  if (existsSync(workspace.path)) rmSync(workspace.path, { recursive: true, force: true });
+  mkdirSync(dirname(workspace.path), { recursive: true });
+  const branchRef = `refs/heads/${workspace.branch}`;
+  if (await refExists(repoRoot, branchRef)) {
+    await git(repoRoot, ["worktree", "add", workspace.path, workspace.branch]);
+  } else {
+    await git(repoRoot, ["worktree", "add", "-b", workspace.branch, workspace.path, baseRef]);
+  }
+  return workspace;
+}
+
+async function diff(config: Config, repoRoot: string, item: Item): Promise<string> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
+  await runFile("git", ["-C", workspace.path, "add", "-N", "--", "."], {
+    cwd: workspace.path,
+    timeoutMs: GIT_TIMEOUT_MS
+  });
+  const mergeBase = await runFile("git", ["-C", workspace.path, "merge-base", baseRef, "HEAD"], {
+    cwd: workspace.path,
+    timeoutMs: GIT_TIMEOUT_MS
+  });
+  const base = mergeBase.exitCode === 0 && mergeBase.stdout.trim() !== "" ? mergeBase.stdout.trim() : baseRef;
+  return git(workspace.path, ["diff", base]);
+}
+
+async function run(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  command: string,
+  timeoutMs: number
+): Promise<CommandResult> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  const tokens = tokenize(command);
+  const program = tokens[0];
+  if (program === undefined) throw new Error("Command is empty");
+  return runFile(program, tokens.slice(1), { cwd: workspace.path, timeoutMs });
+}
+
+async function commit(config: Config, repoRoot: string, item: Item, message: string): Promise<CommitResult> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  await git(workspace.path, ["add", "-A"]);
+  const status = await git(workspace.path, ["status", "--porcelain"]);
+  if (status.trim() === "") {
+    const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
+    return { sha, committed: false };
+  }
+  await git(workspace.path, ["commit", "-m", withTrailer(message, item.id)]);
+  const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
+  return { sha, committed: true };
+}
+
+async function push(config: Config, repoRoot: string, item: Item): Promise<PushResult> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  const sha = (await git(workspace.path, ["rev-parse", "HEAD"])).trim();
+  const env = authEnv();
+  const remoteLine = await git(workspace.path, ["ls-remote", REMOTE, `refs/heads/${workspace.branch}`], {
+    env,
+    retries: NETWORK_RETRIES
+  });
+  if (parseRemoteSha(remoteLine) === sha) {
+    return { branch: workspace.branch, sha, pushed: false };
+  }
+  await git(workspace.path, ["push", REMOTE, `${workspace.branch}:refs/heads/${workspace.branch}`], {
+    env,
+    retries: NETWORK_RETRIES
+  });
+  return { branch: workspace.branch, sha, pushed: true };
+}
+
+async function cleanup(config: Config, repoRoot: string, item: Item): Promise<void> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  if (existsSync(workspace.path)) {
+    const result = await runFile("git", ["worktree", "remove", "--force", workspace.path], {
+      cwd: repoRoot,
+      timeoutMs: GIT_TIMEOUT_MS
+    });
+    if (result.exitCode !== 0) rmSync(workspace.path, { recursive: true, force: true });
+  }
+  await runFile("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
+}
+
+/** Create the workspace port backed by git worktrees in the current repository. */
+export function createWorkspace(config: Config, options: WorkspaceOptions = {}): WorkspacePort {
+  const fixedRoot = options.repoDir === undefined ? undefined : resolve(options.repoDir);
+  const repoRoot = (): string => fixedRoot ?? process.cwd();
+  return {
+    prepare: (item) => prepare(config, repoRoot(), item),
+    diff: (item) => diff(config, repoRoot(), item),
+    run: (item, command, timeoutMs) => run(config, repoRoot(), item, command, timeoutMs),
+    commit: (item, message) => commit(config, repoRoot(), item, message),
+    push: (item) => push(config, repoRoot(), item),
+    cleanup: (item) => cleanup(config, repoRoot(), item)
+  };
+}
