@@ -317,4 +317,28 @@ describe("issuesToItems", () => {
       "javascript-s6861-src-lib-b-js"
     ]);
   });
+
+  it("slugifies normal, edge and 50,000-character hostile names deterministically", () => {
+    const normal = issuesToItems([issue("k1", "javascript:S7773", "src/lib/a.js")], config());
+    expect(normal[0]?.id).toBe("javascript-s7773-src-lib-a-js");
+    const edge = issuesToItems([issue("k2", "javascript:S7773", "src/lib/---a.js---")], config());
+    expect(edge[0]?.id).toBe("javascript-s7773-src-lib-a-js");
+    const hostileFile = `src/lib/${"-".repeat(50_000)}a${"-".repeat(50_000)}`;
+    const started = Date.now();
+    const hostile = issuesToItems([issue("k3", "javascript:S7773", hostileFile)], config());
+    expect(hostile[0]?.id).toBe("javascript-s7773-src-lib-a");
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+
+  it("sorts files by code units, not locale", () => {
+    const items = issuesToItems(
+      [
+        issue("k1", "javascript:S7773", "src/lib/B.js"),
+        issue("k2", "javascript:S7773", "src/lib/a.js"),
+        issue("k3", "javascript:S7773", "src/lib/A.js")
+      ],
+      config()
+    );
+    expect(items.map((entry) => entry.file)).toEqual(["src/lib/A.js", "src/lib/B.js", "src/lib/a.js"]);
+  });
 });

@@ -40,10 +40,12 @@ function normalizeFile(file: string): string {
 }
 
 function slugify(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  const slug = value.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  let start = 0;
+  let end = slug.length;
+  while (start < end && slug[start] === "-") start += 1;
+  while (end > start && slug[end - 1] === "-") end -= 1;
+  return slug.slice(start, end);
 }
 
 function itemId(rule: string, file: string): string {
@@ -82,7 +84,7 @@ export function issuesToItems(issues: SonarIssue[], config: Config): Item[] {
       if (group === undefined) byFile.set(file, [issue]);
       else group.push(issue);
     }
-    for (const file of [...byFile.keys()].sort()) {
+    for (const file of [...byFile.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
       const group = byFile.get(file) ?? [];
       items.push({
         id: itemId(rule, file),

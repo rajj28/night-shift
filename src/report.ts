@@ -66,7 +66,7 @@ interface ShiftTargetInfo {
   runDir: string;
 }
 
-function readJsonLines<T>(path: string): T[] {
+export function readJsonLines<T>(path: string): T[] {
   if (!existsSync(path)) return [];
   const lines = readFileSync(path, "utf8")
     .split("\n")

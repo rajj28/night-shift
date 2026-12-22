@@ -13,6 +13,14 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { runTracked, type TrackedResult } from "./children.ts";
 import { readSecret } from "./config.ts";
 import { clearStaleGitLocks } from "./git-recovery.ts";
+import {
+  defaultSleep,
+  matchesStatusPattern,
+  requestJson,
+  stripTrailingSlashes,
+  type FetchLike,
+  type RequestOptions
+} from "./http.ts";
 import type {
   Config,
   ScanBranchInput,
@@ -20,8 +28,6 @@ import type {
   ScanPullRequestInput,
   ScanResult
 } from "./types.ts";
-
-type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface ScanOptions {
   fetch?: FetchLike;
@@ -40,18 +46,6 @@ export interface ScanOptions {
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
   retries?: number;
-}
-
-interface RequestOptions {
-  fetch: FetchLike;
-  sleep: (ms: number) => Promise<void>;
-  retries: number;
-  baseDelayMs: number;
-  timeoutMs: number;
-}
-
-interface HttpError extends Error {
-  status: number;
 }
 
 interface TaskWaitResult {
@@ -107,8 +101,7 @@ const NETWORK_MESSAGE_PATTERNS: readonly RegExp[] = [
   /RPC failed/i,
   /TLS/i,
   /certificate/i,
-  /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i,
-  /\bstatus(?:\s+code)?\s*[:=]?\s*(?:401|402|403|429|5\d\d)\b/i
+  /\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i
 ];
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
@@ -151,6 +144,7 @@ function errorCodeOf(error: unknown): string | undefined {
 }
 
 function isServiceText(text: string): boolean {
+  if (matchesStatusPattern(text)) return true;
   return NETWORK_MESSAGE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
@@ -162,18 +156,6 @@ function isServiceError(error: unknown): boolean {
   const code = errorCodeOf(error);
   if (code !== undefined && NETWORK_ERROR_CODES.has(code)) return true;
   return isServiceText(errorMessage(error));
-}
-
-function httpError(status: number, message: string): HttpError {
-  return Object.assign(new Error(message), { status });
-}
-
-function isHttpError(error: unknown): error is HttpError {
-  return error instanceof Error && typeof (error as { status?: unknown }).status === "number";
-}
-
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
 function tail(text: string, max: number): string {
@@ -361,63 +343,6 @@ function readTaskId(scanDir: string): string | null {
   return null;
 }
 
-function retryAfterMs(response: Response): number | undefined {
-  const header = response.headers.get("retry-after");
-  if (header === null) return undefined;
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-  const date = Date.parse(header);
-  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
-  return undefined;
-}
-
-async function fetchWithTimeout(
-  fetchFn: FetchLike,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function requestJson<T>(url: string, init: RequestInit, options: RequestOptions): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= options.retries; attempt += 1) {
-    try {
-      const response = await fetchWithTimeout(options.fetch, url, init, options.timeoutMs);
-      if (response.status === 429 || response.status >= 500) {
-        const body = await response.text().catch(() => "");
-        if (attempt < options.retries) {
-          const delay = retryAfterMs(response) ?? options.baseDelayMs * 2 ** attempt;
-          await options.sleep(delay);
-          continue;
-        }
-        throw httpError(response.status, `HTTP ${response.status} for ${url}: ${body}`);
-      }
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw httpError(response.status, `HTTP ${response.status} for ${url}: ${body}`);
-      }
-      return (await response.json()) as T;
-    } catch (error) {
-      if (isHttpError(error)) throw error;
-      lastError = error;
-      if (attempt < options.retries) {
-        await options.sleep(options.baseDelayMs * 2 ** attempt);
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
 function elapsedSeconds(started: number): number {
   return Math.round(((Date.now() - started) / 1000) * 1000) / 1000;
 }
@@ -434,7 +359,7 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
   const taskPollMs = Math.max(1, options.taskPollMs ?? DEFAULT_TASK_POLL_MS);
   const targetDir = resolve(process.cwd(), options.targetDir ?? config.paths.targetDir);
   const scanDir = resolve(targetDir, config.paths.worktreesDir, SCAN_DIR_NAME);
-  const baseUrl = config.sonar.hostUrl.replace(/\/+$/, "");
+  const baseUrl = stripTrailingSlashes(config.sonar.hostUrl);
   const requestOptions: RequestOptions = {
     fetch: fetchFn,
     sleep,
@@ -556,6 +481,25 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
     return (await git(scanDir, ["rev-parse", `refs/remotes/${REMOTE}/${base}`])).trim();
   }
 
+  async function prepareScan(
+    input: { sha: string; base: string },
+    extra: Record<string, string>
+  ): Promise<Record<string, string>> {
+    await ensureClone(targetDir, scanDir, config.paths.worktreesDir);
+    await fetchOrigin(scanDir);
+    await ensureOriginBase(scanDir, input.base);
+    await checkoutSha(scanDir, input.sha);
+    return {
+      "sonar.host.url": config.sonar.hostUrl,
+      "sonar.organization": config.sonar.organization,
+      "sonar.projectKey": config.sonar.projectKey,
+      ...extra,
+      "sonar.scm.revision": input.sha,
+      "sonar.sources": config.sonar.sources ?? DEFAULT_SONAR_SOURCES,
+      "sonar.exclusions": config.sonar.exclusions ?? DEFAULT_SONAR_EXCLUSIONS
+    };
+  }
+
   async function scanPullRequest(input: ScanPullRequestInput): Promise<ScanResult> {
     const started = Date.now();
     const token = readToken();
@@ -563,21 +507,11 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
       return failedResult(input.sha, 0, "Missing SonarQube token", "");
     }
     try {
-      await ensureClone(targetDir, scanDir, config.paths.worktreesDir);
-      await fetchOrigin(scanDir);
-      await ensureOriginBase(scanDir, input.base);
-      await checkoutSha(scanDir, input.sha);
-      const properties: Record<string, string> = {
-        "sonar.host.url": config.sonar.hostUrl,
-        "sonar.organization": config.sonar.organization,
-        "sonar.projectKey": config.sonar.projectKey,
+      const properties = await prepareScan(input, {
         "sonar.pullrequest.key": String(input.prNumber),
         "sonar.pullrequest.branch": input.branch,
-        "sonar.pullrequest.base": input.base,
-        "sonar.scm.revision": input.sha,
-        "sonar.sources": config.sonar.sources ?? DEFAULT_SONAR_SOURCES,
-        "sonar.exclusions": config.sonar.exclusions ?? DEFAULT_SONAR_EXCLUSIONS
-      };
+        "sonar.pullrequest.base": input.base
+      });
       const exec = await runScanner(properties, token);
       const seconds = elapsedSeconds(started);
       const output = redactScanOutput(exec.output, token);
@@ -614,19 +548,9 @@ export function createScan(config: Config, options: ScanOptions = {}): ScanPort 
       return failedResult(input.sha, 0, "Missing SonarQube token", "");
     }
     try {
-      await ensureClone(targetDir, scanDir, config.paths.worktreesDir);
-      await fetchOrigin(scanDir);
-      await ensureOriginBase(scanDir, input.base);
-      await checkoutSha(scanDir, input.sha);
-      const properties: Record<string, string> = {
-        "sonar.host.url": config.sonar.hostUrl,
-        "sonar.organization": config.sonar.organization,
-        "sonar.projectKey": config.sonar.projectKey,
-        "sonar.branch.name": input.base,
-        "sonar.scm.revision": input.sha,
-        "sonar.sources": config.sonar.sources ?? DEFAULT_SONAR_SOURCES,
-        "sonar.exclusions": config.sonar.exclusions ?? DEFAULT_SONAR_EXCLUSIONS
-      };
+      const properties = await prepareScan(input, {
+        "sonar.branch.name": input.base
+      });
       const exec = await runScanner(properties, token);
       const output = redactScanOutput(exec.output, token);
       if (exec.timedOut) {

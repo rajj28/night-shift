@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { reapOrphans, recordChildrenIn, runTracked } from "./children.ts";
-import { loadConfig, readSecret } from "./config.ts";
+import { createValidators, loadConfig, readSecret } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
+import { stripTrailingSlashes, type FetchLike } from "./http.ts";
 import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock, type StateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
-import { writeShiftReport } from "./report.ts";
+import { readJsonLines, writeShiftReport } from "./report.ts";
 import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
@@ -26,8 +27,6 @@ import type {
   SonarPort,
   WorkspacePort
 } from "./types.ts";
-
-type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export const DEFAULT_SHIFT_CONFIG = "shift.json";
 
@@ -176,37 +175,18 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   /\b[A-Za-z0-9+/=_-]{40,}\b/g
 ];
 
-function fail(message: string): never {
-  throw new Error(`Invalid shift config: ${message}`);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function requireRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!isRecord(value)) fail(`${path} must be an object`);
-  return value;
-}
-
-function requireString(value: unknown, path: string): string {
-  if (typeof value !== "string" || value.trim() === "") fail(`${path} must be a non-empty string`);
-  return value;
-}
-
-function requireNumber(value: unknown, path: string, min?: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) fail(`${path} must be a finite number`);
-  if (min !== undefined && value < min) fail(`${path} must be >= ${min}`);
-  return value;
-}
-
-function requireStringArray(value: unknown, path: string): string[] {
-  if (!Array.isArray(value)) fail(`${path} must be an array of strings`);
-  for (const entry of value) {
-    if (typeof entry !== "string" || entry.trim() === "") fail(`${path} must contain only non-empty strings`);
-  }
-  return value as string[];
-}
+const validators = createValidators("Invalid shift config: ");
+const fail: (message: string) => never = (message) => validators.fail(message);
+const isRecord: (value: unknown) => value is Record<string, unknown> = (value) =>
+  validators.isRecord(value);
+const requireRecord: (value: unknown, path: string) => Record<string, unknown> = (value, path) =>
+  validators.requireRecord(value, path);
+const requireString: (value: unknown, path: string) => string = (value, path) =>
+  validators.requireString(value, path);
+const requireNumber: (value: unknown, path: string, min?: number) => number = (value, path, min) =>
+  validators.requireNumber(value, path, min);
+const requireStringArray: (value: unknown, path: string) => string[] = (value, path) =>
+  validators.requireStringArray(value, path);
 
 /** Load and validate shift.json, including every target config and duplicate checks. */
 export function loadShiftConfig(path: string): LoadedShiftConfig {
@@ -253,23 +233,6 @@ function errorMessage(error: unknown): string {
 function formatTimestamp(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, "0");
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
-}
-
-function readJsonLines<T>(path: string): T[] {
-  if (!existsSync(path)) return [];
-  const lines = readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "");
-  const result: T[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    try {
-      result.push(JSON.parse(line) as T);
-    } catch (error) {
-      if (index !== lines.length - 1) throw error;
-    }
-  }
-  return result;
 }
 
 /** Read runs/<shiftId>/shift.jsonl, ignoring a partial final line after a crash. */
@@ -542,6 +505,39 @@ async function runShiftLocked(
     if (index === -1) results.push(result);
     else results[index] = result;
   };
+  const recordFinished = (
+    repo: string,
+    runId: string,
+    result: CrewResult,
+    eventKind: "target.finished" | "target.retry.finished",
+    includeStatus: boolean
+  ): boolean => {
+    const data: Record<string, unknown> = {};
+    if (includeStatus) data.status = "finished";
+    data.merged = result.merged.length;
+    data.needsYou = result.needsYou.length;
+    data.stopped = result.stopped;
+    data.stopReason = result.stopReason ?? null;
+    appendShiftEvent(shiftDir, {
+      ts: now().toISOString(),
+      kind: eventKind,
+      shiftId,
+      target: repo,
+      runId,
+      data
+    });
+    const targetResult: ShiftTargetResult = {
+      repo,
+      runId,
+      status: "finished",
+      merged: result.merged,
+      needsYou: result.needsYou,
+      stopped: result.stopped
+    };
+    if (result.stopReason !== undefined) targetResult.stopReason = result.stopReason;
+    setResult(targetResult);
+    return result.stopReason === "STOP file found";
+  };
   let stopped = false;
   let finishReason = "all targets finished";
   const secrets = secretsFromEnv();
@@ -611,30 +607,7 @@ async function runShiftLocked(
     recordChildrenIn(resolve(process.cwd(), config.paths.stateDir));
     try {
       const result: CrewResult = resumeTarget ? await crew.resume(runId) : await crew.run(runId);
-      appendShiftEvent(shiftDir, {
-        ts: now().toISOString(),
-        kind: "target.finished",
-        shiftId,
-        target: repo,
-        runId,
-        data: {
-          merged: result.merged.length,
-          needsYou: result.needsYou.length,
-          stopped: result.stopped,
-          stopReason: result.stopReason ?? null
-        }
-      });
-      const targetResult: ShiftTargetResult = {
-        repo,
-        runId,
-        status: "finished",
-        merged: result.merged,
-        needsYou: result.needsYou,
-        stopped: result.stopped
-      };
-      if (result.stopReason !== undefined) targetResult.stopReason = result.stopReason;
-      setResult(targetResult);
-      if (result.stopReason === "STOP file found") {
+      if (recordFinished(repo, runId, result, "target.finished", false)) {
         stopped = true;
         finishReason = "STOP file found";
         break;
@@ -704,31 +677,7 @@ async function runShiftLocked(
       recordChildrenIn(resolve(process.cwd(), config.paths.stateDir));
       try {
         const result: CrewResult = await crew.resume(runId);
-        appendShiftEvent(shiftDir, {
-          ts: now().toISOString(),
-          kind: "target.retry.finished",
-          shiftId,
-          target: repo,
-          runId,
-          data: {
-            status: "finished",
-            merged: result.merged.length,
-            needsYou: result.needsYou.length,
-            stopped: result.stopped,
-            stopReason: result.stopReason ?? null
-          }
-        });
-        const targetResult: ShiftTargetResult = {
-          repo,
-          runId,
-          status: "finished",
-          merged: result.merged,
-          needsYou: result.needsYou,
-          stopped: result.stopped
-        };
-        if (result.stopReason !== undefined) targetResult.stopReason = result.stopReason;
-        setResult(targetResult);
-        if (result.stopReason === "STOP file found") {
+        if (recordFinished(repo, runId, result, "target.retry.finished", true)) {
           stopped = true;
           finishReason = "STOP file found";
           break;
@@ -894,13 +843,32 @@ function compareVersions(a: ParsedVersion, b: ParsedVersion): number {
   return a.patch - b.patch;
 }
 
-function satisfiesComparator(version: ParsedVersion, comparator: string): boolean {
+function hasLineTerminator(value: string): boolean {
+  return (
+    value.includes("\n") ||
+    value.includes("\r") ||
+    value.includes("\u2028") ||
+    value.includes("\u2029")
+  );
+}
+
+function splitComparator(trimmed: string): { op: string; raw: string } | null {
+  const operators = [">=", "<=", ">", "<", "=", "^", "~", ""];
+  for (const op of operators) {
+    if (!trimmed.startsWith(op)) continue;
+    const raw = trimmed.slice(op.length).trimStart();
+    if (raw.length > 0 && !hasLineTerminator(raw)) return { op, raw };
+  }
+  return null;
+}
+
+export function satisfiesComparator(version: ParsedVersion, comparator: string): boolean {
   const trimmed = comparator.trim();
   if (trimmed === "" || trimmed === "*" || trimmed.toLowerCase() === "x") return true;
-  const match = /^(>=|<=|>|<|=|\^|~)?\s*(.+)$/.exec(trimmed);
-  if (match === null) return false;
-  const op = match[1] ?? "";
-  const raw = match[2] ?? "";
+  const parsed = splitComparator(trimmed);
+  if (parsed === null) return false;
+  const op = parsed.op;
+  const raw = parsed.raw;
   const parts = raw.split(".");
   const hasX = parts.some((part) => part === "x" || part === "X" || part === "*");
   if (hasX || parts.length < 3) {
@@ -1148,7 +1116,7 @@ async function checkGithubPush(
   secrets: string[]
 ): Promise<CheckResult> {
   if (token === null) return checkResult(repo, "github", false, "missing GitHub token");
-  const baseUrl = config.github.apiUrl.replace(/\/+$/, "");
+  const baseUrl = stripTrailingSlashes(config.github.apiUrl);
   const url = `${baseUrl}/repos/${encodeURIComponent(config.target.owner)}/${encodeURIComponent(config.target.repo)}`;
   try {
     const response = await fetchJson(fetchFn, url, token, "application/vnd.github+json");
@@ -1174,7 +1142,7 @@ async function checkSonarProject(
   secrets: string[]
 ): Promise<CheckResult> {
   if (token === null) return checkResult(repo, "sonar", false, "missing Sonar token");
-  const baseUrl = config.sonar.hostUrl.replace(/\/+$/, "");
+  const baseUrl = stripTrailingSlashes(config.sonar.hostUrl);
   const validateUrl = `${baseUrl}/api/authentication/validate`;
   const componentUrl = `${baseUrl}/api/components/show?component=${encodeURIComponent(config.sonar.projectKey)}`;
   let stage = "authentication/validate";
