@@ -3013,6 +3013,165 @@ describe("createCrew", () => {
     expect(handoffsAfter).toHaveLength(1);
   });
 
+  it("does not repeat a failed test step after a crash before the next attempt is saved", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const originalRun = h.workspace.run.bind(h.workspace);
+    let testRuns = 0;
+    h.workspace.run = async (item, command, timeoutMs, env) => {
+      if (command === "npm test") {
+        testRuns += 1;
+        h.workspace.runResult =
+          testRuns === 1
+            ? { exitCode: 1, stdout: "", stderr: "test failed", timedOut: false }
+            : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+      }
+      return originalRun(item, command, timeoutMs, env);
+    };
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    const failedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "test");
+    expect(failedBefore).toHaveLength(1);
+    expect(failedBefore[0]?.data?.ok).toBe(false);
+    expect(h.workspace.runCalls.filter((call) => call.command === "npm test")).toHaveLength(1);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings.join(" ")).toContain("npm test failed (exit 1): test failed");
+    const testFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "test");
+    expect(testFinished.filter((event) => event.attempt === 1)).toHaveLength(1);
+    expect(testFinished.filter((event) => event.attempt === 2)).toHaveLength(1);
+    expect(h.workspace.runCalls.filter((call) => call.command === "npm test")).toHaveLength(2);
+  });
+
+  it("does not repeat a failed gate step after a crash before the next attempt is saved", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    const itemId = "javascript-s7773-src-lib-a-js";
+    h.forge.checkConclusion = "failure";
+    h.sonar.pullRequestFindingsResult = {
+      issues: [
+        {
+          key: "k9",
+          rule: "javascript:S1234",
+          file: "src/lib/a.js",
+          line: 7,
+          message: "Fix this",
+          status: "OPEN"
+        }
+      ],
+      conditions: []
+    };
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    const failedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "gate");
+    expect(failedBefore).toHaveLength(1);
+    expect(failedBefore[0]?.data?.ok).toBe(false);
+    const checkCallsBefore = h.forge.listCheckRunsCalls.length;
+    h.queue.update = originalUpdate;
+    h.forge.checkConclusion = "success";
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings).toContain("SonarQube check concluded failure");
+    expect(h.coder.calls[1]?.findings).toContain("New issue javascript:S1234 at src/lib/a.js:7: Fix this");
+    const gateFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "gate");
+    expect(gateFinished.filter((event) => event.attempt === 1)).toHaveLength(1);
+    expect(gateFinished.filter((event) => event.attempt === 2)).toHaveLength(1);
+    expect(h.forge.listCheckRunsCalls.length).toBe(checkCallsBefore + 1);
+  });
+
+  it("does not repeat a capped failed code step after a crash and counts its usage once", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const usage = { inputTokens: 100, cachedInputTokens: 20, outputTokens: 10, costInr: 0.001675 };
+    h.coder.resultFor = (request) => {
+      if (request.attempt === 1) {
+        return {
+          ok: false,
+          summary: "Tirion exited with code 1 after 420 s without a result",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "Tirion exited with code 1 after 420 s without a result",
+          usage
+        };
+      }
+      return { ok: true, summary: "fixed", changedFiles: [request.item.file] };
+    };
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.coder.calls).toHaveLength(4);
+    const failedBefore = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "code");
+    expect(failedBefore).toHaveLength(1);
+    expect(failedBefore[0]?.data).toMatchObject({ ok: false, usage });
+    expect(h.ledger.read().filter((event) => event.kind === "service.waiting")).toHaveLength(3);
+    h.queue.update = originalUpdate;
+
+    const crew2 = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew2.resume(h.runId);
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(5);
+    const codeFinished = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId && event.step === "code");
+    expect(codeFinished.filter((event) => event.attempt === 1)).toHaveLength(1);
+    expect(codeFinished.filter((event) => event.attempt === 2)).toHaveLength(1);
+    expect(h.ledger.read().filter((event) => event.kind === "service.waiting")).toHaveLength(3);
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("- Input tokens: 400");
+    expect(markdown).toContain("- Cached input tokens: 80");
+    expect(markdown).toContain("- Output tokens: 40");
+    expect(markdown).toContain("- Cost: 0.01 INR");
+  });
+
   it("strips trailing slashes from the Sonar host in the gate link", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
     h.config.sonar.hostUrl = "https://sonarcloud.io///";

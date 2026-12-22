@@ -999,11 +999,9 @@ function finishedResult(
       event.kind === "step.finished" &&
       event.itemId === itemId &&
       event.attempt === attempt &&
-      event.step === step &&
-      isRecord(event.data) &&
-      event.data.ok === true
+      event.step === step
     ) {
-      return { ...event.data };
+      return isRecord(event.data) ? { ...event.data } : { ok: true };
     }
   }
   return null;
@@ -1482,7 +1480,7 @@ function handleWorkflowEvent(
   const agentName = STEP_AGENTS[step];
   const now = ctx.now();
   if (event.kind === "workflow.step.started") {
-    if (finishedResult(ctx.deps.ledger, ctx.item.id, ctx.attempt, step) === null) {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
       ctx.deps.ledger.append({
         ts: now.toISOString(),
         runId: ctx.runId,
@@ -1498,7 +1496,7 @@ function handleWorkflowEvent(
   if (event.kind === "workflow.step.finished") {
     const content = extractToolContent(event.step?.output);
     if (content.serviceProblem === true) return;
-    if (finishedResult(ctx.deps.ledger, ctx.item.id, ctx.attempt, step) === null) {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
       const data: Record<string, unknown> = { ...content };
       if (typeof data.ok !== "boolean") data.ok = event.step?.status === "succeeded";
       ctx.deps.ledger.append({
@@ -1539,7 +1537,7 @@ function handleWorkflowEvent(
     return;
   }
   if (event.kind === "workflow.step.failed") {
-    if (finishedResult(ctx.deps.ledger, ctx.item.id, ctx.attempt, step) === null) {
+    if (!ctx.deps.ledger.hasFinished(ctx.item.id, ctx.attempt, step)) {
       const message = event.error ?? "step failed";
       ctx.deps.ledger.append({
         ts: now.toISOString(),
@@ -2350,6 +2348,10 @@ async function handleStepOutcome(
   content: Record<string, unknown>,
   lessons: LessonsPort
 ): Promise<StepOutcome> {
+  if (content.serviceProblem === true) {
+    const recorded = finishedResult(deps.ledger, item.id, item.attempts, step);
+    if (recorded !== null && recorded.ok === false) content = recorded;
+  }
   if (content.serviceProblem === true) {
     const service = stringField(content, "service") ?? "unknown";
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
