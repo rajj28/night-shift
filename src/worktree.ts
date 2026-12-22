@@ -1,8 +1,9 @@
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { defineHarness } from "@future-agi/omega-sdk";
 import { runTracked } from "./children.ts";
 import { readSecret } from "./config.ts";
+import { clearStaleGitLocks } from "./git-recovery.ts";
 import type {
   CommandResult,
   CommitResult,
@@ -51,13 +52,38 @@ async function refExists(cwd: string, ref: string): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-async function isWorktree(path: string): Promise<boolean> {
-  if (!existsSync(join(path, ".git"))) return false;
-  const result = await runTracked("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
-    cwd: path,
+function worktreeGitDir(path: string): string | null {
+  const dotGit = join(path, ".git");
+  if (!existsSync(dotGit)) return null;
+  try {
+    if (statSync(dotGit).isDirectory()) return dotGit;
+    const text = readFileSync(dotGit, "utf8");
+    const match = /^gitdir:\s*(.+)$/m.exec(text);
+    if (match === null) return null;
+    const target = match[1];
+    return target === undefined ? null : resolve(path, target.trim());
+  } catch {
+    return null;
+  }
+}
+
+function isCompleteWorktree(path: string): boolean {
+  const gitDir = worktreeGitDir(path);
+  if (gitDir === null) return false;
+  return existsSync(join(gitDir, "index")) && !existsSync(join(gitDir, "locked"));
+}
+
+async function isWorktreeRegistered(repoRoot: string, path: string): Promise<boolean> {
+  const result = await runTracked("git", ["worktree", "list", "--porcelain"], {
+    cwd: repoRoot,
     timeoutMs: GIT_TIMEOUT_MS
   });
-  return result.exitCode === 0 && result.stdout.trim() === "true";
+  if (result.exitCode !== 0) return false;
+  const target = resolve(path);
+  return result.stdout
+    .split("\n")
+    .filter((line) => line.startsWith("worktree "))
+    .some((line) => resolve(line.slice("worktree ".length).trim()) === target);
 }
 
 async function fetchOrigin(repoRoot: string, baseBranch: string): Promise<void> {
@@ -155,13 +181,21 @@ function parseRemoteSha(output: string): string | null {
   return sha === undefined || sha === "" ? null : sha;
 }
 
+function repoRefs(config: Config, item: Item): string[] {
+  return [`refs/heads/night-shift/${item.id}`, `refs/remotes/${REMOTE}/${config.target.branch}`];
+}
+
 async function prepare(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
   const workspace = workspaceFor(config, repoRoot, item);
+  await clearStaleGitLocks(repoRoot, repoRefs(config, item));
   await fetchOrigin(repoRoot, workspace.baseBranch);
   const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
   await git(repoRoot, ["worktree", "prune"]);
-  if (await isWorktree(workspace.path)) return workspace;
-  if (existsSync(workspace.path)) rmSync(workspace.path, { recursive: true, force: true });
+  if (isCompleteWorktree(workspace.path)) {
+    await clearStaleGitLocks(workspace.path);
+    return workspace;
+  }
+  await removeWorktree(repoRoot, workspace.path);
   mkdirSync(dirname(workspace.path), { recursive: true });
   const branchRef = `refs/heads/${workspace.branch}`;
   if (await refExists(repoRoot, branchRef)) {
@@ -331,6 +365,7 @@ async function runProof(
 
 async function commit(config: Config, repoRoot: string, item: Item, message: string): Promise<CommitResult> {
   const workspace = workspaceFor(config, repoRoot, item);
+  await clearStaleGitLocks(workspace.path);
   await git(workspace.path, ["add", "-A"]);
   const status = await git(workspace.path, ["status", "--porcelain"]);
   if (status.trim() === "") {
@@ -362,11 +397,17 @@ async function push(config: Config, repoRoot: string, item: Item): Promise<PushR
 
 async function removeWorktree(repoRoot: string, path: string): Promise<void> {
   if (existsSync(path)) {
-    const result = await runTracked("git", ["worktree", "remove", "--force", path], {
+    const result = await runTracked("git", ["worktree", "remove", "--force", "--force", path], {
       cwd: repoRoot,
       timeoutMs: GIT_TIMEOUT_MS
     });
     if (result.exitCode !== 0) rmSync(path, { recursive: true, force: true });
+  }
+  if (await isWorktreeRegistered(repoRoot, path)) {
+    await runTracked("git", ["worktree", "unlock", path], {
+      cwd: repoRoot,
+      timeoutMs: GIT_TIMEOUT_MS
+    });
   }
   await runTracked("git", ["worktree", "prune"], { cwd: repoRoot, timeoutMs: GIT_TIMEOUT_MS });
 }
@@ -378,6 +419,7 @@ async function cleanup(config: Config, repoRoot: string, item: Item): Promise<vo
 
 async function prepareProof(config: Config, repoRoot: string, item: Item): Promise<Workspace> {
   const workspace = proofWorkspaceFor(config, repoRoot, item);
+  await clearStaleGitLocks(repoRoot, repoRefs(config, item));
   await fetchOrigin(repoRoot, workspace.baseBranch);
   const baseRef = await resolveBaseRef(repoRoot, workspace.baseBranch);
   await git(repoRoot, ["worktree", "prune"]);

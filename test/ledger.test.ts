@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -75,5 +75,88 @@ describe("openLedger", () => {
 
     const reopened = openLedger(runDir);
     expect(reopened.read()).toHaveLength(1);
+  });
+
+  it("repairs a torn ledger line on append and reads all complete events plus the new one, twice in a row", () => {
+    const runDir = tempDir();
+    const ledger = openLedger(runDir);
+    ledger.append(event({ itemId: "item-1", step: "code" }));
+    appendFileSync(join(runDir, "ledger.jsonl"), '{"ts":"2026-01-01T00:00:01.000Z","runId":"run-1"');
+
+    const reopened = openLedger(runDir);
+    expect(reopened.read()).toHaveLength(1);
+    reopened.append(event({ itemId: "item-2", step: "test" }));
+
+    const after = openLedger(runDir);
+    expect(after.read()).toHaveLength(2);
+    expect(after.read()[1]).toMatchObject({ itemId: "item-2", step: "test" });
+    after.append(event({ itemId: "item-3", step: "guard" }));
+
+    const again = openLedger(runDir);
+    expect(again.read()).toHaveLength(3);
+    expect(again.read()[2]).toMatchObject({ itemId: "item-3", step: "guard" });
+  });
+
+  it("repairs a complete final line that lost its newline", () => {
+    const runDir = tempDir();
+    const ledgerPath = join(runDir, "ledger.jsonl");
+    const first = event({ itemId: "item-1", step: "code" });
+    const second = event({ itemId: "item-2", step: "test" });
+    writeFileSync(ledgerPath, `${JSON.stringify(first)}\n${JSON.stringify(second)}`);
+
+    const ledger = openLedger(runDir);
+    expect(ledger.read()).toHaveLength(2);
+    ledger.append(event({ itemId: "item-3", step: "guard" }));
+
+    const reopened = openLedger(runDir);
+    expect(reopened.read()).toHaveLength(3);
+    expect(reopened.read()[2]).toMatchObject({ itemId: "item-3", step: "guard" });
+  });
+
+  it("repairs NUL bytes and cut UTF-8 in a torn ledger line", () => {
+    const runDir = tempDir();
+    const ledgerPath = join(runDir, "ledger.jsonl");
+    const first = event({ itemId: "item-1", step: "code" });
+    writeFileSync(
+      ledgerPath,
+      Buffer.concat([
+        Buffer.from(`${JSON.stringify(first)}\n{"ts":"2026-01-01T00:00:01.000Z","runId":"run-1","x":"`),
+        Buffer.from([0, 0, 0xc3])
+      ])
+    );
+
+    const ledger = openLedger(runDir);
+    expect(ledger.read()).toHaveLength(1);
+    ledger.append(event({ itemId: "item-2", step: "test" }));
+
+    const reopened = openLedger(runDir);
+    expect(reopened.read()).toHaveLength(2);
+    expect(reopened.read()[1]).toMatchObject({ itemId: "item-2", step: "test" });
+  });
+
+  it("repairs a ledger file that contains only half a line", () => {
+    const runDir = tempDir();
+    const ledgerPath = join(runDir, "ledger.jsonl");
+    writeFileSync(ledgerPath, '{"ts":"2026-01-01T00:00:00.000Z","runId":"run-1"');
+
+    const ledger = openLedger(runDir);
+    expect(ledger.read()).toHaveLength(0);
+    ledger.append(event({ itemId: "item-1", step: "code" }));
+
+    const reopened = openLedger(runDir);
+    expect(reopened.read()).toHaveLength(1);
+    expect(reopened.read()[0]).toMatchObject({ itemId: "item-1", step: "code" });
+  });
+
+  it("never changes the ledger file when reading", () => {
+    const runDir = tempDir();
+    const ledger = openLedger(runDir);
+    ledger.append(event({ itemId: "item-1", step: "code" }));
+    const ledgerPath = join(runDir, "ledger.jsonl");
+    appendFileSync(ledgerPath, '{"ts":"2026-01-01T00:00:01.000Z","runId":"run-1"');
+    const before = readFileSync(ledgerPath);
+
+    expect(openLedger(runDir).read()).toHaveLength(1);
+    expect(readFileSync(ledgerPath)).toEqual(before);
   });
 });

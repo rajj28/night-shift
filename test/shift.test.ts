@@ -599,6 +599,56 @@ describe("runShift", () => {
     expect(markdown).toContain("# Morning report — shift-test");
   });
 
+  it("repairs a torn shift.jsonl line on append and reads the new events", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { issues: [] });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const shiftId = "shift-torn";
+    const shiftDir = join(root, "runs", shiftId);
+    mkdirSync(shiftDir, { recursive: true });
+    const started = {
+      ts: clock.now().toISOString(),
+      kind: "shift.started",
+      shiftId,
+      data: {
+        nightEnd: new Date(clock.now().getTime() + 3_600_000).toISOString(),
+        nightHours: 1,
+        targets: [
+          {
+            repo: "moment",
+            runId: `${shiftId}-moment`,
+            runDir: join(root, "runs", `${shiftId}-moment`)
+          }
+        ]
+      }
+    };
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify(started)}\n{"ts":"2026-01-01T00:00:01.000Z","kind":"target.started"`
+    );
+
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId,
+      now: clock.now,
+      ports: portsFor([moment]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.finished).toBe(true);
+    const events = readShiftEvents(shiftDir);
+    expect(events[0]?.kind).toBe("shift.started");
+    expect(events.some((event) => event.kind === "shift.resumed")).toBe(true);
+    expect(events.some((event) => event.kind === "shift.finished")).toBe(true);
+    const lines = readFileSync(join(shiftDir, "shift.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    for (const line of lines) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
+  });
+
   it("resumes an interrupted target without repeating finished items or changing nightEnd", async () => {
     const root = tempDir();
     const moment = createTarget(root, "moment");

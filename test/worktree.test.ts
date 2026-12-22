@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createWorkspace } from "../src/worktree.ts";
 import type { Config, Item } from "../src/types.ts";
@@ -345,5 +345,117 @@ describe("createWorkspace", () => {
     expect(existsSync(join(second.path, "leftover.txt"))).toBe(false);
     expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("base\n");
     await workspace.cleanupProof(item);
+  });
+
+  it("recreates an interrupted worktree with all files and an empty diff", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const first = await workspace.prepare(item);
+    const gitDir = gitSync(first.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    rmSync(join(gitDir, "index"));
+    writeFileSync(join(gitDir, "locked"), "");
+    writeFileSync(join(gitDir, "index.lock"), "");
+    rmSync(join(first.path, "file.txt"));
+
+    const second = await workspace.prepare(item);
+    expect(second.path).toBe(first.path);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("base\n");
+    expect((await workspace.diff(item)).trim()).toBe("");
+  });
+
+  it("recreates an interrupted proof worktree when the directory exists", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    await workspace.prepare(item);
+    const first = await workspace.prepareProof(item);
+    const gitDir = gitSync(first.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    rmSync(join(gitDir, "index"));
+    writeFileSync(join(gitDir, "locked"), "");
+    writeFileSync(join(gitDir, "index.lock"), "");
+    rmSync(join(first.path, "file.txt"));
+
+    const second = await workspace.prepareProof(item);
+    expect(second.path).toBe(first.path);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("base\n");
+    expect(gitSync(second.path, ["status", "--porcelain"]).trim()).toBe("");
+    await workspace.cleanupProof(item);
+  });
+
+  it("recreates an interrupted proof worktree when the directory is missing", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    await workspace.prepare(item);
+    const first = await workspace.prepareProof(item);
+    const gitDir = gitSync(first.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    writeFileSync(join(gitDir, "locked"), "");
+    rmSync(first.path, { recursive: true, force: true });
+
+    const second = await workspace.prepareProof(item);
+    expect(second.path).toBe(first.path);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("base\n");
+    expect(gitSync(second.path, ["status", "--porcelain"]).trim()).toBe("");
+    await workspace.cleanupProof(item);
+  });
+
+  it("keeps an uncommitted edit in a complete worktree with a stale index.lock and can commit", async () => {
+    const { root, repo } = setupRepo();
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const first = await workspace.prepare(item);
+    writeFileSync(join(first.path, "file.txt"), "changed\n");
+    const gitDir = gitSync(first.path, ["rev-parse", "--absolute-git-dir"]).trim();
+    writeFileSync(join(gitDir, "index.lock"), "");
+
+    const second = await workspace.prepare(item);
+    expect(readFileSync(join(second.path, "file.txt"), "utf8")).toBe("changed\n");
+    writeFileSync(join(gitDir, "index.lock"), "");
+    const commit = await workspace.commit(item, "Fix");
+    expect(commit.committed).toBe(true);
+    expect(gitSync(second.path, ["show", "HEAD:file.txt"])).toBe("changed\n");
+  });
+
+  it("recovers from a killed git worktree add", async () => {
+    const { root, repo, remote } = setupRepo();
+    const manyDir = join(repo, "many");
+    mkdirSync(manyDir, { recursive: true });
+    for (let index = 0; index < 2500; index += 1) {
+      writeFileSync(join(manyDir, `file-${index}.txt`), `content ${index}\n`);
+    }
+    gitSync(repo, ["add", "."]);
+    gitSync(repo, ["commit", "-q", "-m", "many files"]);
+    gitSync(remote, ["fetch", repo, "refs/heads/master:refs/heads/master"]);
+    gitSync(repo, ["fetch", "origin"]);
+
+    const workspace = createWorkspace(makeConfig(root), { repoDir: repo });
+    const item = makeItem();
+    const worktreePath = join(root, "worktrees", item.id);
+    mkdirSync(dirname(worktreePath), { recursive: true });
+    const child = spawn(
+      "git",
+      ["worktree", "add", "-b", `night-shift/${item.id}`, worktreePath, "origin/master"],
+      { cwd: repo, detached: true, stdio: "ignore" }
+    );
+    const exited = new Promise<void>((resolveExit) => {
+      child.once("exit", () => resolveExit());
+      child.once("error", () => resolveExit());
+    });
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    if (child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The process group may already be gone.
+      }
+    }
+    await exited;
+
+    const ws = await workspace.prepare(item);
+    expect(ws.path).toBe(worktreePath);
+    expect(existsSync(join(ws.path, "file.txt"))).toBe(true);
+    expect(existsSync(join(ws.path, "many", "file-0.txt"))).toBe(true);
+    expect((await workspace.diff(item)).trim()).toBe("");
   });
 });
