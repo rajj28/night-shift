@@ -1165,23 +1165,42 @@ async function checkSonarProject(
 ): Promise<CheckResult> {
   if (token === null) return checkResult(repo, "sonar", false, "missing Sonar token");
   const baseUrl = config.sonar.hostUrl.replace(/\/+$/, "");
-  const url = `${baseUrl}/api/projects/search?projects=${encodeURIComponent(config.sonar.projectKey)}`;
+  const validateUrl = `${baseUrl}/api/authentication/validate`;
+  const componentUrl = `${baseUrl}/api/components/show?component=${encodeURIComponent(config.sonar.projectKey)}`;
+  let stage = "authentication/validate";
   try {
-    const response = await fetchJson(fetchFn, url, token, "application/json");
-    if (!response.ok) {
-      return checkResult(repo, "sonar", false, `SonarQube API HTTP ${response.status}`);
+    const validate = await fetchJson(fetchFn, validateUrl, token, "application/json");
+    if (!validate.ok) {
+      return checkResult(repo, "sonar", false, `SonarQube authentication/validate failed: HTTP ${validate.status}`);
     }
-    const data = isRecord(response.body) ? response.body : {};
-    const components = Array.isArray(data.components) ? data.components : [];
-    const found = components.some(
-      (component) => isRecord(component) && component.key === config.sonar.projectKey
-    );
+    const validateData = isRecord(validate.body) ? validate.body : {};
+    if (validateData.valid !== true) {
+      return checkResult(repo, "sonar", false, "SonarQube authentication/validate failed: token is not valid");
+    }
+    stage = "components/show";
+    const component = await fetchJson(fetchFn, componentUrl, token, "application/json");
+    if (!component.ok) {
+      return checkResult(repo, "sonar", false, `SonarQube components/show failed: HTTP ${component.status}`);
+    }
+    const componentData = isRecord(component.body) ? component.body : {};
+    const found =
+      isRecord(componentData.component) && componentData.component.key === config.sonar.projectKey;
     if (!found) {
-      return checkResult(repo, "sonar", false, `project ${config.sonar.projectKey} not found`);
+      return checkResult(
+        repo,
+        "sonar",
+        false,
+        `SonarQube components/show failed: project ${config.sonar.projectKey} not found`
+      );
     }
     return checkResult(repo, "sonar", true, `token valid and project ${config.sonar.projectKey} exists`);
   } catch (error) {
-    return checkResult(repo, "sonar", false, `SonarQube check failed: ${redactText(errorMessage(error), secrets, 200)}`);
+    return checkResult(
+      repo,
+      "sonar",
+      false,
+      `SonarQube ${stage} failed: ${redactText(errorMessage(error), secrets, 200)}`
+    );
   }
 }
 

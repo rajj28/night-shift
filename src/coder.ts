@@ -241,6 +241,18 @@ function isTirionServiceText(text: string): boolean {
   return TIRION_SERVICE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+function isSessionExistsError(parsed: TirionResultFile | null, execResult: ExecResult): boolean {
+  const texts = [
+    parsed?.error ?? "",
+    parsed?.final_text ?? "",
+    execResult.stderr,
+    execResult.stdout
+  ];
+  return texts.some(
+    (text) => text.includes("already names session") && text.includes("--resume-existing")
+  );
+}
+
 function classifyTirionServiceProblem(
   file: TirionResultFile | null,
   execResult: ExecResult,
@@ -306,6 +318,33 @@ async function changedFiles(workspacePath: string): Promise<ChangedFilesResult> 
   return { ok: true, files: parsePorcelain(result.stdout) };
 }
 
+function tirionArgs(
+  request: CoderRequest,
+  taskPath: string,
+  resultPath: string,
+  timeoutSeconds: number,
+  resumeExisting: boolean
+): string[] {
+  const args = [
+    "--mode",
+    "build",
+    "--prompt",
+    `@${taskPath}`,
+    "-C",
+    request.workspace.path,
+    "--prompt-permission-mode",
+    PERMISSION_MODE,
+    "--no-subagents",
+    "--timeout",
+    String(timeoutSeconds),
+    "--session-id",
+    `item-${request.item.id}-try-${request.attempt}`
+  ];
+  if (resumeExisting) args.push("--resume-existing");
+  args.push("--format", "result-json", "--result-file", resultPath);
+  return args;
+}
+
 async function fix(config: Config, request: CoderRequest): Promise<CoderResult> {
   const dir = resolve(process.cwd(), config.paths.stateDir, "coder", request.item.id, `try-${request.attempt}`);
   mkdirSync(dir, { recursive: true });
@@ -332,30 +371,18 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult> 
 
   writeFileSync(taskPath, buildTask(request, config));
   const timeoutSeconds = Math.max(1, Math.ceil(config.limits.itemTimeoutMs / 1000));
-  const args = [
-    "--mode",
-    "build",
-    "--prompt",
-    `@${taskPath}`,
-    "-C",
-    request.workspace.path,
-    "--prompt-permission-mode",
-    PERMISSION_MODE,
-    "--no-subagents",
-    "--timeout",
-    String(timeoutSeconds),
-    "--session-id",
-    `item-${request.item.id}-try-${request.attempt}`,
-    "--format",
-    "result-json",
-    "--result-file",
-    resultPath
-  ];
-  const execResult = await runFile("tirion", args, {
-    cwd: dir,
-    timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS
-  });
-  const parsed = parseResultFile(resultPath);
+  const runTirion = (resumeExisting: boolean): Promise<ExecResult> =>
+    runFile("tirion", tirionArgs(request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
+      cwd: dir,
+      timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS
+    });
+  let execResult = await runTirion(false);
+  let parsed = parseResultFile(resultPath);
+  if (parsed?.outcome?.status !== "completed" && isSessionExistsError(parsed, execResult)) {
+    if (existsSync(resultPath)) rmSync(resultPath, { force: true });
+    execResult = await runTirion(true);
+    parsed = parseResultFile(resultPath);
+  }
   const changed = await changedFiles(request.workspace.path);
   if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
   const problem = classifyTirionServiceProblem(parsed, execResult, changed.files);

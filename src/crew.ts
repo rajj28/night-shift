@@ -927,13 +927,16 @@ function nightStart(ledger: Ledger, fallback: Date): Date {
   return fallback;
 }
 
-function claimNext(queue: Queue): Item | null {
+function claimNext(queue: Queue, proofRules: string[]): Item | null {
   const durable = queue as Partial<DurableQueue>;
-  if (typeof durable.claimNext === "function") return durable.claimNext();
+  if (typeof durable.claimNext === "function") return durable.claimNext(proofRules);
   const items = queue.list();
   const active = items.find((item) => item.status === "active");
   if (active !== undefined) return active;
-  const queued = items.find((item) => item.status === "queued");
+  const proof = new Set(proofRules);
+  const queued =
+    items.find((item) => item.status === "queued" && proof.has(item.rule)) ??
+    items.find((item) => item.status === "queued");
   if (queued === undefined) return null;
   const updated: Item = { ...queued, status: "active" };
   queue.save(updated);
@@ -2224,7 +2227,7 @@ async function runLoop(
       maxItemsReached = true;
       break;
     }
-    const item = claimNext(deps.queue);
+    const item = claimNext(deps.queue, deps.config.proof?.rules ?? []);
     if (item === null) {
       await scanBaseAfterMergeIfNeeded(deps, runId, options);
       const added = await refreshQueueFromSonar(deps, runId);

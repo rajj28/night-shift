@@ -6,8 +6,8 @@ import type { Config, Item, Queue, RulesConfig, SonarIssue } from "./types.ts";
 export interface DurableQueue extends Queue {
   /** Add items whose ids are not already present. */
   add(items: Item[]): void;
-  /** Return an interrupted active item first, otherwise claim the next queued item. */
-  claimNext(): Item | null;
+  /** Return an interrupted active item first, otherwise claim the next queued item, preferring proof rules. */
+  claimNext(proofRules?: string[]): Item | null;
   /** Merge a patch into an existing item and save the queue. */
   update(id: string, patch: Partial<Item>): Item | null;
 }
@@ -134,10 +134,13 @@ export function openQueue(stateDir: string): DurableQueue {
       }
       if (changed) persist();
     },
-    claimNext(): Item | null {
+    claimNext(proofRules: string[] = []): Item | null {
       const active = items.find((entry) => entry.status === "active");
       if (active !== undefined) return cloneItem(active);
-      const queued = items.find((entry) => entry.status === "queued");
+      const proof = new Set(proofRules);
+      const queued =
+        items.find((entry) => entry.status === "queued" && proof.has(entry.rule)) ??
+        items.find((entry) => entry.status === "queued");
       if (queued === undefined) return null;
       queued.status = "active";
       persist();

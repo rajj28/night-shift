@@ -1931,6 +1931,87 @@ describe("createCrew", () => {
     ).toBe(true);
   });
 
+  it("takes proof items first from an old queue file, then keeps the stored order", async () => {
+    const issues: SonarIssue[] = [
+      {
+        key: "k1",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k2",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        line: 1,
+        message: "use Number",
+        status: "OPEN"
+      },
+      {
+        key: "k3",
+        rule: "javascript:S8786",
+        file: "src/lib/c.js",
+        line: 1,
+        message: "use ??=",
+        status: "OPEN"
+      }
+    ];
+    const h = setupHarness({ issues });
+    writeFileSync(join(h.repo, "src", "lib", "c.js"), "const value = 1;\n");
+    h.config.rules.allow = ["javascript:S7773", "javascript:S8786"];
+    h.config.proof = {
+      rules: ["javascript:S8786"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+    const oldItems: Item[] = [
+      {
+        id: "javascript-s7773-src-lib-a-js",
+        rule: "javascript:S7773",
+        file: "src/lib/a.js",
+        issueKeys: ["k1"],
+        messages: [{ line: 1, message: "use Number" }],
+        status: "queued",
+        attempts: 0
+      },
+      {
+        id: "javascript-s7773-src-lib-b-js",
+        rule: "javascript:S7773",
+        file: "src/lib/b.js",
+        issueKeys: ["k2"],
+        messages: [{ line: 1, message: "use Number" }],
+        status: "queued",
+        attempts: 0
+      },
+      {
+        id: "javascript-s8786-src-lib-c-js",
+        rule: "javascript:S8786",
+        file: "src/lib/c.js",
+        issueKeys: ["k3"],
+        messages: [{ line: 1, message: "use ??=" }],
+        status: "queued",
+        attempts: 0
+      }
+    ];
+    mkdirSync(join(h.root, "state"), { recursive: true });
+    writeFileSync(join(h.root, "state", "queue.json"), JSON.stringify({ items: oldItems }));
+    h.deps.queue = openQueue(join(h.root, "state"));
+
+    const crew = createCrew(h.deps, crewOptions(h, 3));
+    const result = await crew.run(h.runId);
+
+    expect(result.merged).toEqual([
+      "javascript-s8786-src-lib-c-js",
+      "javascript-s7773-src-lib-a-js",
+      "javascript-s7773-src-lib-b-js"
+    ]);
+  });
+
   it("resumes after a kill between the old-code check and the new-code check", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });
     h.config.proof = {

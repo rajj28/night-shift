@@ -1038,9 +1038,10 @@ function createTirionScript(root: string): string {
 function passingFetch() {
   return fakeFetch((url) => {
     if (url.includes("/repos/")) return jsonResponse({ permissions: { push: true } });
-    if (url.includes("/api/projects/search")) {
-      const project = new URL(url).searchParams.get("projects") ?? "";
-      return jsonResponse({ components: [{ key: project }] });
+    if (url.includes("/api/authentication/validate")) return jsonResponse({ valid: true });
+    if (url.includes("/api/components/show")) {
+      const component = new URL(url).searchParams.get("component") ?? "";
+      return jsonResponse({ component: { key: component } });
     }
     throw new Error(`Unexpected URL ${url}`);
   });
@@ -1101,7 +1102,8 @@ describe("checkShift", () => {
     const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
     const { fetch } = fakeFetch((url) => {
       if (url.includes("/repos/")) return jsonResponse({ message: "forbidden" }, 403);
-      if (url.includes("/api/projects/search")) return jsonResponse({ components: [] });
+      if (url.includes("/api/authentication/validate")) return jsonResponse({ valid: true });
+      if (url.includes("/api/components/show")) return jsonResponse({ component: {} });
       throw new Error(`Unexpected URL ${url}`);
     });
     const githubToken = "ghp_test_token_1234567890";
@@ -1128,12 +1130,97 @@ describe("checkShift", () => {
     expect(byCheck.get("github")?.ok).toBe(false);
     expect(byCheck.get("github")?.detail).toContain("HTTP 403");
     expect(byCheck.get("sonar")?.ok).toBe(false);
+    expect(byCheck.get("sonar")?.detail).toContain("components/show");
     expect(byCheck.get("sonar")?.detail).toContain("not found");
     expect(byCheck.get("tirion")?.ok).toBe(false);
     for (const result of summary.results) {
       expect(result.detail).not.toContain(githubToken);
       expect(result.detail).not.toContain(sonarToken);
     }
+  });
+
+  it("reports which Sonar check failed when authentication/validate rejects the token", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const tirionBin = createTirionScript(root);
+    const { fetch, calls } = fakeFetch((url) => {
+      if (url.includes("/repos/")) return jsonResponse({ permissions: { push: true } });
+      if (url.includes("/api/authentication/validate")) return jsonResponse({ valid: false });
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    const sonar = summary.results.find((result) => result.check === "sonar");
+    expect(sonar?.ok).toBe(false);
+    expect(sonar?.detail).toContain("authentication/validate");
+    expect(sonar?.detail).toContain("not valid");
+    expect(calls.some((call) => call.url.includes("/api/components/show"))).toBe(false);
+    expect(calls.some((call) => call.url.includes("/api/projects/search"))).toBe(false);
+  });
+
+  it("reports which Sonar check failed when components/show does not return the project", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const tirionBin = createTirionScript(root);
+    const { fetch, calls } = fakeFetch((url) => {
+      if (url.includes("/repos/")) return jsonResponse({ permissions: { push: true } });
+      if (url.includes("/api/authentication/validate")) return jsonResponse({ valid: true });
+      if (url.includes("/api/components/show")) return jsonResponse({ component: { key: "other_project" } });
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    const sonar = summary.results.find((result) => result.check === "sonar");
+    expect(sonar?.ok).toBe(false);
+    expect(sonar?.detail).toContain("components/show");
+    expect(sonar?.detail).toContain("not found");
+    const componentCall = calls.find((call) => call.url.includes("/api/components/show"));
+    expect(componentCall?.url).toContain("component=rajj28_moment");
+    expect(calls.some((call) => call.url.includes("/api/projects/search"))).toBe(false);
+  });
+
+  it("reports which Sonar check failed on HTTP errors", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+    const tirionBin = createTirionScript(root);
+    const { fetch } = fakeFetch((url) => {
+      if (url.includes("/repos/")) return jsonResponse({ permissions: { push: true } });
+      if (url.includes("/api/authentication/validate")) return jsonResponse({}, 400);
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const summary = await checkShift({
+      shiftConfigPath,
+      fetch,
+      githubToken: "ghp_test_token_1234567890",
+      sonarToken: "squ_test_token_1234567890",
+      nodeVersion: "22.18.0",
+      tirionBin
+    });
+
+    const sonar = summary.results.find((result) => result.check === "sonar");
+    expect(sonar?.ok).toBe(false);
+    expect(sonar?.detail).toContain("authentication/validate");
+    expect(sonar?.detail).toContain("HTTP 400");
   });
 
   it("reports a missing clone and missing tokens", async () => {

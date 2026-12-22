@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -103,6 +103,37 @@ describe("openQueue", () => {
 
     reopened.update("a", { status: "merged" });
     expect(reopened.claimNext()?.id).toBe("b");
+  });
+
+  it("takes proof items first from an old queue file, then keeps the stored order", () => {
+    const dir = tempDir();
+    const oldItems = [
+      item("old-a", { rule: "javascript:S7773" }),
+      item("old-b", { rule: "javascript:S7773" }),
+      item("bug", { rule: "javascript:S8786" })
+    ];
+    writeFileSync(join(dir, "queue.json"), JSON.stringify({ items: oldItems }));
+
+    const queue = openQueue(dir);
+    expect(queue.claimNext(["javascript:S8786"])?.id).toBe("bug");
+    expect(openQueue(dir).get("bug")?.status).toBe("active");
+
+    queue.update("bug", { status: "merged" });
+    expect(queue.claimNext(["javascript:S8786"])?.id).toBe("old-a");
+    queue.update("old-a", { status: "merged" });
+    expect(queue.claimNext(["javascript:S8786"])?.id).toBe("old-b");
+  });
+
+  it("resumes an active item before taking a proof item", () => {
+    const dir = tempDir();
+    const queue = openQueue(dir);
+    queue.add([
+      item("active", { rule: "javascript:S7773", status: "active" }),
+      item("bug", { rule: "javascript:S8786" })
+    ]);
+
+    expect(queue.claimNext(["javascript:S8786"])?.id).toBe("active");
+    expect(queue.get("bug")?.status).toBe("queued");
   });
 
   it("updates an item and persists the patch", () => {

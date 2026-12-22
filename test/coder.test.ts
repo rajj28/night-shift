@@ -16,7 +16,8 @@ const envNames = [
   "STUB_TIRION_SLEEP",
   "STUB_TIRION_NO_RESULT",
   "STUB_TIRION_ERROR",
-  "STUB_TIRION_NO_USAGE"
+  "STUB_TIRION_NO_USAGE",
+  "STUB_TIRION_SESSION_REFUSE"
 ] as const;
 const savedEnv = new Map<string, string | undefined>();
 
@@ -60,6 +61,20 @@ function arg(name) {
 const resultFile = arg("--result-file");
 const dir = arg("-C");
 const mode = process.env.STUB_TIRION_MODE || "completed";
+const sessionRefuse = process.env.STUB_TIRION_SESSION_REFUSE;
+if (sessionRefuse) {
+  const countFile = (log || path.join(process.cwd(), "tirion")) + ".session-count";
+  let count = 0;
+  if (fs.existsSync(countFile)) count = Number(fs.readFileSync(countFile, "utf8")) || 0;
+  fs.writeFileSync(countFile, String(count + 1));
+  if (sessionRefuse === "always" || count === 0) {
+    const sessionId = arg("--session-id");
+    process.stderr.write(
+      \`--session-id: session id "\${sessionId}" already names session sess_abc123 in this workspace; resume it with --resume \${sessionId} or with --session-id \${sessionId} --resume-existing, or launch with a new id\\n\`
+    );
+    process.exit(1);
+  }
+}
 if (dir && process.env.STUB_TIRION_TOUCH) {
   fs.writeFileSync(path.join(dir, process.env.STUB_TIRION_TOUCH), "changed\\n");
 }
@@ -562,5 +577,56 @@ describe("createTirionCoder", () => {
     expect(task).toContain("at least 2 seconds");
     expect(task).toContain("under 200 ms");
     expect(task).toContain("fail above 1 second");
+  });
+
+  it("reruns tirion once with --resume-existing when the session id already exists", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    process.env.STUB_TIRION_SESSION_REFUSE = "once";
+    process.env.STUB_TIRION_TOUCH = "file.js";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.summary).toBe("fixed it");
+    expect(result.changedFiles).toEqual(["file.js"]);
+    const entries = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    expect(entries).toHaveLength(2);
+    const first = entries[0]?.args ?? [];
+    const second = entries[1]?.args ?? [];
+    expect(first).not.toContain("--resume-existing");
+    expect(second[second.indexOf("--session-id") + 1]).toBe("item-rule-file-try-1");
+    expect(second[second.indexOf("--session-id") + 2]).toBe("--resume-existing");
+  });
+
+  it("fails as before when tirion refuses the session id twice", async () => {
+    const { root, repo } = setupWorkspace();
+    const { logFile } = useStub(root);
+    process.env.STUB_TIRION_SESSION_REFUSE = "always";
+    const config = makeConfig(root);
+    const item = makeItem();
+
+    const result = await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toContain("already names session");
+    expect(result.serviceProblem).toBeUndefined();
+    const entries = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(entries).toHaveLength(2);
   });
 });
