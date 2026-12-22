@@ -2,8 +2,8 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createTirionCoder } from "../src/coder.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { classifyTirionServiceProblem, createTirionCoder } from "../src/coder.ts";
 import type { Config, Item, Workspace } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -18,7 +18,8 @@ const envNames = [
   "STUB_TIRION_ERROR",
   "STUB_TIRION_FINAL_TEXT",
   "STUB_TIRION_NO_USAGE",
-  "STUB_TIRION_SESSION_REFUSE"
+  "STUB_TIRION_SESSION_REFUSE",
+  "STUB_TIRION_STDERR"
 ] as const;
 const savedEnv = new Map<string, string | undefined>();
 
@@ -76,6 +77,7 @@ if (sessionRefuse) {
     process.exit(1);
   }
 }
+if (process.env.STUB_TIRION_STDERR) process.stderr.write(process.env.STUB_TIRION_STDERR);
 if (dir && process.env.STUB_TIRION_TOUCH) {
   fs.writeFileSync(path.join(dir, process.env.STUB_TIRION_TOUCH), "changed\\n");
 }
@@ -503,6 +505,32 @@ describe("createTirionCoder", () => {
     expect(result.serviceProblem).toBe(true);
   });
 
+  it("treats a timeout after a long run without a result as a failed attempt", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_SLEEP = "5000";
+    const config = makeConfig(root);
+    config.limits.itemTimeoutMs = 100;
+    const item = makeItem();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      const pending = createTirionCoder(config).fix({
+        item,
+        workspace: makeWorkspace(item, repo),
+        findings: [],
+        attempt: 1
+      });
+      vi.setSystemTime(new Date("2026-01-01T00:30:00Z"));
+      const result = await pending;
+      expect(result.ok).toBe(false);
+      expect(result.summary).toBe("Tirion timed out");
+      expect(result.serviceProblem).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks a provider failure before any work as a service problem and reruns on the next call", async () => {
     const { root, repo } = setupWorkspace();
     const { logFile } = useStub(root);
@@ -776,5 +804,132 @@ describe("createTirionCoder", () => {
       attempt: 1
     });
     expect(result.serviceProblem).toBe(true);
+  });
+
+  it("treats the provider profile warning with exit code 1 and no result as a failed attempt", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "1";
+    process.env.STUB_TIRION_STDERR =
+      'warning: Custom provider profile "openai_compatible" bypasses the URL allow-list; verify base_url=https://api.example.com is trusted before credentials are sent to it. (provider_profiles.openai_compatible)\n';
+    const item = makeItem();
+    const result = await createTirionCoder(makeConfig(root)).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.summary).toContain("Tirion exited with code 1");
+    expect(result.summary).toContain("without a result");
+    expect(result.summary).not.toContain("provider");
+  });
+
+  it("recognises a real provider outage after the warning line", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "1";
+    process.env.STUB_TIRION_STDERR =
+      'warning: Custom provider profile "openai_compatible" bypasses the URL allow-list; verify base_url=https://api.example.com is trusted before credentials are sent to it. (provider_profiles.openai_compatible)\nerror: provider request failed: 429\n';
+    const item = makeItem();
+    const result = await createTirionCoder(makeConfig(root)).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toContain("429");
+    expect(result.summary).toBe(result.reason);
+  });
+
+  it("ignores tool lines that mention 429 too many requests", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "1";
+    process.env.STUB_TIRION_STDERR = "tool: curl https://example.com/429 too many requests\n";
+    const item = makeItem();
+    const result = await createTirionCoder(makeConfig(root)).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBeUndefined();
+    expect(result.summary).toContain("Tirion exited with code 1");
+  });
+
+  it("classifies long runs by whether the cause is a clear outage", () => {
+    const noRun = { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+    const info = (seconds: number, timedOut = false) => ({
+      exitCode: 1,
+      signal: null,
+      timedOut,
+      seconds,
+      resultFilePresent: false
+    });
+
+    expect(
+      classifyTirionServiceProblem(null, { ...noRun, timedOut: true }, [], info(1800, true))
+    ).toBeNull();
+    expect(
+      classifyTirionServiceProblem(null, { ...noRun, timedOut: true }, [], info(20, true))?.reason
+    ).toBe("Tirion timed out");
+    expect(
+      classifyTirionServiceProblem(
+        null,
+        { ...noRun, stderr: "error: provider request failed: 429\n" },
+        [],
+        info(400)
+      )?.clearOutage
+    ).toBe(true);
+    expect(
+      classifyTirionServiceProblem(
+        null,
+        { ...noRun, stderr: "error: authentication provider test failed\n" },
+        [],
+        info(400)
+      )
+    ).toBeNull();
+  });
+
+  it("keeps two evidence files with a fake token redacted", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    process.env.STUB_TIRION_NO_RESULT = "1";
+    process.env.STUB_TIRION_EXIT = "1";
+    const token = `ghp_${"a".repeat(36)}`;
+    process.env.STUB_TIRION_STDERR =
+      'warning: Custom provider profile "openai_compatible" bypasses the URL allow-list; verify base_url=https://api.example.com is trusted before credentials are sent to it. (provider_profiles.openai_compatible)\n' +
+      token +
+      "\n";
+    const config = makeConfig(root);
+    const item = makeItem();
+    const coder = createTirionCoder(config);
+    await coder.fix({ item, workspace: makeWorkspace(item, repo), findings: [], attempt: 1 });
+    await coder.fix({ item, workspace: makeWorkspace(item, repo), findings: [], attempt: 1 });
+    const dir = join(root, "state", "coder", item.id, "try-1");
+    expect(existsSync(join(dir, "attempt-1.json"))).toBe(true);
+    expect(existsSync(join(dir, "attempt-2.json"))).toBe(true);
+    expect(existsSync(join(dir, "stderr-tail-1.txt"))).toBe(true);
+    expect(existsSync(join(dir, "stderr-tail-2.txt"))).toBe(true);
+    const tail1 = readFileSync(join(dir, "stderr-tail-1.txt"), "utf8");
+    const tail2 = readFileSync(join(dir, "stderr-tail-2.txt"), "utf8");
+    expect(tail1).not.toContain(token);
+    expect(tail2).not.toContain(token);
+    expect(tail1).toContain("[redacted]");
+    expect(tail2).toContain("[redacted]");
+    const attempt1 = JSON.parse(readFileSync(join(dir, "attempt-1.json"), "utf8")) as Record<string, unknown>;
+    expect(attempt1.exitCode).toBe(1);
+    expect(attempt1.resultFilePresent).toBe(false);
+    expect(attempt1.changedFileCount).toBe(0);
+    expect(attempt1.timedOut).toBe(false);
+    expect(typeof attempt1.seconds).toBe("number");
   });
 });
