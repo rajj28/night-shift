@@ -1293,7 +1293,10 @@ async function checkTirion(
 }
 
 function decisionDenies(output: string): boolean {
-  return /^\s*decision\s+deny\s*$/m.test(output);
+  return output.split("\n").some((line) => {
+    const words = line.trim().split(/\s+/);
+    return words.length === 2 && words[0] === "decision" && words[1] === "deny";
+  });
 }
 
 async function checkTirionConfigSet(

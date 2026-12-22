@@ -1377,6 +1377,43 @@ describe("checkShift", () => {
     expect(fence?.detail).toContain("does not deny");
   });
 
+  it("reads the permission decision from lines without a regular expression", async () => {
+    const cases: { output: string; denies: boolean }[] = [
+      { output: "decision   deny\n", denies: true },
+      { output: "decision   allow\n", denies: false },
+      { output: "decision   deny   extra\n", denies: false },
+      { output: "decision   deny\r\n", denies: true }
+    ];
+    for (const { output, denies } of cases) {
+      const root = tempDir();
+      const moment = createTarget(root, "moment");
+      moment.config.tirion.configSet = "night-shift-coder";
+      writeFileSync(moment.configPath, JSON.stringify(moment.config, null, 2));
+      const shiftConfigPath = writeShiftConfig(root, 8, [moment]);
+      const { fetch } = passingFetch();
+      const outputFile = join(root, "tirion-output.txt");
+      writeFileSync(outputFile, output);
+      const tirionBin = join(root, "tirion-fence.sh");
+      writeFileSync(
+        tirionBin,
+        `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo "tirion 1.0"\n  exit 0\nfi\ncat "${outputFile}"\n`
+      );
+      chmodSync(tirionBin, 0o755);
+
+      const summary = await checkShift({
+        shiftConfigPath,
+        fetch,
+        githubToken: "ghp_test_token_1234567890",
+        sonarToken: "squ_test_token_1234567890",
+        nodeVersion: "22.18.0",
+        tirionBin
+      });
+
+      const fence = summary.results.find((result) => result.check === "config-set");
+      expect(fence?.ok).toBe(denies);
+    }
+  });
+
   it("fails the config set check on a non-zero exit even when the decision says deny", async () => {
     const root = tempDir();
     const moment = createTarget(root, "moment");
