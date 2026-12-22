@@ -21,7 +21,8 @@ const MAX_LESSON_CHARS = 300;
 const RECALL_LIMIT = 20;
 const MAX_RECALLED = 3;
 
-const TOKEN_PATTERNS: readonly RegExp[] = [
+/** Token patterns with a recognisable shape, safe to apply to brief strings. */
+export const KNOWN_TOKEN_PATTERNS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
@@ -29,8 +30,12 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@/gi
+];
+
+const TOKEN_PATTERNS: readonly RegExp[] = [
+  ...KNOWN_TOKEN_PATTERNS,
   /\b(?:token|secret|password|passwd|api[_-]?key)\s*[:=]\s*\S+/gi,
-  /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@/gi,
   /\b[A-Fa-f0-9]{32,}\b/g,
   /\b[A-Za-z0-9+/=_-]{40,}\b/g
 ];

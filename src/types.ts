@@ -132,6 +132,12 @@ export interface ProofConfig {
   timeoutMs?: number;
 }
 
+export interface InvestigatorConfig {
+  baseUrl: string;
+  maxModelCalls: number;
+  timeoutMs: number;
+}
+
 export interface PathsConfig {
   stateDir: string;
   runsDir: string;
@@ -148,6 +154,7 @@ export interface Config {
   limits: LimitsConfig;
   tirion: TirionConfig;
   proof?: ProofConfig;
+  investigator?: InvestigatorConfig;
   paths: PathsConfig;
 }
 
@@ -347,6 +354,34 @@ export interface CoderPort {
   fix(request: CoderRequest): Promise<CoderResult>;
 }
 
+export interface InvestigationBrief {
+  wrong: string;
+  cause: string;
+  mustNotChange: string[];
+  tests: string[];
+  risk: "low" | "medium" | "high";
+  riskReason: string;
+}
+
+export interface InvestigatorRequest {
+  item: Item;
+  workspace: Workspace;
+}
+
+export interface InvestigatorResult {
+  ok: boolean;
+  brief?: InvestigationBrief;
+  reason?: string;
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  usage?: TokenUsage;
+}
+
+export interface InvestigatorPort {
+  investigate(request: InvestigatorRequest): Promise<InvestigatorResult>;
+}
+
 export interface LessonRecord {
   id: string;
   content: string;
@@ -418,6 +453,7 @@ export interface CrewDeps {
   forge: ForgePort;
   workspace: WorkspacePort;
   coder: CoderPort;
+  investigator?: InvestigatorPort;
   scan?: ScanPort;
   lessons?: LessonsPort;
   now?: () => Date;

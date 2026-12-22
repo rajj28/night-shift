@@ -3,6 +3,7 @@ import type {
   CommandsConfig,
   Config,
   GitHubConfig,
+  InvestigatorConfig,
   LimitsConfig,
   PathsConfig,
   PricingConfig,
@@ -165,6 +166,30 @@ function isSafeRelativePath(value: string): boolean {
 
 export const DEFAULT_PROOF_TIMEOUT_MS = 120_000;
 
+const DEFAULT_INVESTIGATOR_MAX_MODEL_CALLS = 6;
+const DEFAULT_INVESTIGATOR_TIMEOUT_MS = 60_000;
+
+function parseInvestigator(value: unknown): InvestigatorConfig {
+  const raw = requireRecord(value, "investigator");
+  const baseUrl = requireString(raw.baseUrl, "investigator.baseUrl");
+  if (!baseUrl.startsWith("https://")) fail("investigator.baseUrl must start with https://");
+  const maxModelCalls =
+    raw.maxModelCalls === undefined
+      ? DEFAULT_INVESTIGATOR_MAX_MODEL_CALLS
+      : requireNumber(raw.maxModelCalls, "investigator.maxModelCalls", 2);
+  if (!Number.isInteger(maxModelCalls) || maxModelCalls > 6) {
+    fail("investigator.maxModelCalls must be an integer between 2 and 6");
+  }
+  const timeoutMs =
+    raw.timeoutMs === undefined
+      ? DEFAULT_INVESTIGATOR_TIMEOUT_MS
+      : requireNumber(raw.timeoutMs, "investigator.timeoutMs", 1);
+  if (timeoutMs > 60_000) {
+    fail("investigator.timeoutMs must be between 1 and 60000");
+  }
+  return { baseUrl, maxModelCalls, timeoutMs };
+}
+
 function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
   const raw = requireRecord(value, "proof");
   const proofRules = requireStringArray(raw.rules, "proof.rules");
@@ -207,6 +232,8 @@ export function loadConfig(path: string): Config {
   const raw = requireRecord(parsed, "config");
   const rules = parseRules(raw.rules);
   const proof = raw.proof === undefined ? undefined : parseProof(raw.proof, rules);
+  const investigator =
+    raw.investigator === undefined ? undefined : parseInvestigator(raw.investigator);
   return {
     target: parseTarget(raw.target),
     github: parseGithub(raw.github),
@@ -216,6 +243,7 @@ export function loadConfig(path: string): Config {
     limits: parseLimits(raw.limits),
     tirion: parseTirion(raw.tirion),
     ...(proof !== undefined ? { proof } : {}),
+    ...(investigator !== undefined ? { investigator } : {}),
     paths: parsePaths(raw.paths)
   };
 }
