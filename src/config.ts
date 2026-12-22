@@ -286,6 +286,15 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
       fail(`proof.rules entry "${rule}" must be in rules.allow`);
     }
   }
+  let required: string[] | undefined;
+  if (raw.required !== undefined) {
+    required = requireStringArray(raw.required, "proof.required");
+    for (const rule of required) {
+      if (!proofRules.includes(rule)) {
+        fail(`proof.required entry "${rule}" must be in proof.rules`);
+      }
+    }
+  }
   const file = requireString(raw.file, "proof.file");
   if (!file.includes("{id}")) fail("proof.file must contain {id}");
   if (!isSafeRelativePath(file)) fail("proof.file must be a relative path without ..");
@@ -296,7 +305,14 @@ function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
     raw.timeoutMs === undefined
       ? DEFAULT_PROOF_TIMEOUT_MS
       : requireNumber(raw.timeoutMs, "proof.timeoutMs", 1);
-  return { rules: proofRules, file, command, hint, timeoutMs };
+  return {
+    rules: proofRules,
+    ...(required !== undefined ? { required } : {}),
+    file,
+    command,
+    hint,
+    timeoutMs
+  };
 }
 
 function normalizeReportFile(file: string): string {

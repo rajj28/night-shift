@@ -907,6 +907,34 @@ describe("createTirionCoder", () => {
     expect(task).toContain("fail above 1 second");
   });
 
+  it("tells the Coder to leave a required rule alone when the old code is already fine", async () => {
+    const { root, repo } = setupWorkspace();
+    useStub(root);
+    const config = makeConfig(root);
+    config.proof = {
+      rules: ["javascript:S8786"],
+      required: ["javascript:S8786"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test and assert."
+    };
+    const item = makeItem("s8786-file");
+    item.rule = "javascript:S8786";
+
+    await createTirionCoder(config).fix({
+      item,
+      workspace: makeWorkspace(item, repo),
+      findings: [],
+      attempt: 1
+    });
+
+    const taskPath = join(root, "state", "coder", item.id, "try-1", "task.md");
+    const task = readFileSync(taskPath, "utf8");
+    expect(task).toContain(
+      "If the old code is already fine on every input you can think of, do not rewrite it: leave the file unchanged and end with NO-PROOF. A person then decides whether SonarQube is wrong."
+    );
+  });
+
   it("reruns tirion once with --resume-existing when the session id already exists", async () => {
     const { root, repo } = setupWorkspace();
     const { logFile } = useStub(root);

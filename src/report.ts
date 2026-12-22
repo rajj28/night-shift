@@ -3,7 +3,6 @@ import { basename, join } from "node:path";
 import { openLedger } from "./ledger.ts";
 import { compareStrings } from "./queue.ts";
 import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
-import { collectBugsProven } from "./proof.ts";
 import {
   NOT_RECORDED,
   buildMorningReport,
@@ -16,7 +15,6 @@ import {
   eventData,
   extractFailures,
   extractMerged,
-  extractNeedsYou,
   extractRepeated,
   extractSonar,
   firstNumber,
@@ -27,14 +25,15 @@ import {
   formatTokens,
   isRecord,
   noWorkStory,
-  renderBugsProvenSection,
   renderCrashLine,
   renderFailureEntries,
+  renderFalseAlarms,
   renderLessonEntriesFor,
-  renderMergedEntriesFor,
   renderNeedsHumanEntries,
+  renderRealBugsFixed,
   renderServiceWaitLines,
   renderSonarSection,
+  renderTidyUps,
   resolveRunId,
   shortenDetail,
   storyContext,
@@ -428,9 +427,6 @@ function buildShiftMorningReport(
   const targets = shiftTargets(shiftEvents);
   const data: ShiftTargetData[] = [];
   const repeated: RepeatedWork[] = [];
-  const bugsLines: string[] = [];
-  let provenCount = 0;
-  let hasProofResults = false;
   let totalEvents = 0;
   let failureCount = 0;
   for (const target of targets) {
@@ -443,10 +439,6 @@ function buildShiftMorningReport(
         repeated.push({ ...entry, itemId: `${target.repo}/${entry.itemId}` });
       }
     }
-    const bugs = collectBugsProven(events, target.repo);
-    if (bugs.hasResults) hasProofResults = true;
-    bugsLines.push(...bugs.lines);
-    provenCount += bugs.provenCount;
     data.push({ repo: target.repo, events, context: storyContext(events), sonar: extractSonar(events) });
   }
   const targetFailedEvents = shiftEvents.filter((event) => event.kind === "target.failed");
@@ -460,7 +452,10 @@ function buildShiftMorningReport(
   const story = !hasEvents ? noWorkStory(combined.failedTargets) : buildStoryFromContext(combined);
   const mergedCount = hasEvents ? combined.mergedCount : null;
   const needsYouCount = hasEvents ? combined.needsYouCount : null;
-  const provenSummary = hasEvents ? provenCount : null;
+  const realBugsFixedCount = hasEvents ? combined.realBugsFixedCount : null;
+  const reportedBugsFixedCount = hasEvents ? combined.reportedBugsFixedCount : null;
+  const tidyUpsCount = hasEvents ? combined.tidyUpsCount : null;
+  const falseAlarmCount = hasEvents ? combined.falseAlarmCount : null;
   const crashes = combined.crashes;
   const allEvents = data.flatMap((entry) => entry.events);
   const usage = sumUsage(allEvents);
@@ -487,10 +482,24 @@ function buildShiftMorningReport(
   const whatWentWrong =
     [failurePart, restartPart].filter((part) => part !== "").join(", ") || "nothing recorded";
   const parts: string[] = [`# Morning report — ${shiftId}`, "", story, ""];
-  const mergedEntries = renderMergedEntriesFor(data.map((entry) => ({ events: entry.events, repo: entry.repo })));
-  if (mergedEntries.length > 0) parts.push("## Merged", "", ...mergedEntries, "");
-  const proofSection = renderBugsProvenSection({ lines: bugsLines, provenCount, hasResults: hasProofResults });
-  if (proofSection !== "") parts.push(proofSection, "");
+  const sources = data.map((entry) => ({ events: entry.events, repo: entry.repo }));
+  const realBugs = renderRealBugsFixed(sources);
+  parts.push("## Real bugs fixed", "", ...(realBugs.length > 0 ? realBugs : ["None tonight."]), "");
+  const tidyUps = renderTidyUps(sources);
+  if (tidyUps.length > 0) {
+    parts.push("## Tidy-ups", "", "These keep the behaviour the same. They fix no bug.", "", ...tidyUps, "");
+  }
+  const falseAlarms = renderFalseAlarms(sources);
+  if (falseAlarms.length > 0) {
+    parts.push(
+      "## SonarQube looks wrong here",
+      "",
+      "The crew left this code alone. Mark each as a false positive if you agree.",
+      "",
+      ...falseAlarms,
+      ""
+    );
+  }
   const wrongLines = [
     ...data.flatMap((entry) => renderFailureEntries(entry.events, entry.repo)),
     ...renderTargetFailureEntries(shiftEvents, targets),
@@ -503,14 +512,17 @@ function buildShiftMorningReport(
   ];
   if (wrongLines.length > 0) parts.push("## What went wrong", "", ...wrongLines, "");
   const needsHumanEntries = data.flatMap((entry) => renderNeedsHumanEntries(entry.events, entry.repo));
-  if (needsHumanEntries.length > 0) parts.push("## Needs a human", "", ...needsHumanEntries, "");
+  if (needsHumanEntries.length > 0) parts.push("## Needs you", "", ...needsHumanEntries, "");
   const lessonEntries = renderLessonEntriesFor(data.map((entry) => entry.events));
   if (lessonEntries.length > 0) parts.push("## Lessons learned", "", ...lessonEntries, "");
   const numberLines = [
     `- Merged: ${formatCount(mergedCount)}`,
+    `- Real bugs fixed: ${formatCount(realBugsFixedCount)}`,
+    `- Reported by users: ${formatCount(reportedBugsFixedCount)}`,
+    `- Tidy-ups: ${formatCount(tidyUpsCount)}`,
+    `- SonarQube looks wrong: ${formatCount(falseAlarmCount)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     `- What went wrong: ${whatWentWrong}`,
-    `- Bugs proven: ${formatCount(provenSummary)}`,
     `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,

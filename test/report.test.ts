@@ -114,10 +114,10 @@ describe("writeMorningReport", () => {
     const markdown = writeMorningReport(dir);
 
     expect(markdown).toContain(
-      "The crew picked up 2 jobs: 1 merged, 1 handed to you. 1 job waits for you: guard failed after 2 retries. The crew went down once and clocked back in once."
+      "The crew picked up 2 jobs: 1 merged, 1 handed to you. It fixed no real bugs and made 1 tidy-up. 1 job waits for you: guard failed after 2 retries. The crew went down once and clocked back in once."
     );
     expect(markdown).toContain(
-      "- PR [#42](https://github.com/rajj28/express/pull/42) — `item-1` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
+      "- PR [#42](https://github.com/rajj28/express/pull/42) — express: `item-1` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
     );
     expect(markdown).toContain("- `item-2` — guard failed after 2 retries.");
     expect(markdown).toContain(
@@ -196,8 +196,8 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(markdown).toContain("- PR not recorded — `item-1` (gate: not recorded).");
-    expect(markdown).toContain("- PR #7 (link not recorded) — `item-2` (gate: not recorded).");
+    expect(markdown).toContain("- PR not recorded — not recorded: `item-1` (gate: not recorded).");
+    expect(markdown).toContain("- PR #7 (link not recorded) — not recorded: `item-2` (gate: not recorded).");
     expect(markdown).toContain("- `item-3` — not recorded.");
     expect(markdown).toContain("- `item-4` — test failed.");
     expect(markdown).toContain(
@@ -408,9 +408,9 @@ describe("writeMorningReport", () => {
     expect(lines[0]).toBe("# Morning report — shift-1");
     expect(lines[2]).toContain("The crew worked through 2 repos (moment, knex) and picked up 2 jobs: 1 merged, 1 handed to you.");
     expect(lines[2]).toContain("knex stopped with an error.");
-    expect(markdown).toContain("## Merged");
+    expect(markdown).toContain("## Tidy-ups");
     expect(markdown).toContain("PR [#42](https://github.com/rajj28/moment/pull/42) — moment: `item-1`");
-    expect(markdown).toContain("## Needs a human");
+    expect(markdown).toContain("## Needs you");
     expect(markdown).toContain("- moment: `item-2` — test failed.");
     expect(markdown).toContain(
       "### moment\n- Open issues in src (all rules): before 15, after 11\n- Open issues in src (allowed rules only): before 10, after 7\n- Issues closed by merged fixes: 3"
@@ -529,16 +529,20 @@ describe("writeMorningReport", () => {
 
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("- Merged: 1");
+    expect(markdown).toContain("- Real bugs fixed: 1");
+    expect(markdown).toContain("- Reported by users: 0");
+    expect(markdown).toContain("- Tidy-ups: 0");
+    expect(markdown).toContain("- SonarQube looks wrong: 0");
     expect(markdown).toContain("- Needs you: 0");
     expect(markdown).toContain("- What went wrong: nothing recorded");
-    expect(markdown).toContain("- Bugs proven: 2");
-    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
+    expect(markdown.indexOf("## Real bugs fixed")).toBeLessThan(markdown.indexOf("## The numbers"));
     expect(markdown).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42), gate: not recorded."
     );
     expect(markdown).toContain(
-      "- knex: `lib/b.js` — remove extra argument (javascript:S930) — proven but not merged"
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
     );
+    expect(markdown).not.toContain("— proven but not merged");
   });
 
   it("says in the shift log when Sonar counts did not settle", () => {
@@ -585,8 +589,11 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("No work is recorded.");
     expect(markdown).toContain("- Merged: not recorded");
+    expect(markdown).toContain("- Real bugs fixed: not recorded");
+    expect(markdown).toContain("- Reported by users: not recorded");
+    expect(markdown).toContain("- Tidy-ups: not recorded");
+    expect(markdown).toContain("- SonarQube looks wrong: not recorded");
     expect(markdown).toContain("- Needs you: not recorded");
-    expect(markdown).toContain("- Bugs proven: not recorded");
     expect(markdown).toContain(
       "### moment\n- Open issues (all rules): before not recorded, after not recorded\n- Open issues (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
     );
@@ -927,14 +934,17 @@ describe("writeMorningReport", () => {
     const markdown = writeMorningReport(dir);
     const lines = markdown.split("\n");
     expect(lines[2]).toBe(
-      "The crew worked on moment and picked up 2 jobs: 1 merged, 1 unfinished. 1 job is unfinished; the ledger does not show the shift ending, so this may not be the whole story."
+      "The crew worked on moment and picked up 2 jobs: 1 merged, 1 unfinished. It fixed 1 real bug. 1 job is unfinished; the ledger does not show the shift ending, so this may not be the whole story."
     );
-    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
-    expect(markdown).toContain("## Bugs proven");
+    expect(markdown.indexOf("## Real bugs fixed")).toBeLessThan(markdown.indexOf("## The numbers"));
+    expect(markdown).toContain("## Real bugs fixed");
     expect(markdown).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42), gate: not recorded."
     );
-    expect(markdown).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
+    expect(markdown).toContain(
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
+    );
+    expect(markdown).not.toContain("no proof: cannot observe from outside");
   });
 
   it("prints needs-you items with a PR and gate, or with the SonarQube finding when there is none", () => {

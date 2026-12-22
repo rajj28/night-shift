@@ -106,8 +106,11 @@ function needsYouNote(view: NightView, job: JobView, options: NoteOptions): Note
   const lines = [
     `:raising_hand: *Needs you*: ${slackText(job.repo, 80)}, ${ruleText(job)} in ${slackCode(job.file, 120)}${lineSuffix(job)}`
   ];
+  if (job.falseAlarm) {
+    lines.push("SonarQube looks wrong here. If you agree, mark it as a false positive.");
+  }
   if (job.reason !== null && job.reason !== "") lines.push(`Why: ${slackText(job.reason, 300)}`);
-  if (job.failedStep !== null) {
+  if (!job.falseAlarm && job.failedStep !== null) {
     lines.push(`Stopped at: ${slackText(job.failedStep, 60)} after ${attemptsText(job.attempts)}`);
   }
   if (job.pr !== null) lines.push(`PR: ${prLink(job)}`);
@@ -207,10 +210,14 @@ export function buildTickets(view: NightView): Ticket[] {
       `[night-shift] ${job.repo}: ${ruleText(job)} in ${job.file} needs you`,
       240
     );
-    const lines = [
-      `Why: ${cleanText(job.reason ?? "needs a person", 300)}`,
-      `File: ${job.file}${lineSuffix(job)}`
-    ];
+    const lines: string[] = [];
+    if (job.falseAlarm) {
+      lines.push("SonarQube looks wrong here. If you agree, mark it as a false positive.");
+      if (job.reason !== null && job.reason !== "") lines.push(`Why: ${cleanText(job.reason, 300)}`);
+    } else {
+      lines.push(`Why: ${cleanText(job.reason ?? "needs a person", 300)}`);
+    }
+    lines.push(`File: ${job.file}${lineSuffix(job)}`);
     if (job.says !== null && job.says !== "") {
       lines.push(`${job.reportLabel !== null ? "Report" : "Sonar message"}: ${cleanText(job.says, 300)}`);
     }

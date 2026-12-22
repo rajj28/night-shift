@@ -87,6 +87,7 @@ describe("loadConfig", () => {
     expect(config.rules.notes?.["javascript:S6861"]).toContain("exported setters");
     expect(config.proof).toEqual({
       rules: ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
+      required: ["javascript:S8786"],
       file: "src/test/moment/night-shift-{id}.js",
       command:
         "node -e \"const f=process.argv[1];const p=f.slice(9,-3);const r=require('child_process').spawnSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" {file}",
@@ -223,6 +224,7 @@ describe("loadConfig", () => {
     }
     expect(knex.proof).toEqual({
       rules: ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+      required: ["javascript:S8786"],
       file: "test/unit/night-shift/{id}.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
@@ -266,6 +268,7 @@ describe("loadConfig", () => {
     }
     expect(nodemailer.proof).toEqual({
       rules: ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
+      required: ["typescript:S8786"],
       file: "test/night-shift/{id}-test.ts",
       command: "bash -c 'node scripts/build.js --generate-only && node --import tsx --test {file}'",
       hint: expect.stringContaining("node:test"),
@@ -306,6 +309,7 @@ describe("loadConfig", () => {
     }
     expect(mathjs.proof).toEqual({
       rules: ["night-shift:reported-bug", "javascript:S5850", "javascript:S8786"],
+      required: ["javascript:S8786"],
       file: "test/unit-tests/night-shift/{id}.test.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
@@ -571,6 +575,26 @@ describe("loadConfig", () => {
       command: "node --test {file}"
     };
     expect(() => loadConfig(writeConfig(dir, noHint))).toThrow(/proof.hint/);
+
+    const requiredNotInRules = validConfig();
+    requiredNotInRules.proof = {
+      rules: ["javascript:S1481"],
+      required: ["javascript:S9999"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, requiredNotInRules))).toThrow(/proof\.required/);
+
+    const requiredNotArray = validConfig();
+    requiredNotArray.proof = {
+      rules: ["javascript:S1481"],
+      required: "javascript:S1481",
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, requiredNotArray))).toThrow(/proof\.required/);
   });
 
   it("parses reports and rejects invalid report settings", () => {

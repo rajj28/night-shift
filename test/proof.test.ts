@@ -13,7 +13,7 @@ import {
   proofFileFor,
   proofFileProblems,
   proofFromLedger,
-  renderBugsProven
+  latestProofForItem
 } from "../src/proof.ts";
 import type {
   CommandResult,
@@ -686,90 +686,17 @@ describe("proof ledger helpers", () => {
     expect(proofFromLedger(events, "item-1", 1)).toEqual({ noProof: "cannot observe" });
   });
 
-  it("renders proven bugs and items without proof, and nothing when there are none", () => {
-    expect(renderBugsProven([])).toBe("");
-
+  it("finds the latest proof for an item across attempts", () => {
     const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "crew.started",
-        data: { repo: "moment" }
-      }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: {
-          rule: "javascript:S2259",
-          file: "src/lib/a.js",
-          messages: [{ line: 1, message: "use Number" }]
-        }
-      }),
       event({
         itemId: "item-1",
         attempt: 1,
         step: "test",
-        data: {
-          ok: true,
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: true,
-            oldOutput: "old failed"
-          }
-        }
+        data: { ok: true, proof: { noProof: "cannot observe" } }
       }),
       event({
         itemId: "item-1",
-        attempt: 1,
-        step: "pr",
-        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
-      }),
-      event({ itemId: "item-1", kind: "item.merged" }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-2",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S3923", file: "src/lib/b.js" }
-      }),
-      event({
-        itemId: "item-2",
-        attempt: 1,
-        step: "test",
-        data: { ok: true, proof: { noProof: "cannot observe from outside" } }
-      })
-    ];
-
-    const section = renderBugsProven(events);
-    expect(section).toContain("## Bugs proven");
-    expect(section).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
-    );
-    expect(section).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
-  });
-
-  it("lists a proven bug whose fix was not merged on its own line", () => {
-    const events: LedgerEvent[] = [
-      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: {
-          rule: "javascript:S2259",
-          file: "src/lib/a.js",
-          messages: [{ line: 1, message: "use Number" }]
-        }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
+        attempt: 2,
         step: "test",
         data: {
           ok: true,
@@ -782,80 +709,12 @@ describe("proof ledger helpers", () => {
         }
       })
     ];
-    const section = renderBugsProven(events);
-    expect(section).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — proven but not merged"
-    );
-  });
-
-  it("never calls a bug proven unless both checks are in the ledger", () => {
-    const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "crew.started",
-        data: { repo: "moment" }
-      }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S2259", file: "src/lib/a.js" }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "test",
-        data: {
-          ok: false,
-          findings: ["proof test failed on the new code"],
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: false,
-            oldOutput: "old failed"
-          }
-        }
-      })
-    ];
-
-    const section = renderBugsProven(events);
-    expect(section).not.toContain("PR");
-    expect(section).toContain("- moment: `src/lib/a.js` — no proof: proof test failed on the new code");
-  });
-
-  it("takes the repo from the PR link when the ledger has no repo field", () => {
-    const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S2259", file: "src/lib/a.js" }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "test",
-        data: {
-          ok: true,
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: true,
-            oldOutput: "old failed"
-          }
-        }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "pr",
-        data: { prNumber: 7, prUrl: "https://github.com/rajj28/knex/pull/7" }
-      })
-    ];
-    expect(renderBugsProven(events)).toContain("- knex: `src/lib/a.js`");
+    expect(latestProofForItem(events, "item-1")).toEqual({
+      file: "test/proof/item-1.test.js",
+      failedOnOld: true,
+      passedOnNew: true,
+      oldOutput: "old failed"
+    });
+    expect(latestProofForItem(events, "item-2")).toBeNull();
   });
 });

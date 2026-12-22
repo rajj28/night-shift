@@ -78,6 +78,7 @@
   },
   "proof": {
     "rules": ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+    "required": ["javascript:S8786"],
     "file": "test/unit/night-shift/{id}.js",
     "command": "npx mocha --exit -t 60000 {file}",
     "hint": "Mocha tests: const { expect } = require('chai'); describe('...', () => { it('...', () => { expect(...).to.equal(...); }); }); require the module under test from ../../../lib/... For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. Building a query or reading a client option needs no database connection."

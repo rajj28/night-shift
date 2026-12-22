@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runDesk, type DeskOptions } from "../src/desk.ts";
+import { buildNotes, buildTickets } from "../src/desk-notes.ts";
+import type { NightView } from "../src/desk-types.ts";
 import { compareStrings } from "../src/queue.ts";
 
 const dirs: string[] = [];
@@ -326,6 +328,75 @@ describe("runDesk", () => {
     expect(existsSync(join(f.nightDir, "desk"))).toBe(false);
     expect(logs.join("\n")).toContain("Jira:");
     expect(logs.join("\n")).toContain("Night shift started");
+  });
+
+  it("tells Slack and Jira that SonarQube looks wrong without saying the crew failed", () => {
+    const view: NightView = {
+      id: "night-1",
+      dir: "/tmp/night-1",
+      kind: "run",
+      startedAt: "2026-01-01T22:00:00.000Z",
+      plannedEnd: null,
+      plannedRepos: ["express"],
+      finishedAt: "2026-01-01T23:00:00.000Z",
+      finishReason: "done",
+      lastEventAt: "2026-01-01T23:00:00.000Z",
+      repos: [
+        {
+          runId: "night-1",
+          name: "express",
+          owner: "rajj28",
+          startedAt: "2026-01-01T22:00:00.000Z",
+          error: null,
+          sonarBefore: null,
+          sonarAfter: null,
+          closedByMerges: null,
+          sonarHost: null,
+          sonarProject: null,
+          coderModel: null,
+          held: []
+        }
+      ],
+      jobs: [
+        {
+          key: "night-1/item-1",
+          runId: "night-1",
+          itemId: "item-1",
+          repo: "express",
+          rule: "javascript:S8786",
+          reportLabel: null,
+          file: "src/a.js",
+          line: 12,
+          says: "slow regex",
+          findings: 1,
+          issueKey: "k1",
+          status: "needs-you",
+          startedAt: "2026-01-01T22:00:00.000Z",
+          endedAt: "2026-01-01T22:10:00.000Z",
+          attempts: 1,
+          pr: null,
+          proof: "none",
+          falseAlarm: true,
+          reason: "SonarQube looks wrong here: the old code is already fast",
+          failedStep: "test",
+          steps: []
+        }
+      ],
+      restarts: [],
+      repeatedSteps: 0,
+      unreadableLines: 0
+    };
+    const notes = buildNotes(view);
+    const needs = notes.find((note) => note.kind === "needs-you");
+    expect(needs?.text).toContain(
+      "SonarQube looks wrong here. If you agree, mark it as a false positive."
+    );
+    expect(needs?.text).not.toMatch(/failed|Stopped at/i);
+    const tickets = buildTickets(view);
+    expect(tickets[0]?.description).toContain(
+      "SonarQube looks wrong here. If you agree, mark it as a false positive."
+    );
+    expect(tickets[0]?.description).not.toMatch(/failed|Stopped at/i);
   });
 
   it("--once ends after one pass on an unfinished night", async () => {

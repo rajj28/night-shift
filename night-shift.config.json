@@ -67,6 +67,7 @@
   },
   "proof": {
     "rules": ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
+    "required": ["javascript:S8786"],
     "file": "src/test/moment/night-shift-{id}.js",
     "command": "node -e \"const f=process.argv[1];const p=f.slice(9,-3);const r=require('child_process').spawnSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" {file}",
     "hint": "QUnit tests: import { module, test } from '../qunit'; import moment from '../../moment'; use module('...'); test('...', function (assert) { assert.equal(...); }); For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one."

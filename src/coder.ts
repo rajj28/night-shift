@@ -206,6 +206,11 @@ function buildTask(request: CoderRequest, config: Config): string {
       lines.push(
         "If the old behaviour cannot be shown to be wrong from outside, write no test (remove any existing file at that path) and end your final message with a line `NO-PROOF: <reason in one sentence>`."
       );
+      if (proof.required?.includes(item.rule) === true) {
+        lines.push(
+          "If the old code is already fine on every input you can think of, do not rewrite it: leave the file unchanged and end with NO-PROOF. A person then decides whether SonarQube is wrong."
+        );
+      }
     }
     lines.push(
       "",

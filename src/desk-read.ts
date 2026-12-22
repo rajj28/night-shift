@@ -475,6 +475,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   let prNumber: number | null = null;
   let prUrl: string | null = null;
   let proof: JobView["proof"] = null;
+  let falseAlarm = false;
   let failedStep: string | null = null;
 
   for (const event of events) {
@@ -536,6 +537,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
       if (messages.length > 0) terminalMessages = messages;
       const reportLabel = firstString(data, ["reportLabel"]);
       if (reportLabel !== null) terminalReportLabel = reportLabel;
+      if (data.falseAlarm === true) falseAlarm = true;
       status = "needs-you";
       endedAt = event.ts;
       reason = typeof data.reason === "string" ? data.reason : null;
@@ -565,6 +567,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     attempts,
     pr,
     proof,
+    falseAlarm,
     reason,
     failedStep: status === "merged" ? null : failedStep,
     steps: buildSteps(events, itemId)

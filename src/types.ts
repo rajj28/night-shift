@@ -137,6 +137,7 @@ export interface TirionConfig {
 
 export interface ProofConfig {
   rules: string[];
+  required?: string[];
   file: string;
   command: string;
   hint: string;

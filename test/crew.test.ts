@@ -2383,9 +2383,12 @@ describe("createCrew", () => {
       );
     expect(handoff?.data?.messages).toEqual([{ line: 1, message: "use Number" }]);
     const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
-    expect(report).toContain("## Bugs proven");
+    expect(report).toContain("## Real bugs fixed");
     expect(report).toContain(
-      "- express: `src/lib/a.js` — use Number (javascript:S7773) — PR [#1](https://github.com/rajj28/express/pull/1)"
+      "- express: `src/lib/a.js` — use Number (javascript:S7773) — PR [#1](https://github.com/rajj28/express/pull/1), [gate](https://sonarcloud.io/project/issues?id=rajj28_express)."
+    );
+    expect(report).toContain(
+      "  Proof: `test/proof/javascript-s7773-src-lib-a-js.test.js` fails on the old code and passes on the fix."
     );
   });
 
@@ -2439,7 +2442,99 @@ describe("createCrew", () => {
     const body = h.forge.createCalls[0]?.body ?? "";
     expect(body).toContain("NO-PROOF: cannot observe from outside");
     const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
-    expect(report).toContain("- express: `src/lib/a.js` — no proof: cannot observe from outside");
+    expect(report).toContain("## Tidy-ups");
+    expect(report).toContain(
+      "  - PR [#1](https://github.com/rajj28/express/pull/1) — express: `src/lib/a.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). SonarQube said: \"use Number\"."
+    );
+  });
+
+  it("ends a required rule at once as a false alarm when the Coder says NO-PROOF and pushes nothing", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      required: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: the old code is already fast";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.workspace.runCalls).toEqual([]);
+    expect(h.workspace.pushCalls).toEqual([]);
+    expect(h.forge.createCalls).toEqual([]);
+    const needsYou = h.ledger.read().find((event) => event.kind === "item.needs-you");
+    expect(needsYou?.data?.reason).toBe("SonarQube looks wrong here: the old code is already fast");
+    expect(needsYou?.data?.falseAlarm).toBe(true);
+    expect(h.queue.get(itemId)?.reason).toBe("SonarQube looks wrong here: the old code is already fast");
+    expect(
+      h.ledger.read().some((event) => event.kind === "lesson.saved")
+    ).toBe(false);
+  });
+
+  it("lets a required rule with an unchanged file and NO-PROOF through to the false alarm ending", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      required: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.diffText = () => "";
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "NO-PROOF: the old code is already fast";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.workspace.runCalls).toEqual([]);
+    expect(h.workspace.pushCalls).toEqual([]);
+    const needsYou = h.ledger.read().find((event) => event.kind === "item.needs-you");
+    expect(needsYou?.data?.falseAlarm).toBe(true);
+  });
+
+  it("carries a false alarm to the same ending after a crash without a second Coder call", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.proof = {
+      rules: ["javascript:S7773"],
+      required: ["javascript:S7773"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.workspace.proofExists = () => false;
+    h.coder.result.summary = "fixed\nNO-PROOF: the old code is already fast";
+    const originalAppend = h.ledger.append.bind(h.ledger);
+    let killed = false;
+    h.ledger.append = (event) => {
+      if (!killed && event.kind === "item.needs-you") {
+        killed = true;
+        throw new Error("killed before needs-you");
+      }
+      originalAppend(event);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before needs-you/);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "item.needs-you")).toBe(false);
+    h.ledger.append = originalAppend;
+
+    const resumed = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(resumed.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.workspace.pushCalls).toEqual([]);
+    const needsYou = h.ledger.read().find((event) => event.kind === "item.needs-you");
+    expect(needsYou?.data?.reason).toBe("SonarQube looks wrong here: the old code is already fast");
+    expect(needsYou?.data?.falseAlarm).toBe(true);
   });
 
   it("fails the try when the proof test passes on the old code and retries with the finding", async () => {

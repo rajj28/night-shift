@@ -56,6 +56,12 @@ export function isProofItem(config: Config, item: Item): boolean {
   return config.proof !== undefined && config.proof.rules.includes(item.rule);
 }
 
+/** True when a NO-PROOF answer ends the item as a false alarm instead of a tidy-up. */
+export function isRequiredProof(config: Config, item: Item): boolean {
+  if (item.rule === REPORTED_BUG_RULE) return false;
+  return config.proof?.required?.includes(item.rule) === true;
+}
+
 /** Extract the reason from a NO-PROOF line in Tirion's final message. */
 export function parseNoProof(summary: string): string | null {
   for (const line of summary.split(/\r?\n/)) {
@@ -330,6 +336,18 @@ function proofRecordFromData(data: Record<string, unknown>): ProofRecord | null 
   return null;
 }
 
+/** Find the latest proof result saved in the test step for an item. */
+export function latestProofForItem(events: LedgerEvent[], itemId: string): ProofRecord | null {
+  let latest: ProofRecord | null = null;
+  for (const event of events) {
+    if (event.kind !== "step.finished" || event.step !== "test" || event.itemId !== itemId) continue;
+    const data = isRecord(event.data) ? event.data : {};
+    const proof = proofRecordFromData(data);
+    if (proof !== null) latest = proof;
+  }
+  return latest;
+}
+
 /** Find the proof result saved in the test step for an item attempt. */
 export function proofFromLedger(
   events: LedgerEvent[],
@@ -348,54 +366,7 @@ export function proofFromLedger(
   return null;
 }
 
-interface ItemDetails {
-  file: string;
-  rule: string;
-  reportLabel: string | null;
-  messages: string[];
-  prNumber: number | null;
-  prUrl: string | null;
-}
-
-function messagesFromData(data: Record<string, unknown>): string[] {
-  const messages: string[] = [];
-  const add = (value: unknown): void => {
-    if (typeof value === "string" && value.trim() !== "") messages.push(value.trim());
-  };
-  if (Array.isArray(data.messages)) {
-    for (const entry of data.messages) {
-      if (isRecord(entry)) add(entry.message);
-      else add(entry);
-    }
-  }
-  add(data.message);
-  add(data.sonarMessage);
-  return messages;
-}
-
-function itemDetails(events: LedgerEvent[], itemId: string): ItemDetails {
-  let file = "";
-  let rule = "";
-  let reportLabel: string | null = null;
-  const messages: string[] = [];
-  let prNumber: number | null = null;
-  let prUrl: string | null = null;
-  for (const event of events) {
-    if (event.itemId !== itemId) continue;
-    const data = isRecord(event.data) ? event.data : {};
-    if (file === "" && typeof data.file === "string" && data.file.trim() !== "") file = data.file;
-    if (rule === "" && typeof data.rule === "string" && data.rule.trim() !== "") rule = data.rule;
-    if (reportLabel === null && typeof data.reportLabel === "string" && data.reportLabel.trim() !== "") {
-      reportLabel = data.reportLabel.trim();
-    }
-    if (messages.length === 0) messages.push(...messagesFromData(data));
-    if (typeof data.prNumber === "number" && Number.isFinite(data.prNumber)) prNumber = data.prNumber;
-    if (typeof data.prUrl === "string" && data.prUrl.trim() !== "") prUrl = data.prUrl;
-  }
-  return { file, rule, reportLabel, messages, prNumber, prUrl };
-}
-
-function repoFromEvents(events: LedgerEvent[]): string {
+export function repoFromEvents(events: LedgerEvent[]): string {
   for (const event of events) {
     const data = isRecord(event.data) ? event.data : {};
     if (typeof data.repo === "string" && data.repo.trim() !== "") return data.repo.trim();
@@ -407,91 +378,4 @@ function repoFromEvents(events: LedgerEvent[]): string {
     if (match?.[1] !== undefined) return match[1];
   }
   return "not recorded";
-}
-
-function formatPrLink(prNumber: number | null, prUrl: string | null): string {
-  if (prUrl !== null) {
-    const label = prNumber === null ? "PR" : `#${prNumber}`;
-    return `[${label}](${prUrl})`;
-  }
-  if (prNumber !== null) return `#${prNumber} (link not recorded)`;
-  return "not recorded";
-}
-
-interface LatestProof {
-  proof: ProofRecord;
-  findings: string[];
-}
-
-function describeIssue(details: ItemDetails): string {
-  if (details.reportLabel !== null) return details.reportLabel;
-  const messages = [...new Set(details.messages)];
-  if (messages.length === 0) return details.rule !== "" ? details.rule : "not recorded";
-  const text = messages.join("; ");
-  return details.rule !== "" ? `${text} (${details.rule})` : text;
-}
-
-export interface BugsProvenSummary {
-  lines: string[];
-  provenCount: number;
-  hasResults: boolean;
-}
-
-/** Collect the "Bugs proven" lines for one ledger, optionally naming the repo. */
-export function collectBugsProven(events: LedgerEvent[], repoOverride?: string): BugsProvenSummary {
-  const latest = new Map<string, LatestProof>();
-  for (const event of events) {
-    if (event.kind !== "step.finished" || event.step !== "test" || event.itemId === undefined) continue;
-    const data = isRecord(event.data) ? event.data : {};
-    const proof = proofRecordFromData(data);
-    if (proof === null) continue;
-    const findings = Array.isArray(data.findings)
-      ? data.findings.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
-      : [];
-    latest.set(event.itemId, { proof, findings });
-  }
-  if (latest.size === 0) return { lines: [], provenCount: 0, hasResults: false };
-  const repo = repoOverride ?? repoFromEvents(events);
-  const merged = new Set<string>();
-  for (const event of events) {
-    if (event.kind === "item.merged" && event.itemId !== undefined) merged.add(event.itemId);
-  }
-  const proven: string[] = [];
-  const unmerged: string[] = [];
-  const noProof: string[] = [];
-  let provenCount = 0;
-  for (const [itemId, entry] of latest) {
-    const details = itemDetails(events, itemId);
-    const file = details.file !== "" ? details.file : "not recorded";
-    if ("noProof" in entry.proof) {
-      noProof.push(`- ${repo}: \`${file}\` — no proof: ${entry.proof.noProof}`);
-      continue;
-    }
-    if (entry.proof.failedOnOld && entry.proof.passedOnNew) {
-      provenCount += 1;
-      const what = describeIssue(details);
-      const pr = formatPrLink(details.prNumber, details.prUrl);
-      if (merged.has(itemId)) {
-        proven.push(`- ${repo}: \`${file}\` — ${what} — PR ${pr}`);
-      } else {
-        const prPart = pr === "not recorded" ? "" : ` — PR ${pr}`;
-        unmerged.push(`- ${repo}: \`${file}\` — ${what} — proven but not merged${prPart}`);
-      }
-    } else {
-      const reason = entry.findings.length > 0 ? entry.findings.join("; ") : "proof failed";
-      noProof.push(`- ${repo}: \`${file}\` — no proof: ${reason}`);
-    }
-  }
-  const lines = [...proven, ...unmerged, ...noProof];
-  return { lines, provenCount, hasResults: lines.length > 0 };
-}
-
-/**
- * Render the "Bugs proven" section from the ledger, or an empty string when
- * there are no proven bugs and no items without proof.
- */
-export function renderBugsProven(events: LedgerEvent[]): string {
-  const summary = collectBugsProven(events);
-  if (!summary.hasResults) return "";
-  return ["## Bugs proven", "", ...summary.lines].join("\n");
 }

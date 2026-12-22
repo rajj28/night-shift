@@ -31,12 +31,19 @@ import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
 import { runInvestigatorStep, validateBrief } from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
-import { checkProof, proofFileFor, proofFromLedger, type ProofRecord } from "./proof.ts";
+import {
+  checkProof,
+  isRequiredProof,
+  parseNoProof,
+  proofFileFor,
+  proofFromLedger,
+  type ProofRecord
+} from "./proof.ts";
 import {
   issuesToItems,
   REPORTED_BUG_RULE,
   reportForItem,
-  reportLabelForItem,
+  reportLabelFor,
   reportsToItems,
   type DurableQueue
 } from "./queue.ts";
@@ -665,7 +672,7 @@ async function reconcileFailedStep(
   }
   if (event.step !== "guard" && event.step !== "test" && event.step !== "gate") return;
   const data = isRecord(event.data) ? event.data : {};
-  if (data.ok !== false) return;
+  if (data.ok !== false || data.falseAlarm === true) return;
   const item = itemForLesson(deps, event.itemId);
   if (item === null) return;
   const findings = stringArrayField(data, "findings");
@@ -1734,6 +1741,12 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
   ctx.workspace = workspace;
   const diff = await deps.workspace.diff(item);
   if (diff.trim() === "") {
+    if (isRequiredProof(deps.config, item)) {
+      const codeSummary = codeSummaryFor(deps.ledger, item.id, ctx.attempt);
+      if (parseNoProof(codeSummary ?? "") !== null) {
+        return { ok: true, noDiff: true, findings: [], changedLines: 0, files: [] };
+      }
+    }
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
   const result = checkDiff(diff, item, deps.config.limits, deps.config.proof);
@@ -1772,6 +1785,17 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       const data: StepResult = { ok: false, findings, commands };
       if (proof !== undefined) data.proof = proof;
       return data;
+    }
+    if (proof !== undefined && "noProof" in proof && isRequiredProof(deps.config, item)) {
+      const reason = `SonarQube looks wrong here: ${proof.noProof}`;
+      return {
+        ok: false,
+        falseAlarm: true,
+        reason,
+        findings: [reason],
+        proof,
+        commands
+      };
     }
   }
   const coverageDir = coverageDirFor(deps.config, item.id);
@@ -2316,8 +2340,11 @@ async function markMerged(
   if (typeof content.headSha === "string") data.sha = content.headSha;
   data.issueKeys = [...item.issueKeys];
   data.messages = item.messages;
-  const reportLabel = reportLabelForItem(deps.config, item);
-  if (reportLabel !== undefined) data.reportLabel = reportLabel;
+  const report = reportForItem(deps.config, item);
+  if (report !== undefined) {
+    data.reportLabel = reportLabelFor(report);
+    data.reportProject = report.project;
+  }
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2342,16 +2369,21 @@ async function markNeedsYou(
   runId: string,
   item: Item,
   reason: string,
-  agentName: AgentName = "gatekeeper"
+  agentName: AgentName = "gatekeeper",
+  extraData?: Record<string, unknown>
 ): Promise<ItemOutcome> {
   const now = nowOf(deps)();
-  const reportLabel = reportLabelForItem(deps.config, item);
+  const report = reportForItem(deps.config, item);
   const data: Record<string, unknown> = {
     reason,
     repro: `node src/cli.ts resume ${runId}`,
-    messages: item.messages
+    messages: item.messages,
+    ...(extraData ?? {})
   };
-  if (reportLabel !== undefined) data.reportLabel = reportLabel;
+  if (report !== undefined) {
+    data.reportLabel = reportLabelFor(report);
+    data.reportProject = report.project;
+  }
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2505,6 +2537,14 @@ async function handleStepOutcome(
       };
     }
   }
+  if (content.falseAlarm === true) {
+    const reason =
+      stringField(content, "reason") ?? firstFinding(content) ?? "SonarQube looks wrong here";
+    return {
+      kind: "done",
+      outcome: await markNeedsYou(deps, runId, item, reason, "gatekeeper", { falseAlarm: true })
+    };
+  }
   if (content.ok === true) {
     if (step === "merge") {
       return { kind: "done", outcome: await markMerged(deps, runId, item, content, lessons) };
@@ -2576,12 +2616,14 @@ async function processItem(
   const terminal = await reconcileTerminalItem(deps, item);
   if (terminal !== null) return terminal;
   let current = activateItem(deps, item);
-  const reportLabel = reportLabelForItem(deps.config, current);
+  const report = reportForItem(deps.config, current);
   logHandoff(deps, runId, "dispatcher", "investigator", current.id, current.attempts, {
     rule: current.rule,
     file: current.file,
     messages: current.messages,
-    ...(reportLabel !== undefined ? { reportLabel } : {})
+    ...(report !== undefined
+      ? { reportLabel: reportLabelFor(report), reportProject: report.project }
+      : {})
   });
   while (true) {
     const attempt = current.attempts;

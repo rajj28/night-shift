@@ -30,6 +30,8 @@ export interface JobView {
   attempts: number;
   pr: { number: number; url: string } | null;
   proof: "proven" | "none" | null;
+  /** True when the crew left the code alone because SonarQube looks wrong. */
+  falseAlarm: boolean;
   /** Untrusted text. */
   reason: string | null;
   failedStep: string | null;
