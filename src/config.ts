@@ -17,37 +17,63 @@ import type {
   TirionProfile
 } from "./types.ts";
 
-function fail(message: string): never {
-  throw new Error(`Invalid config: ${message}`);
+export interface ConfigValidators {
+  fail: (message: string) => never;
+  isRecord: (value: unknown) => value is Record<string, unknown>;
+  requireRecord: (value: unknown, path: string) => Record<string, unknown>;
+  requireString: (value: unknown, path: string) => string;
+  requireNumber: (value: unknown, path: string, min?: number) => number;
+  requireStringArray: (value: unknown, path: string) => string[];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function requireRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!isRecord(value)) fail(`${path} must be an object`);
-  return value;
-}
-
-function requireString(value: unknown, path: string): string {
-  if (typeof value !== "string" || value.trim() === "") fail(`${path} must be a non-empty string`);
-  return value;
-}
-
-function requireNumber(value: unknown, path: string, min?: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) fail(`${path} must be a finite number`);
-  if (min !== undefined && value < min) fail(`${path} must be >= ${min}`);
-  return value;
-}
-
-function requireStringArray(value: unknown, path: string): string[] {
-  if (!Array.isArray(value)) fail(`${path} must be an array of strings`);
-  for (const entry of value) {
-    if (typeof entry !== "string" || entry.trim() === "") fail(`${path} must contain only non-empty strings`);
+export function createValidators(prefix: string): ConfigValidators {
+  function fail(message: string): never {
+    throw new Error(`${prefix}${message}`);
   }
-  return value as string[];
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  function requireRecord(value: unknown, path: string): Record<string, unknown> {
+    if (!isRecord(value)) fail(`${path} must be an object`);
+    return value;
+  }
+
+  function requireString(value: unknown, path: string): string {
+    if (typeof value !== "string" || value.trim() === "") fail(`${path} must be a non-empty string`);
+    return value;
+  }
+
+  function requireNumber(value: unknown, path: string, min?: number): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) fail(`${path} must be a finite number`);
+    if (min !== undefined && value < min) fail(`${path} must be >= ${min}`);
+    return value;
+  }
+
+  function requireStringArray(value: unknown, path: string): string[] {
+    if (!Array.isArray(value)) fail(`${path} must be an array of strings`);
+    for (const entry of value) {
+      if (typeof entry !== "string" || entry.trim() === "") fail(`${path} must contain only non-empty strings`);
+    }
+    return value as string[];
+  }
+
+  return { fail, isRecord, requireRecord, requireString, requireNumber, requireStringArray };
 }
+
+const validators = createValidators("Invalid config: ");
+const fail: (message: string) => never = (message) => validators.fail(message);
+const isRecord: (value: unknown) => value is Record<string, unknown> = (value) =>
+  validators.isRecord(value);
+const requireRecord: (value: unknown, path: string) => Record<string, unknown> = (value, path) =>
+  validators.requireRecord(value, path);
+const requireString: (value: unknown, path: string) => string = (value, path) =>
+  validators.requireString(value, path);
+const requireNumber: (value: unknown, path: string, min?: number) => number = (value, path, min) =>
+  validators.requireNumber(value, path, min);
+const requireStringArray: (value: unknown, path: string) => string[] = (value, path) =>
+  validators.requireStringArray(value, path);
 
 function parseTarget(value: unknown): TargetConfig {
   const raw = requireRecord(value, "target");
