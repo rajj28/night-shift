@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# A login shell runs ~/.bash_logout on exit, whose failure would replace our exit code.
+if shopt -q login_shell; then
+  exec bash "$0" "$@"
+fi
+
 set -e
 
 cd "$(dirname "$0")/.."
