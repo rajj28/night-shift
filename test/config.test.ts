@@ -181,7 +181,7 @@ describe("loadConfig", () => {
     expect(() => loadConfig(writeConfig(dir, bad))).toThrow(/sonar.sources/);
   });
 
-  it("loads the knex and nodemailer target configs", () => {
+  it("loads the knex, nodemailer and mathjs target configs", () => {
     const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
     expect(knex.target).toEqual({
       owner: "rajj28",
@@ -271,6 +271,48 @@ describe("loadConfig", () => {
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     expect(knex.paths.linkNodeModules).toBe(true);
+
+    const mathjs = loadConfig(join(process.cwd(), "night-shift.mathjs.json"));
+    expect(mathjs.target).toEqual({
+      owner: "rajj28",
+      repo: "mathjs",
+      branch: "develop",
+      upstream: "josdejong/mathjs"
+    });
+    expect(mathjs.sonar.projectKey).toBe("rajj28_mathjs");
+    expect(mathjs.sonar.sources).toBe("src");
+    expect(mathjs.sonar.exclusions).toBe("test/**");
+    expect(mathjs.commands).toEqual({ test: "npm run test:src", lint: "npm run lint" });
+    expect(mathjs.rules.allow).toEqual([
+      "javascript:S7773",
+      "javascript:S7767",
+      "javascript:S5850",
+      "javascript:S8786"
+    ]);
+    expect(mathjs.rules.include).toEqual(["src/"]);
+    expect(mathjs.rules.exclude).toEqual(["test/"]);
+    expect(mathjs.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
+    for (const rule of Object.keys(mathjs.rules.notes ?? {})) {
+      expect(mathjs.rules.allow).toContain(rule);
+    }
+    expect(mathjs.proof).toEqual({
+      rules: ["javascript:S5850", "javascript:S8786"],
+      file: "test/unit-tests/night-shift/{id}.test.js",
+      command: "npx mocha --exit -t 60000 {file}",
+      hint: expect.stringContaining("Mocha"),
+      timeoutMs: 120000
+    });
+    for (const rule of mathjs.proof?.rules ?? []) {
+      expect(mathjs.rules.allow).toContain(rule);
+    }
+    expect(mathjs.investigator).toEqual({
+      baseUrl: "https://api.sarvam.ai/v2",
+      maxModelCalls: 6,
+      timeoutMs: 60000
+    });
+    expect(mathjs.paths.stateDir).toBe("state/mathjs");
+    expect(mathjs.paths.targetDir).toBe("../mathjs-fork");
+    expect(mathjs.paths.linkNodeModules).toBe(true);
   });
 
   it("accepts every night-shift config in the repository root", () => {
@@ -280,6 +322,7 @@ describe("loadConfig", () => {
     expect(files).toContain("night-shift.config.json");
     expect(files).toContain("night-shift.knex.json");
     expect(files).toContain("night-shift.nodemailer.json");
+    expect(files).toContain("night-shift.mathjs.json");
     for (const name of files) {
       expect(() => loadConfig(join(process.cwd(), name))).not.toThrow();
     }
@@ -288,6 +331,8 @@ describe("loadConfig", () => {
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     const knex = loadConfig(join(process.cwd(), "night-shift.knex.json"));
     expect(knex.paths.linkNodeModules).toBe(true);
+    const mathjs = loadConfig(join(process.cwd(), "night-shift.mathjs.json"));
+    expect(mathjs.paths.linkNodeModules).toBe(true);
   });
 
   it("defaults sonar.scan to automatic and rejects unknown modes", () => {

@@ -3,6 +3,7 @@
   "targets": [
     "night-shift.nodemailer.json",
     "night-shift.knex.json",
-    "night-shift.config.json"
+    "night-shift.config.json",
+    "night-shift.mathjs.json"
   ]
 }

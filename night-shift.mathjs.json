@@ -1,0 +1,77 @@
+{
+  "target": {
+    "owner": "rajj28",
+    "repo": "mathjs",
+    "branch": "develop",
+    "upstream": "josdejong/mathjs"
+  },
+  "github": {
+    "apiUrl": "https://api.github.com"
+  },
+  "sonar": {
+    "hostUrl": "https://sonarcloud.io",
+    "organization": "rajj28",
+    "projectKey": "rajj28_mathjs",
+    "scan": "crew",
+    "sources": "src",
+    "exclusions": "test/**"
+  },
+  "commands": {
+    "test": "npm run test:src",
+    "lint": "npm run lint"
+  },
+  "rules": {
+    "allow": [
+      "javascript:S7773",
+      "javascript:S7767",
+      "javascript:S5850",
+      "javascript:S8786"
+    ],
+    "include": [
+      "src/"
+    ],
+    "exclude": [
+      "test/"
+    ],
+    "notes": {
+      "javascript:S7767": "~~x turns NaN, undefined and null into 0, but Math.trunc does not turn NaN or undefined into 0. Only replace it where the value is always a finite number, or keep the 0 fallback."
+    }
+  },
+  "limits": {
+    "retries": 2,
+    "maxChangedLines": 200,
+    "itemTimeoutMs": 1800000,
+    "nightHours": 8
+  },
+  "tirion": {
+    "modelProfile": "sarvam",
+    "profiles": {
+      "sarvam": {
+        "provider": "sarvam",
+        "model": "deepseekv4.1-flash-1214",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 14,
+          "cachedInputPerMillion": 0.25,
+          "outputPerMillion": 55
+        }
+      }
+    }
+  },
+  "proof": {
+    "rules": ["javascript:S5850", "javascript:S8786"],
+    "file": "test/unit-tests/night-shift/{id}.test.js",
+    "command": "npx mocha --exit -t 60000 {file}",
+    "hint": "Mocha tests with assert: import assert from 'assert'; import math from '../../../src/defaultInstance.js'; use describe('...', function () { it('...', function () { assert.strictEqual(...); }); }); The package is ESM, so use import, not require. For S5850, assert the boolean result for inputs that exercise the condition. For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. Do not read files, start processes or depend on the test's folder or how it was started."
+  },
+  "investigator": {
+    "baseUrl": "https://api.sarvam.ai/v2"
+  },
+  "paths": {
+    "stateDir": "state/mathjs",
+    "runsDir": "runs",
+    "worktreesDir": ".worktrees",
+    "targetDir": "../mathjs-fork",
+    "linkNodeModules": true
+  }
+}
