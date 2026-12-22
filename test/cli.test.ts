@@ -329,8 +329,32 @@ describe("cli", () => {
 
     const markdown = report({ configPath: h.configPath });
     expect(markdown).toContain(`# Morning report — ${result.runId}`);
-    expect(markdown).toContain(result.merged[0] ?? "");
+    expect(markdown).toContain("`src/lib/a.js`");
+    expect(markdown).toContain("PR [#1]");
     expect(existsSync(join(h.root, "runs", result.runId, "MORNING.md"))).toBe(true);
+  });
+
+  it("never prints a resume command for a needs-you item in the report", async () => {
+    const h = setupCliHarness();
+    const result = await run({
+      configPath: h.configPath,
+      ports: h.ports,
+      maxItems: 1,
+      crewOptions: FAST_CREW
+    });
+    const ledger = openLedger(join(h.root, "runs", result.runId));
+    ledger.append({
+      ts: new Date().toISOString(),
+      runId: result.runId,
+      itemId: "item-2",
+      agent: "dispatcher",
+      kind: "item.needs-you",
+      data: { reason: "retries ran out", repro: "node src/cli.ts resume run-1" }
+    });
+    const markdown = report({ configPath: h.configPath });
+    expect(markdown).toContain("`item-2` — retries ran out.");
+    expect(markdown).not.toContain("resume run");
+    expect(markdown).not.toContain("cli.ts resume");
   });
 
   it("resumes the current run and processes the remaining item", async () => {
