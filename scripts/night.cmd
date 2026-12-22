@@ -1,8 +1,9 @@
 @echo off
-if defined NIGHT_SHIFT_COPY goto :main
+if /i "%~f0"=="%NIGHT_SHIFT_COPY_PATH%" goto :main
 
 set "NIGHT_SHIFT_REPO=%~dp0.."
 for %%I in ("%NIGHT_SHIFT_REPO%") do set "NIGHT_SHIFT_REPO=%%~fI"
+setlocal
 set "NIGHT_SHIFT_COPY=1"
 set "NIGHT_SHIFT_COPY_PATH=%TEMP%\night-shift-night-%RANDOM%.cmd"
 copy /y "%~f0" "%NIGHT_SHIFT_COPY_PATH%" >nul
@@ -10,13 +11,11 @@ if errorlevel 1 (
   echo Could not copy night.cmd to %TEMP%.
   exit /b 1
 )
-"%NIGHT_SHIFT_COPY_PATH%" %*
-exit /b
+call "%NIGHT_SHIFT_COPY_PATH%" %* & call set "CODE=%%ERRORLEVEL%%" & del "%NIGHT_SHIFT_COPY_PATH%" >nul 2>&1 & call exit /b %%CODE%%
 
 :main
 setlocal
 set "REPO=%NIGHT_SHIFT_REPO%"
-set "COPY=%~f0"
 set "FIRST=1"
 set "TRIES=0"
 set "TRY_COUNT=0"
@@ -55,6 +54,7 @@ goto :afterSession
 :afterSession
 call :logLine "Session ended with exit code %RC%."
 if "%RC%"=="20" goto :nightFinished
+if "%RC%"=="21" goto :noSavedNight
 if "%RC%"=="0" goto :sessionOk
 if "%RC%"=="2" goto :exit2
 if "%RC%"=="3" goto :exit3
@@ -72,6 +72,11 @@ goto :sessionLoop
 echo The night is finished.
 set "CODE=0"
 goto :finish
+
+:noSavedNight
+call :logLine "No saved night to continue; starting a new night."
+set "FIRST=1"
+goto :sessionLoop
 
 :exit2
 echo The night could not start (exit code 2). See the message above.
@@ -159,7 +164,6 @@ set "CODE=2"
 goto :finish
 
 :finish
-del "%COPY%" >nul 2>&1
 exit /b %CODE%
 
 :probe

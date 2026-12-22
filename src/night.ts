@@ -277,7 +277,7 @@ async function superviseLocked(
   if (inspected === null) {
     if (continueOnly) {
       print("There is no unfinished night.");
-      return 20;
+      return 21;
     }
     const stopFiles = stopFilesIn(stateDirs);
     if (stopFiles.length > 0) {

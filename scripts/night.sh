@@ -50,4 +50,23 @@ for (const name of names) {
   exit 2
 fi
 
-exec node --env-file-if-exists=.env src/cli.ts night "$@"
+run_night() {
+  node --env-file-if-exists=.env src/cli.ts night "$@"
+}
+
+set +e
+run_night "$@"
+code=$?
+set -e
+
+if [ "$code" -eq 21 ]; then
+  args=()
+  for arg in "$@"; do
+    if [ "$arg" != "--continue" ]; then
+      args+=("$arg")
+    fi
+  done
+  exec node --env-file-if-exists=.env src/cli.ts night "${args[@]}"
+fi
+
+exit "$code"

@@ -385,8 +385,19 @@ describe("superviseNight", () => {
     expect(readLines(join(h.controlDir, "runs.log"))).toHaveLength(0);
   }, 30_000);
 
-  it("returns 20 with --continue when there is no shift", async () => {
+  it("returns 21 with --continue when there is no saved night", async () => {
     const h = createHarness();
+    const sup = startSupervisor(h, { continueOnly: true });
+    const result = await sup.exit;
+    expect(result.code).toBe(21);
+    expect(sup.stdout()).toContain("no unfinished night");
+  }, 30_000);
+
+  it("returns 20 with --continue when the night really finished", async () => {
+    const h = createHarness();
+    setPlan(h, [{ type: "finish" }]);
+    const first = startSupervisor(h);
+    expect((await first.exit).code).toBe(0);
     const sup = startSupervisor(h, { continueOnly: true });
     const result = await sup.exit;
     expect(result.code).toBe(20);
