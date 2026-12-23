@@ -1,0 +1,178 @@
+{
+  "target": {
+    "owner": "rajj28",
+    "repo": "knex",
+    "branch": "master",
+    "upstream": "knex/knex"
+  },
+  "github": {
+    "apiUrl": "https://api.github.com"
+  },
+  "sonar": {
+    "hostUrl": "https://sonarcloud.io",
+    "organization": "rajj28",
+    "projectKey": "rajj28_knex",
+    "scan": "crew",
+    "sources": "lib",
+    "exclusions": "test/**"
+  },
+  "commands": {
+    "test": "bash -c 'npx nyc --reporter=lcovonly --report-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-dir=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" --check-coverage=false bash -c \"npm run test:unit-only && npm run test:sqlite\"'",
+    "lint": "npm run lint"
+  },
+  "rules": {
+    "allow": [
+      "javascript:S7773",
+      "javascript:S7737",
+      "javascript:S8786",
+      "javascript:S930",
+      "javascript:S3403",
+      "javascript:S7767",
+      "javascript:S2871"
+    ],
+    "include": [
+      "lib/"
+    ],
+    "exclude": [
+      "test/"
+    ],
+    "notes": {
+      "javascript:S7773": "Number.isNaN and Number.isFinite do not convert their argument, so replace the globals only where the value is already a number.",
+      "javascript:S7737": "A default object literal creates a new object per call, so a shared constant would let callers mutate it.",
+      "javascript:S8786": "Rewriting a regular expression to avoid backtracking can change what it matches; keep the same matches and flags.",
+      "javascript:S930": "Extra arguments are visible through arguments or rest parameters, so only remove them when the callee cannot read them.",
+      "javascript:S3403": "Replacing === with == changes coercion, so only remove or fix the comparison when the two sides can never be equal.",
+      "javascript:S7767": "~~x turns NaN, undefined and null into 0, but Math.trunc does not; only replace it where the value is always a finite number, or keep the 0 fallback.",
+      "javascript:S2871": "sort() compares as strings by default, so a numeric compare changes the order; keep the existing ordering."
+    },
+    "held": [
+      {
+        "rule": "javascript:S8786",
+        "file": "lib/dialects/postgres/index.js",
+        "reason": "held for human review"
+      }
+    ]
+  },
+  "limits": {
+    "retries": 2,
+    "maxChangedLines": 200,
+    "itemTimeoutMs": 1800000,
+    "nightHours": 8
+  },
+  "tirion": {
+    "modelProfile": "sarvam",
+    "configSet": "night-shift-coder",
+    "maxModelRequests": 60,
+    "profiles": {
+      "sarvam": {
+        "provider": "sarvam",
+        "model": "deepseekv4.1-flash-1214",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 14,
+          "cachedInputPerMillion": 0.25,
+          "outputPerMillion": 55
+        }
+      }
+    }
+  },
+  "proof": {
+    "rules": ["night-shift:reported-bug", "javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+    "required": ["javascript:S8786"],
+    "file": "test/unit/night-shift/{id}.js",
+    "command": "npx mocha --exit -t 60000 {file}",
+    "hint": "Mocha tests: const { expect } = require('chai'); describe('...', () => { it('...', () => { expect(...).to.equal(...); }); }); require the module under test from ../../../lib/... For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. Building a query or reading a client option needs no database connection. For a reported bug, build SQL without a database, for example `const knex = require('../../../knex')({ client: 'pg' }); knex('t').where('a', 1).toSQL()`, and compare `sql` and `bindings`."
+  },
+  "reports": [
+    {
+      "number": 6124,
+      "project": "knex",
+      "title": "delete with a join quotes onVal values as column names",
+      "file": "lib/dialects/postgres/query/pg-querycompiler.js",
+      "symptom": "with client pg, knex('a').join('b', function () { this.on('a.id', 'b.id').onVal('b.x', '=', 'v') }).where('a.y', 1).delete() gives ... and \"b\".\"x\" = \"v\" with bindings [1]. The value 'v' is written as a column name. It must be a value with a binding, like in a select, and the bindings must be in the order of the placeholders. Deletes with a normal on join must keep working."
+    },
+    {
+      "number": 5307,
+      "project": "knex",
+      "title": "union drops a select that has no table",
+      "file": "lib/query/querycompiler.js",
+      "symptom": "knex.select(knex.raw('?', [2])).union((qb) => qb.select('a').from('t')) gives select \"a\" from \"t\" instead of select ? union select \"a\" from \"t\" with bindings [2]. The first half disappears without an error. knex.union([a, b]), which has no first select, must keep working."
+    },
+    {
+      "number": 5175,
+      "project": "knex",
+      "title": "primary with a constraintName option gives broken SQL in MySQL and SQLite",
+      "file": "lib/dialects/mysql/schema/mysql-tablecompiler.js",
+      "symptom": "with client mysql2, knex.schema.createTable('t', (t) => { t.integer('id'); t.primary(['id'], { constraintName: 'my_pk' }) }) gives \"constraint `my_pk` as `constraintName` primary key\". It should be \"constraint `my_pk` primary key\". The better-sqlite3 client has the same problem. A plain string as the second argument must keep working."
+    },
+    {
+      "number": 6354,
+      "project": "knex",
+      "title": "index predicate loses its bindings",
+      "file": "lib/dialects/postgres/schema/pg-tablecompiler.js",
+      "symptom": "with client pg, knex.schema.table('t', (t) => t.index(['a'], 'i', { predicate: knex.where('b', 5) })) gives create index \"i\" on \"t\" (\"a\") where \"b\" = ? with no bindings, so the statement can't run. The statement must carry the binding 5. The unique option predicate has the same problem."
+    },
+    {
+      "number": 6134,
+      "project": "knex",
+      "title": "raw ignores a named binding with a dollar sign",
+      "file": "lib/formatter/rawFormatter.js",
+      "symptom": "knex.raw('select * from s where x in (:status$in)', { status$in: 'active' }) leaves :status$in in the SQL and has no bindings. It should give ? with the binding. Names that are not in the bindings object, Postgres casts such as a::text, and names ending in a colon must stay as today."
+    },
+    {
+      "number": 5775,
+      "project": "knex",
+      "title": "comment is dropped from update, insert and delete",
+      "file": "lib/query/querycompiler.js",
+      "symptom": "knex('a').where('x', 1).comment('hi').update({ y: 2 }) gives SQL without the comment, while a select starts with /* hi */. Update, insert and delete should start with the comment in the same way. Queries without a comment must stay exactly the same."
+    }
+  ],
+  "investigator": {
+    "baseUrl": "https://api.sarvam.ai/v2"
+  },
+  "fallback": [
+    {
+      "name": "claude-code",
+      "coder": {
+        "configSet": "night-shift-coder-claude",
+        "model": "claude-haiku-5-5"
+      },
+      "agents": {
+        "kind": "claude-code",
+        "model": "claude-haiku-5-5"
+      }
+    },
+    {
+      "name": "nvidia",
+      "coder": {
+        "configSet": "night-shift-coder-nvidia",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      },
+      "agents": {
+        "kind": "chat",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "keyEnv": "NVIDIA_API_KEY",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      }
+    }
+  ],
+  "paths": {
+    "stateDir": "state/knex",
+    "runsDir": "runs",
+    "worktreesDir": ".worktrees",
+    "targetDir": "../knex-fork",
+    "linkNodeModules": true
+  }
+}
