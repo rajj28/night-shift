@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   AgentWorkflowRunner,
   OmegaRuntime,
@@ -48,6 +48,7 @@ import {
   type DurableQueue
 } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
+import { reviewSummaryFor } from "./story.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
 import type {
@@ -70,6 +71,8 @@ import type {
   PullRequestFindings,
   ReportConfig,
   Queue,
+  ReviewRequest,
+  ReviewResult,
   ScanResult,
   SonarIssue,
   StepName,
@@ -83,6 +86,7 @@ const STEP_NAMES: readonly StepName[] = [
   "code",
   "guard",
   "test",
+  "review",
   "push",
   "pr",
   "gate",
@@ -94,6 +98,7 @@ const STEP_AGENTS: Record<StepName, AgentName> = {
   code: "coder",
   guard: "gatekeeper",
   test: "gatekeeper",
+  review: "reviewer",
   push: "gatekeeper",
   pr: "gatekeeper",
   gate: "gatekeeper",
@@ -104,6 +109,7 @@ export const CREW_AGENT_IDS: readonly AgentName[] = [
   "dispatcher",
   "investigator",
   "coder",
+  "reviewer",
   "gatekeeper",
   "night-editor"
 ];
@@ -371,7 +377,7 @@ function serviceResult(
 
 function serviceForStep(step: StepName): string {
   if (step === "investigate") return "sonar";
-  if (step === "code") return "tirion";
+  if (step === "code" || step === "review") return "tirion";
   if (step === "push") return "git";
   if (step === "pr" || step === "gate" || step === "merge") return "github";
   return "workspace";
@@ -673,7 +679,14 @@ async function reconcileFailedStep(
   if (event.itemId === undefined || typeof event.attempt !== "number" || event.step === undefined) {
     return;
   }
-  if (event.step !== "guard" && event.step !== "test" && event.step !== "gate") return;
+  if (
+    event.step !== "guard" &&
+    event.step !== "test" &&
+    event.step !== "gate" &&
+    event.step !== "review"
+  ) {
+    return;
+  }
   const data = isRecord(event.data) ? event.data : {};
   if (data.ok !== false || data.falseAlarm === true) return;
   const item = itemForLesson(deps, event.itemId);
@@ -1605,12 +1618,19 @@ export function createCrewTeam(): AgentWorkflow {
       "Run Tirion as a supervised CLI worker to fix the item in its worktree, then hand it to the gatekeeper.",
     handoffs: ["gatekeeper"]
   });
+  const reviewer = agent({
+    id: "reviewer",
+    name: "Reviewer",
+    instructions:
+      "Challenge each real fix before it is pushed: approve it or send it back once with concrete findings.",
+    handoffs: ["coder", "gatekeeper"]
+  });
   const gatekeeper = agent({
     id: "gatekeeper",
     name: "Gatekeeper",
     instructions:
       "Guard the diff, run tests, push, open a pull request, wait for the SonarQube gate on the head sha, and merge only when it is green.",
-    handoffs: ["dispatcher", "coder", "night-editor"]
+    handoffs: ["dispatcher", "coder", "reviewer", "night-editor"]
   });
   const nightEditor = agent({
     id: "night-editor",
@@ -1621,7 +1641,7 @@ export function createCrewTeam(): AgentWorkflow {
   return defineTeam({
     id: CREW_TEAM_ID,
     name: "Night-shift crew",
-    agents: [dispatcher, investigator, coder, gatekeeper, nightEditor],
+    agents: [dispatcher, investigator, coder, reviewer, gatekeeper, nightEditor],
     handoff: "previous"
   });
 }
@@ -1633,15 +1653,18 @@ function crewTeam(): AgentWorkflow {
   return cachedTeam;
 }
 
-function stepsForAttempt(attempt: number): StepName[] {
-  return attempt === 1 ? [...STEP_NAMES] : STEP_NAMES.filter((step) => step !== "investigate");
+function stepsForAttempt(ctx: StepContext): StepName[] {
+  const steps =
+    ctx.attempt === 1 ? [...STEP_NAMES] : STEP_NAMES.filter((step) => step !== "investigate");
+  if (ctx.deps.config.proof?.rules.includes(ctx.item.rule) === true) return steps;
+  return steps.filter((step) => step !== "review");
 }
 
 function buildItemWorkflow(
   ctx: StepContext,
   byStep: Map<StepName, ToolDefinition>
 ): AgentWorkflow {
-  const steps = stepsForAttempt(ctx.attempt);
+  const steps = stepsForAttempt(ctx);
   const workflowSteps: OmegaWorkflowStepLike[] = [inputStep("input")];
   for (const step of steps) {
     const definition = byStep.get(step);
@@ -1725,6 +1748,11 @@ function handleWorkflowEvent(
           step
         });
       }
+      if (data.ok === true && step === "review") {
+        logHandoff(ctx.deps, ctx.runId, "reviewer", "gatekeeper", ctx.item.id, ctx.attempt, {
+          step
+        });
+      }
       const outage = openOutage(ctx.deps.ledger.read());
       if (outage !== null) {
         ctx.deps.ledger.append({
@@ -1765,7 +1793,8 @@ function buildPrBody(
   proof: ProofRecord | null,
   report?: ReportConfig,
   changedFiles: string[] = [],
-  rootCause?: string
+  rootCause?: string,
+  reviewLine?: string
 ): string {
   const lines = [`Night-shift item: \`${item.id}\``, ""];
   if (report !== undefined) {
@@ -1800,6 +1829,9 @@ function buildPrBody(
         "passes on the fix."
       );
     }
+  }
+  if (reviewLine !== undefined && reviewLine !== "") {
+    lines.push("", reviewLine);
   }
   lines.push("", `Night-Shift-Item: ${item.id}`);
   return lines.join("\n");
@@ -2038,6 +2070,154 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
   return data;
 }
 
+function unavailableReview(
+  reason: string,
+  meta?: { modelCalls?: number; toolCalls?: number; durationMs?: number; usage?: TokenUsage }
+): StepResult {
+  const clean = shortReason(reason);
+  const data: StepResult = {
+    ok: true,
+    verdict: "unavailable",
+    reason: `review not available: ${clean}`,
+    review: `review not available: ${clean}`,
+    reviewer: {
+      mode: "unavailable",
+      modelCalls: meta?.modelCalls ?? 0,
+      toolCalls: meta?.toolCalls ?? 0,
+      durationMs: meta?.durationMs ?? 0,
+      reason: clean
+    }
+  };
+  if (meta?.usage !== undefined) data.usage = meta.usage;
+  return data;
+}
+
+function readProofTest(workspace: Workspace, proofFile: string): string | null {
+  try {
+    const root = resolve(workspace.path);
+    const full = resolve(root, proofFile);
+    const rel = relative(root, full);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+    return readFileSync(full, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function hasPriorSendBack(ledger: Ledger, itemId: string): boolean {
+  return ledger.read().some(
+    (event) =>
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "review" &&
+      isRecord(event.data) &&
+      event.data.verdict === "send-back" &&
+      event.data.recordedOnly !== true
+  );
+}
+
+async function reviewStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
+  if (proof === null || !("file" in proof) || !proof.failedOnOld || !proof.passedOnNew) {
+    return { ok: true, skipped: true };
+  }
+  const reviewer = deps.reviewer;
+  if (reviewer === undefined) {
+    return unavailableReview("reviewer is not configured");
+  }
+  let workspace: Workspace;
+  try {
+    workspace = ctx.workspace ?? (await deps.workspace.prepare(item));
+  } catch (error) {
+    return unavailableReview(`cannot prepare the worktree: ${errorMessage(error)}`);
+  }
+  ctx.workspace = workspace;
+  let diff: string;
+  try {
+    diff = await deps.workspace.diff(item);
+  } catch (error) {
+    return unavailableReview(`cannot read the diff: ${errorMessage(error)}`);
+  }
+  const proofTest = readProofTest(workspace, proof.file);
+  if (proofTest === null) {
+    return unavailableReview(`cannot read proof test ${proof.file}`);
+  }
+  const brief = briefForItem(deps.ledger, item.id);
+  const report = reportForItem(deps.config, item);
+  const request: ReviewRequest = {
+    item,
+    workspace,
+    diff,
+    proofFile: proof.file,
+    proofTest,
+    ...(brief !== undefined ? { rootCause: brief.rootCause } : {}),
+    ...(report !== undefined ? { report } : {})
+  };
+  let result: ReviewResult;
+  try {
+    result = await reviewer.review(request);
+  } catch (error) {
+    return unavailableReview(errorMessage(error));
+  }
+  const meta = {
+    modelCalls: result.modelCalls,
+    toolCalls: result.toolCalls,
+    durationMs: result.durationMs,
+    ...(result.usage !== undefined ? { usage: result.usage } : {})
+  };
+  if (!result.ok) {
+    return unavailableReview(result.reason ?? "review failed", meta);
+  }
+  const verdict = result.verdict;
+  if (verdict !== "approve" && verdict !== "send-back") {
+    return unavailableReview("invalid verdict", meta);
+  }
+  const reason = shortReason(result.reason ?? "");
+  const findings = (result.findings ?? [])
+    .map((finding) => sanitizeLesson(finding))
+    .filter((finding) => finding !== "")
+    .slice(0, 3);
+  const base: StepResult = {
+    ok: true,
+    verdict,
+    reason,
+    reviewer: {
+      mode: "agent",
+      modelCalls: result.modelCalls,
+      toolCalls: result.toolCalls,
+      durationMs: result.durationMs
+    }
+  };
+  if (result.usage !== undefined) base.usage = result.usage;
+  if (verdict === "approve") {
+    base.findings = [];
+    return base;
+  }
+  if (findings.length === 0) {
+    return unavailableReview("send-back without findings", meta);
+  }
+  if (hasPriorSendBack(deps.ledger, item.id)) {
+    return {
+      ...base,
+      ok: true,
+      verdict: "send-back",
+      recordedOnly: true,
+      sentBack: false,
+      findings,
+      reason: reason === "" ? findings[0] : reason
+    };
+  }
+  return {
+    ...base,
+    ok: false,
+    verdict: "send-back",
+    sentBack: true,
+    findings,
+    reason: reason === "" ? findings[0] : reason
+  };
+}
+
 async function pushStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
   try {
@@ -2084,11 +2264,12 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
         : `Fix ${item.rule} in ${item.file}`;
     const brief = briefForItem(deps.ledger, item.id);
     const changedFiles = changedFilesFor(deps.ledger, item.id, ctx.attempt);
+    const reviewLine = reviewSummaryFor(deps.ledger.read(), item.id) ?? undefined;
     pr = await deps.forge.createPullRequest({
       branch,
       base,
       title,
-      body: buildPrBody(item, proof, report, changedFiles, brief?.rootCause)
+      body: buildPrBody(item, proof, report, changedFiles, brief?.rootCause, reviewLine)
     });
   }
   const result: StepResult = {
@@ -2418,6 +2599,8 @@ async function runStep(step: StepName, ctx: StepContext, input: JsonObject): Pro
       return guardStep(ctx);
     case "test":
       return testStep(ctx);
+    case "review":
+      return reviewStep(ctx);
     case "push":
       return pushStep(ctx);
     case "pr":
@@ -2434,7 +2617,7 @@ function createStepTools(ctx: StepContext): {
   byStep: Map<StepName, ToolDefinition>;
 } {
   const byStep = new Map<StepName, ToolDefinition>();
-  for (const step of stepsForAttempt(ctx.attempt)) {
+  for (const step of stepsForAttempt(ctx)) {
     const definition = tool({
       name: `night_shift_${step}`,
       description: `Run the ${step} step for item ${ctx.item.id}.`,
@@ -2760,7 +2943,7 @@ async function handleStepOutcome(
     failureFindings.length > 0
       ? failureFindings.join("; ")
       : stringField(content, "error") ?? `${step} failed`;
-  if (step === "guard" || step === "test" || step === "gate") {
+  if (step === "guard" || step === "test" || step === "gate" || step === "review") {
     await recordFailureLesson(deps, runId, lessons, item, step, reason);
   }
   if (step === "guard" && content.noDiff === true) {
@@ -2768,7 +2951,11 @@ async function handleStepOutcome(
   }
   const retryable =
     content.retryable !== false &&
-    (step === "code" || step === "guard" || step === "test" || step === "gate");
+    (step === "code" ||
+      step === "guard" ||
+      step === "test" ||
+      step === "gate" ||
+      step === "review");
   if (retryable && item.attempts <= deps.config.limits.retries) {
     const nextAttempt = item.attempts + 1;
     const findings = failureFindings.length > 0 ? failureFindings : [reason];
@@ -2797,7 +2984,8 @@ async function handleStepOutcome(
     };
     return { kind: "retry", item: nextItem };
   }
-  const failureAgent: AgentName = step === "code" ? "coder" : "gatekeeper";
+  const failureAgent: AgentName =
+    step === "code" ? "coder" : step === "review" ? "reviewer" : "gatekeeper";
   return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, failureAgent) };
 }
 

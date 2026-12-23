@@ -13,6 +13,7 @@ The default shift in `shift.json` covers four forks, in this order: mathjs (`nig
 | Dispatcher | Splits open SonarQube issues into one item per file and rule, keeps the queue moving, refreshes the queue from SonarQube, and logs crew start and stop. | Investigator |
 | Investigator | Confirms the SonarQube issue is still open and that the item is fixable (allowed rule, non-empty file), and recalls lessons for the rule. Then an Omega agent with a model reads the code through three read-only tools and writes a short brief for Tirion: what is wrong, the likely cause, what must not change, which tests cover it, and the risk. | Coder |
 | Coder | Runs Tirion headless in the item's worktree to make the fix. | Gatekeeper |
+| Reviewer | Challenges each real fix before it is pushed: it reads the bug report or SonarQube message, the root cause, the full diff and the proof test, and approves or sends it back once with concrete findings. | Coder (send-back), Gatekeeper (approve) |
 | Gatekeeper | Checks the diff, runs tests and lint, commits and pushes, opens or finds the pull request, waits for the SonarQube gate on the pushed commit, and merges only when it is green. | Dispatcher (merged or needs-you), Coder (retry with findings), Night Editor (report) |
 | Night Editor | Writes the morning report from the run ledger only. | Nobody |
 

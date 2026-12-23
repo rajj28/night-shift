@@ -48,8 +48,8 @@ const MAX_BRIEF_STRING_CHARS = 300;
 const MAX_BRIEF_TEXT_CHARS = 600;
 const MAX_BRIEF_ENTRIES = 5;
 const MAX_BRIEF_FILES = 4;
-const MAX_TOOL_CALLS = 10;
-const REPORTED_BUG_MAX_TOOL_CALLS = 25;
+export const MAX_TOOL_CALLS = 10;
+export const REPORTED_BUG_MAX_TOOL_CALLS = 25;
 const MAX_AGENT_ANSWER_CHARS = 200;
 const MAX_REASON_CHARS = 200;
 const OUTSIDE_ERROR = "path is outside the worktree";
@@ -75,7 +75,7 @@ function investigatorInstructions(toolCallLimit: number, roleLine?: string): str
   return lines.join("\n");
 }
 
-interface CallState {
+export interface CallState {
   calls: number;
   toolCalls: number;
   maxToolCalls: number;
@@ -122,15 +122,15 @@ interface ParsedBriefError {
 
 type ParsedBrief = ParsedBriefOk | ParsedBriefError;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function toNumber(value: number | undefined): number {
+export function toNumber(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
@@ -144,22 +144,22 @@ function numberField(record: JsonObject, key: string): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function readString(value: unknown): string | undefined {
+export function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function readStringArray(value: unknown): string[] | undefined {
+export function readStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   if (!value.every((entry) => typeof entry === "string")) return undefined;
   return value as string[];
 }
 
-function redactExact(text: string, key: string | undefined): string {
+export function redactExact(text: string, key: string | undefined): string {
   if (key === undefined || key === "") return text;
   return text.split(key).join("[redacted]");
 }
 
-function redactKnown(text: string): string {
+export function redactKnown(text: string): string {
   let value = text;
   for (const pattern of KNOWN_TOKEN_PATTERNS) value = value.replace(pattern, "[redacted]");
   return value;
@@ -173,14 +173,14 @@ function truncateAtWord(text: string, maxChars: number): string {
   return `${base.trimEnd()}...`;
 }
 
-function cleanLine(text: string, key: string | undefined, maxChars: number): string {
+export function cleanLine(text: string, key: string | undefined, maxChars: number): string {
   const clean = redactKnown(redactExact(text, key))
     .replace(/[\u0000-\u001f\u007f\s]+/g, " ")
     .trim();
   return truncateAtWord(clean, maxChars);
 }
 
-function cleanReason(text: string, key: string | undefined): string {
+export function cleanReason(text: string, key: string | undefined): string {
   return sanitizeLesson(redactExact(text, key)).slice(0, MAX_REASON_CHARS);
 }
 
@@ -539,11 +539,24 @@ function listRelatedTestsToolDefinition(
   });
 }
 
-function hasUsageNumbers(usage: ModelUsage): boolean {
+export function createReadOnlyTools(
+  rootReal: string,
+  signal: AbortSignal,
+  key: string | undefined,
+  state: CallState
+): ToolDefinition[] {
+  return [
+    readFileToolDefinition(rootReal, signal, key, state),
+    searchTextToolDefinition(rootReal, signal, key, state),
+    listRelatedTestsToolDefinition(rootReal, signal, key, state)
+  ];
+}
+
+export function hasUsageNumbers(usage: ModelUsage): boolean {
   return [usage.inputTokens, usage.outputTokens, usage.reasoningTokens, usage.totalTokens, usage.cacheReadInputTokens, usage.cacheWriteInputTokens].some((value) => typeof value === "number" && Number.isFinite(value));
 }
 
-function addUsage(
+export function addUsage(
   total: TokenUsage | undefined,
   usage: ModelUsage | undefined
 ): TokenUsage | undefined {
@@ -562,7 +575,7 @@ function addUsage(
   };
 }
 
-function withCost(usage: TokenUsage, profile: TirionProfile): TokenUsage {
+export function withCost(usage: TokenUsage, profile: TirionProfile): TokenUsage {
   const pricing = profile.pricing;
   if (pricing.currency !== "INR") return usage;
   const nonCached = Math.max(0, usage.inputTokens - usage.cachedInputTokens);
@@ -574,7 +587,7 @@ function withCost(usage: TokenUsage, profile: TirionProfile): TokenUsage {
   return { ...usage, costInr: Math.round(cost * 1_000_000) / 1_000_000 };
 }
 
-function finalUsage(
+export function finalUsage(
   accumulated: TokenUsage | undefined,
   outUsage: ModelUsage | undefined,
   profile: TirionProfile
@@ -587,7 +600,7 @@ function finalUsage(
   return withCost(usage, profile);
 }
 
-function wrapProvider(inner: ModelProvider, limit: number, state: CallState): ModelProvider {
+export function wrapProvider(inner: ModelProvider, limit: number, state: CallState): ModelProvider {
   return {
     id: inner.id,
     supports: inner.supports,
@@ -618,7 +631,7 @@ function extractFence(text: string): string | null {
   return text.slice(pos, end);
 }
 
-function extractJson(content: string): string | null {
+export function extractJson(content: string): string | null {
   const trimmed = content.trim();
   if (trimmed === "") return null;
   const fenced = extractFence(trimmed);
@@ -626,7 +639,7 @@ function extractJson(content: string): string | null {
   return trimmed;
 }
 
-function contentToString(content: string | ContentPart[]): string {
+export function contentToString(content: string | ContentPart[]): string {
   if (typeof content === "string") return content;
   return content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }

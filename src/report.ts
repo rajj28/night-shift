@@ -12,6 +12,7 @@ import {
   computeHours,
   computeRunningHours,
   countCrashes,
+  countReviewerSendBacks,
   eventData,
   extractFailures,
   extractMerged,
@@ -458,6 +459,7 @@ function buildShiftMorningReport(
   const falseAlarmCount = hasEvents ? combined.falseAlarmCount : null;
   const crashes = combined.crashes;
   const allEvents = data.flatMap((entry) => entry.events);
+  const sentBackCount = hasEvents ? countReviewerSendBacks(allEvents) : null;
   const usage = sumUsage(allEvents);
   const runningValues = data
     .map((entry) => computeRunningHours(entry.events))
@@ -520,6 +522,7 @@ function buildShiftMorningReport(
     `- Real bugs fixed: ${formatCount(realBugsFixedCount)}`,
     `- Reported by users: ${formatCount(reportedBugsFixedCount)}`,
     `- Tidy-ups: ${formatCount(tidyUpsCount)}`,
+    `- Sent back by the Reviewer: ${formatCount(sentBackCount)}`,
     `- SonarQube looks wrong: ${formatCount(falseAlarmCount)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     `- What went wrong: ${whatWentWrong}`,

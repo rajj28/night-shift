@@ -6,6 +6,7 @@ import { createCrew, type CrewOptions } from "./crew.ts";
 import { createForge } from "./forge.ts";
 import { stripTrailingSlashes, type FetchLike } from "./http.ts";
 import { createOmegaInvestigator } from "./investigator.ts";
+import { createOmegaReviewer } from "./reviewer.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock, type StateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
@@ -23,6 +24,7 @@ import type {
   ForgePort,
   InvestigatorPort,
   LedgerEvent,
+  ReviewerPort,
   ScanPort,
   SonarPort,
   WorkspacePort
@@ -52,6 +54,7 @@ export interface ShiftPorts {
   workspace?: WorkspacePort;
   coder?: CoderPort;
   investigator?: InvestigatorPort;
+  reviewer?: ReviewerPort;
   scan?: ScanPort;
 }
 
@@ -454,9 +457,15 @@ function buildDepsForTarget(
     (config.investigator !== undefined && ports.coder === undefined
       ? createOmegaInvestigator(config)
       : undefined);
+  const reviewer =
+    ports.reviewer ??
+    (config.investigator !== undefined && ports.coder === undefined
+      ? createOmegaReviewer(config)
+      : undefined);
   const scan = ports.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
+  if (reviewer !== undefined) deps.reviewer = reviewer;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

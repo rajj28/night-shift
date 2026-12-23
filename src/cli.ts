@@ -7,6 +7,7 @@ import { createCrew, type CrewOptions } from "./crew.ts";
 import { runDesk } from "./desk.ts";
 import { createForge } from "./forge.ts";
 import { createOmegaInvestigator } from "./investigator.ts";
+import { createOmegaReviewer } from "./reviewer.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
@@ -40,6 +41,7 @@ import type {
   ForgePort,
   InvestigatorPort,
   LedgerEvent,
+  ReviewerPort,
   ScanPort,
   SonarPort,
   WorkspacePort
@@ -51,6 +53,7 @@ export interface CliPorts {
   workspace?: WorkspacePort;
   coder?: CoderPort;
   investigator?: InvestigatorPort;
+  reviewer?: ReviewerPort;
   scan?: ScanPort;
 }
 
@@ -254,9 +257,15 @@ function buildDeps(
     (config.investigator !== undefined && options.ports?.coder === undefined
       ? createOmegaInvestigator(config)
       : undefined);
+  const reviewer =
+    options.ports?.reviewer ??
+    (config.investigator !== undefined && options.ports?.coder === undefined
+      ? createOmegaReviewer(config)
+      : undefined);
   const scan = options.ports?.scan ?? createScan(config);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
+  if (reviewer !== undefined) deps.reviewer = reviewer;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

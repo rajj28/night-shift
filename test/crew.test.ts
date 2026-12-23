@@ -33,6 +33,9 @@ import type {
   PullRequestFindings,
   PushResult,
   RepoInfo,
+  ReviewRequest,
+  ReviewResult,
+  ReviewerPort,
   ScanBranchInput,
   ScanPort,
   ScanPullRequestInput,
@@ -439,6 +442,32 @@ class FakeInvestigator implements InvestigatorPort {
   }
 }
 
+class FakeReviewer implements ReviewerPort {
+  calls: ReviewRequest[] = [];
+  result: ReviewResult = {
+    ok: true,
+    verdict: "approve",
+    reason: "The fix is complete.",
+    findings: [],
+    modelCalls: 2,
+    toolCalls: 1,
+    durationMs: 5,
+    usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+  };
+  onReview?: (request: ReviewRequest) => void;
+  resultFor?: (request: ReviewRequest) => ReviewResult | undefined;
+  error?: unknown;
+
+  async review(request: ReviewRequest): Promise<ReviewResult> {
+    this.calls.push(request);
+    this.onReview?.(request);
+    if (this.error !== undefined) throw this.error;
+    const custom = this.resultFor?.(request);
+    if (custom !== undefined) return custom;
+    return { ...this.result };
+  }
+}
+
 interface Harness {
   root: string;
   repo: string;
@@ -450,6 +479,7 @@ interface Harness {
   workspace: FakeWorkspace;
   coder: FakeCoder;
   investigator: FakeInvestigator;
+  reviewer: FakeReviewer;
   scan: FakeScan;
   deps: CrewDeps;
   now: () => Date;
@@ -508,6 +538,7 @@ function setupHarness(
     nightHours?: number;
     maxItems?: number;
     investigator?: boolean;
+    reviewer?: boolean;
   } = {}
 ): Harness {
   const root = tempDir();
@@ -539,6 +570,7 @@ function setupHarness(
   const workspace = new FakeWorkspace(repo, shared);
   const coder = new FakeCoder();
   const investigator = new FakeInvestigator();
+  const reviewer = new FakeReviewer();
   const scan = new FakeScan();
   let current = new Date("2026-01-01T00:00:00.000Z");
   const now = (): Date => new Date(current);
@@ -547,6 +579,7 @@ function setupHarness(
   };
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan, now };
   if (options.investigator === true) deps.investigator = investigator;
+  if (options.reviewer === true) deps.reviewer = reviewer;
   return {
     root,
     repo,
@@ -558,6 +591,7 @@ function setupHarness(
     workspace,
     coder,
     investigator,
+    reviewer,
     scan,
     deps,
     now,
@@ -579,21 +613,23 @@ function crewOptions(h: Harness, maxItems?: number) {
 }
 
 describe("createCrewTeam", () => {
-  it("defines the five crew agents and their handoffs with defineTeam", () => {
+  it("defines the six crew agents and their handoffs with defineTeam", () => {
     const team = createCrewTeam();
     const agentNodes = team.nodes.filter((node) => node.kind === "agent");
-    expect(agentNodes).toHaveLength(5);
+    expect(agentNodes).toHaveLength(6);
     expect(agentNodes.map((node) => node.id)).toEqual([
       "agent_1_dispatcher",
       "agent_2_investigator",
       "agent_3_coder",
-      "agent_4_gatekeeper",
-      "agent_5_night-editor"
+      "agent_4_reviewer",
+      "agent_5_gatekeeper",
+      "agent_6_night-editor"
     ]);
     expect(CREW_AGENT_IDS).toEqual([
       "dispatcher",
       "investigator",
       "coder",
+      "reviewer",
       "gatekeeper",
       "night-editor"
     ]);
@@ -3548,5 +3584,439 @@ describe("createCrew", () => {
     const keys = finished.map((event) => `${event.itemId}:${event.attempt}:${event.step}`);
     expect(new Set(keys).size).toBe(keys.length);
     expect(h.queue.list().filter((item) => item.id === "reported-bug-3829")).toHaveLength(1);
+  });
+});
+
+function setupReviewHarness(
+  options: { retries?: number; reviewer?: boolean; investigator?: boolean } = {}
+): Harness {
+  const h = setupHarness({
+    issues: [defaultIssues()[0]!],
+    retries: options.retries ?? 2,
+    investigator: options.investigator ?? true,
+    reviewer: options.reviewer ?? true
+  });
+  h.config.proof = {
+    rules: ["javascript:S7773"],
+    file: "test/proof/{id}.test.js",
+    command: "node --test {file}",
+    hint: "Use node:test."
+  };
+  h.workspace.proofExists = () => true;
+  const itemId = "javascript-s7773-src-lib-a-js";
+  const proofFile = `test/proof/${itemId}.test.js`;
+  const worktree = join(h.repo, ".worktrees", itemId);
+  mkdirSync(join(worktree, "test", "proof"), { recursive: true });
+  writeFileSync(join(worktree, proofFile), "assert.equal(1, 2);\n");
+  return h;
+}
+
+describe("reviewer", () => {
+  it("approves a real fix and records the verdict in the ledger, PR body and report", async () => {
+    const h = setupReviewHarness();
+    h.coder.result.summary = "CODER SUMMARY SHOULD NOT REACH REVIEWER";
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const proofFile = `test/proof/${itemId}.test.js`;
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.reviewer.calls).toHaveLength(1);
+    const request = h.reviewer.calls[0]!;
+    expect(request.item.messages).toEqual([{ line: 1, message: "use Number" }]);
+    expect(request.rootCause).toBe(DEFAULT_BRIEF.rootCause);
+    expect(request.diff).toContain("+const value = 2;");
+    expect(request.proofFile).toBe(proofFile);
+    expect(request.proofTest).toContain("assert.equal(1, 2);");
+    expect(JSON.stringify(request)).not.toContain("CODER SUMMARY SHOULD NOT REACH REVIEWER");
+
+    const reviewFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "approve",
+      reason: "The fix is complete.",
+      findings: [],
+      reviewer: { mode: "agent", modelCalls: 2, toolCalls: 1, durationMs: 5 }
+    });
+    expect(reviewFinished?.data?.usage).toEqual({
+      inputTokens: 100,
+      cachedInputTokens: 10,
+      outputTokens: 20,
+      costInr: 0.01
+    });
+
+    const stepOrder = h.ledger
+      .read()
+      .filter((event) => event.kind === "step.finished" && event.itemId === itemId)
+      .map((event) => event.step);
+    expect(stepOrder).toEqual([
+      "investigate",
+      "code",
+      "guard",
+      "test",
+      "review",
+      "push",
+      "pr",
+      "gate",
+      "merge"
+    ]);
+
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("Reviewer: approved");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("  Reviewer: approved");
+    expect(report).toContain("- Sent back by the Reviewer: 0");
+    expect(report).toContain("- Input tokens: 210");
+    expect(report).toContain("- Cached input tokens: 21");
+    expect(report).toContain("- Output tokens: 42");
+    expect(report).toContain("- Cost: 0.03 INR");
+  });
+
+  it("sends a fix back once with the reviewer findings and approves the next try", async () => {
+    const h = setupReviewHarness({ retries: 1 });
+    let calls = 0;
+    h.reviewer.resultFor = () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          verdict: "send-back",
+          reason: "The fix misses a case.",
+          findings: ["Input 0 still returns the wrong value at src/lib/a.js:1"],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 3
+        };
+      }
+      return {
+        ok: true,
+        verdict: "approve",
+        reason: "The fix is complete.",
+        findings: [],
+        modelCalls: 1,
+        toolCalls: 0,
+        durationMs: 3
+      };
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings).toEqual([
+      "Input 0 still returns the wrong value at src/lib/a.js:1"
+    ]);
+    expect(h.reviewer.calls).toHaveLength(2);
+    const reviews = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0]?.data).toMatchObject({
+      ok: false,
+      verdict: "send-back",
+      sentBack: true,
+      findings: ["Input 0 still returns the wrong value at src/lib/a.js:1"]
+    });
+    expect(reviews[1]?.data).toMatchObject({ ok: true, verdict: "approve" });
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) =>
+            event.kind === "lesson.saved" &&
+            event.step === "review" &&
+            String(event.data?.reason ?? "").includes("Input 0 still returns the wrong value")
+        )
+    ).toBe(true);
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain(
+      "Reviewer sent it back once: Input 0 still returns the wrong value at src/lib/a.js:1"
+    );
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain(
+      "  Reviewer sent it back once: Input 0 still returns the wrong value at src/lib/a.js:1"
+    );
+    expect(report).toContain("- Sent back by the Reviewer: 1");
+  });
+
+  it("records a second send-back without sending the fix back again", async () => {
+    const h = setupReviewHarness({ retries: 2 });
+    h.reviewer.result = {
+      ok: true,
+      verdict: "send-back",
+      reason: "Still wrong.",
+      findings: ["Second finding at src/lib/a.js:1"],
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 3
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.reviewer.calls).toHaveLength(2);
+    const reviews = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0]?.data).toMatchObject({ ok: false, verdict: "send-back", sentBack: true });
+    expect(reviews[1]?.data).toMatchObject({
+      ok: true,
+      verdict: "send-back",
+      recordedOnly: true,
+      sentBack: false,
+      findings: ["Second finding at src/lib/a.js:1"]
+    });
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("Reviewer sent it back once: Second finding at src/lib/a.js:1");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("  Reviewer sent it back once: Second finding at src/lib/a.js:1");
+    expect(report).toContain("- Sent back by the Reviewer: 1");
+  });
+
+  it("records review not available and continues when the reviewer fails", async () => {
+    const h = setupReviewHarness();
+    h.reviewer.result = {
+      ok: false,
+      reason: "HTTP 503 service unavailable",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 4,
+      usage: { inputTokens: 50, cachedInputTokens: 5, outputTokens: 10, costInr: 0.005 }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    const reviewFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "unavailable",
+      reason: "review not available: HTTP 503 service unavailable",
+      review: "review not available: HTTP 503 service unavailable",
+      reviewer: { mode: "unavailable", modelCalls: 1, toolCalls: 0, durationMs: 4 }
+    });
+    expect(reviewFinished?.data?.usage).toEqual({
+      inputTokens: 50,
+      cachedInputTokens: 5,
+      outputTokens: 10,
+      costInr: 0.005
+    });
+    const body = h.forge.createCalls[0]?.body ?? "";
+    expect(body).toContain("Reviewer: review not available: HTTP 503 service unavailable");
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("  Reviewer: review not available: HTTP 503 service unavailable");
+    expect(report).not.toContain("Reviewer: approved");
+    expect(report).toContain("- Sent back by the Reviewer: 0");
+  });
+
+  it("records review not available when the reviewer answer is unreadable", async () => {
+    const h = setupReviewHarness();
+    h.reviewer.result = {
+      ok: false,
+      reason: "bad output: not JSON",
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 4
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    const reviewFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "unavailable",
+      reason: "review not available: bad output: not JSON"
+    });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("  Reviewer: review not available: bad output: not JSON");
+    expect(report).not.toContain("Reviewer: approved");
+  });
+
+  it("records review not available when no reviewer is configured", async () => {
+    const h = setupReviewHarness({ reviewer: false });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    const reviewFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "unavailable",
+      reason: "review not available: reviewer is not configured"
+    });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("  Reviewer: review not available: reviewer is not configured");
+    expect(report).not.toContain("Reviewer: approved");
+  });
+
+  it("resumes after a crash before the review without skipping it", async () => {
+    const h = setupReviewHarness();
+    h.workspace.onRun = (_item, command) => {
+      if (command === "npm run lint") {
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const first = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(first.stopped).toBe(true);
+    expect(first.merged).toEqual([]);
+    expect(h.reviewer.calls).toHaveLength(0);
+    expect(
+      h.ledger.read().some((event) => event.kind === "step.finished" && event.step === "review")
+    ).toBe(false);
+
+    rmSync(join(h.root, "state", "STOP"), { force: true });
+    const resumed = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.reviewer.calls).toHaveLength(1);
+    expect(
+      h.ledger
+        .read()
+        .filter(
+          (event) =>
+            event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+        )
+    ).toHaveLength(1);
+  });
+
+  it("does not repeat a finished review after a crash", async () => {
+    const h = setupReviewHarness({ retries: 1 });
+    h.reviewer.resultFor = (request) =>
+      request.item.attempts === 1
+        ? {
+            ok: true,
+            verdict: "send-back",
+            reason: "The fix misses a case.",
+            findings: ["Input 0 still returns the wrong value at src/lib/a.js:1"],
+            modelCalls: 1,
+            toolCalls: 0,
+            durationMs: 3
+          }
+        : {
+            ok: true,
+            verdict: "approve",
+            reason: "The fix is complete.",
+            findings: [],
+            modelCalls: 1,
+            toolCalls: 0,
+            durationMs: 3
+          };
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.reviewer.calls).toHaveLength(1);
+    expect(h.reviewer.calls[0]?.item.attempts).toBe(1);
+    const reviewsBefore = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewsBefore).toHaveLength(1);
+    expect(reviewsBefore[0]?.data).toMatchObject({ ok: false, verdict: "send-back", sentBack: true });
+
+    h.queue.update = originalUpdate;
+    const resumed = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    expect(resumed.merged).toEqual([itemId]);
+    expect(h.reviewer.calls).toHaveLength(2);
+    expect(h.reviewer.calls[1]?.item.attempts).toBe(2);
+    const reviewsAfter = h.ledger
+      .read()
+      .filter(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewsAfter.filter((event) => event.attempt === 1)).toHaveLength(1);
+    expect(reviewsAfter.filter((event) => event.attempt === 2)).toHaveLength(1);
+  });
+
+  it("does not review tidy-ups", async () => {
+    const noProof = setupReviewHarness();
+    noProof.workspace.proofExists = () => false;
+    noProof.coder.result.summary = "fixed\nNO-PROOF: cannot observe from outside";
+    const result = await createCrew(noProof.deps, crewOptions(noProof, 1)).run(noProof.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(noProof.reviewer.calls).toHaveLength(0);
+    const reviewFinished = noProof.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" && event.step === "review" && event.itemId === itemId
+      );
+    expect(reviewFinished?.data).toMatchObject({ ok: true, skipped: true });
+    const noProofBody = noProof.forge.createCalls[0]?.body ?? "";
+    expect(noProofBody).not.toContain("Reviewer: approved");
+    expect(noProofBody).not.toContain("Reviewer sent it back");
+    const noProofReport = readFileSync(join(noProof.runDir, "MORNING.md"), "utf8");
+    expect(noProofReport).toContain("## Tidy-ups");
+    expect(noProofReport).not.toContain("Reviewer: approved");
+    expect(noProofReport).not.toContain("Reviewer sent it back");
+    expect(noProofReport).not.toContain("Reviewer: review not available");
+    expect(noProofReport).toContain("- Sent back by the Reviewer: 0");
+
+    const nonProof = setupHarness({ issues: [defaultIssues()[0]!], reviewer: true });
+    const nonProofResult = await createCrew(nonProof.deps, crewOptions(nonProof, 1)).run(
+      nonProof.runId
+    );
+    expect(nonProofResult.merged).toEqual([itemId]);
+    expect(nonProof.reviewer.calls).toHaveLength(0);
+    expect(
+      nonProof.ledger.read().some((event) => event.kind === "step.finished" && event.step === "review")
+    ).toBe(false);
+    const nonProofBody = nonProof.forge.createCalls[0]?.body ?? "";
+    expect(nonProofBody).not.toContain("Reviewer: approved");
+    expect(nonProofBody).not.toContain("Reviewer sent it back");
+    const nonProofReport = readFileSync(join(nonProof.runDir, "MORNING.md"), "utf8");
+    expect(nonProofReport).not.toContain("Reviewer: approved");
+    expect(nonProofReport).not.toContain("Reviewer sent it back");
+    expect(nonProofReport).not.toContain("Reviewer: review not available");
   });
 });

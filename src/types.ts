@@ -10,6 +10,7 @@ export type StepName =
   | "code"
   | "guard"
   | "test"
+  | "review"
   | "push"
   | "pr"
   | "gate"
@@ -19,6 +20,7 @@ export type AgentName =
   | "dispatcher"
   | "investigator"
   | "coder"
+  | "reviewer"
   | "gatekeeper"
   | "night-editor";
 
@@ -440,6 +442,33 @@ export interface InvestigatorPort {
   investigate(request: InvestigatorRequest): Promise<InvestigatorResult>;
 }
 
+export type ReviewVerdict = "approve" | "send-back";
+
+export interface ReviewRequest {
+  item: Item;
+  workspace: Workspace;
+  rootCause?: string;
+  diff: string;
+  proofFile: string;
+  proofTest: string;
+  report?: ReportConfig;
+}
+
+export interface ReviewResult {
+  ok: boolean;
+  verdict?: ReviewVerdict;
+  reason?: string;
+  findings?: string[];
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  usage?: TokenUsage;
+}
+
+export interface ReviewerPort {
+  review(request: ReviewRequest): Promise<ReviewResult>;
+}
+
 export interface LessonRecord {
   id: string;
   content: string;
@@ -512,6 +541,7 @@ export interface CrewDeps {
   workspace: WorkspacePort;
   coder: CoderPort;
   investigator?: InvestigatorPort;
+  reviewer?: ReviewerPort;
   scan?: ScanPort;
   lessons?: LessonsPort;
   now?: () => Date;

@@ -100,6 +100,62 @@ export function extractMerged(events: LedgerEvent[]): MergedItem[] {
   return [...merged.values()];
 }
 
+function reviewEventsFor(events: LedgerEvent[], itemId: string): Record<string, unknown>[] {
+  const reviews: Record<string, unknown>[] = [];
+  for (const event of events) {
+    if (event.kind !== "step.finished" || event.step !== "review" || event.itemId !== itemId) continue;
+    const data = eventData(event);
+    if (data.skipped === true) continue;
+    const verdict = data.verdict;
+    if (verdict !== "approve" && verdict !== "send-back" && verdict !== "unavailable") continue;
+    reviews.push(data);
+  }
+  return reviews;
+}
+
+/** One line for the reviewer's verdict on an item, or null when it was not reviewed. */
+export function reviewSummaryFor(events: LedgerEvent[], itemId: string): string | null {
+  const reviews = reviewEventsFor(events, itemId);
+  if (reviews.length === 0) return null;
+  const sendBack =
+    reviews.find((data) => data.verdict === "send-back" && data.recordedOnly !== true) ??
+    reviews.find((data) => data.verdict === "send-back");
+  if (sendBack !== undefined) {
+    const findings = Array.isArray(sendBack.findings)
+      ? sendBack.findings.filter(
+          (entry): entry is string => typeof entry === "string" && entry.trim() !== ""
+        )
+      : [];
+    const finding = findings[0] ?? firstString(sendBack, ["reason"]) ?? NOT_RECORDED;
+    return `Reviewer sent it back once: ${finding}`;
+  }
+  if (reviews.some((data) => data.verdict === "approve")) return "Reviewer: approved";
+  const unavailable = [...reviews].reverse().find((data) => data.verdict === "unavailable");
+  if (unavailable !== undefined) {
+    const reason = firstString(unavailable, ["reason", "review"]) ?? NOT_RECORDED;
+    const text = reason.startsWith("review not available:")
+      ? reason
+      : `review not available: ${reason}`;
+    return `Reviewer: ${text}`;
+  }
+  return null;
+}
+
+/** Count items the Reviewer actually sent back, ignoring recorded-only second send-backs. */
+export function countReviewerSendBacks(events: LedgerEvent[]): number {
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== "step.finished" || event.step !== "review" || event.itemId === undefined) {
+      continue;
+    }
+    const data = eventData(event);
+    if (data.verdict !== "send-back") continue;
+    if (data.recordedOnly === true || data.sentBack === false) continue;
+    ids.add(event.itemId);
+  }
+  return ids.size;
+}
+
 export function extractNeedsYou(events: LedgerEvent[]): NeedsYouItem[] {
   const needsYou = new Map<string, NeedsYouItem>();
   for (const event of events) {
@@ -725,6 +781,7 @@ interface MergedReportEntry {
   messages: string[];
   proof: ProofRecord | null;
   proven: boolean;
+  review: string | null;
 }
 
 function itemField(events: LedgerEvent[], itemId: string, keys: string[]): string | null {
@@ -814,7 +871,8 @@ function mergedReportEntry(source: MergedSource, item: MergedItem): MergedReport
       firstString(data, ["reportProject"]) ?? itemField(source.events, item.itemId, ["reportProject"]),
     messages: messagesFromData(data),
     proof,
-    proven
+    proven,
+    review: reviewSummaryFor(source.events, item.itemId)
   };
 }
 
@@ -857,6 +915,7 @@ export function renderRealBugsFixed(sources: MergedSource[]): string[] {
     lines.push(realBugLine(entry));
     const proofFile = entry.proof !== null && "file" in entry.proof ? entry.proof.file : NOT_RECORDED;
     lines.push(`  Proof: \`${proofFile}\` fails on the old code and passes on the fix.`);
+    if (entry.review !== null) lines.push(`  ${entry.review}`);
   }
   return lines;
 }
@@ -1210,6 +1269,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
   const mergedCount = hasEvents ? extractMerged(events).length : null;
   const counts = hasEvents ? mergedReportCounts(events) : null;
   const falseAlarms = hasEvents ? extractFalseAlarms(events).length : null;
+  const sentBack = hasEvents ? countReviewerSendBacks(events) : null;
   const needsYouCount = hasEvents ? extractNeedsYou(events).length : null;
   const crashes = countCrashes(events);
   const cleanResumes = countCleanResumes(events);
@@ -1223,6 +1283,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
     `- Real bugs fixed: ${formatCount(counts?.real ?? null)}`,
     `- Reported by users: ${formatCount(counts?.reported ?? null)}`,
     `- Tidy-ups: ${formatCount(counts?.tidy ?? null)}`,
+    `- Sent back by the Reviewer: ${formatCount(sentBack)}`,
     `- SonarQube looks wrong: ${formatCount(falseAlarms)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     ...sonarLines(sonar, { omitMissingSources: true }),
