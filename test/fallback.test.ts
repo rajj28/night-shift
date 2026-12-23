@@ -223,7 +223,9 @@ describe("agent retry helper", () => {
       "HTTP 500",
       "HTTP 502",
       "HTTP 503",
-      "HTTP 504"
+      "HTTP 504",
+      "status: 503",
+      "code=429"
     ];
     for (const message of messages) {
       expect(isPassingFailure(new Error(message), MAIN)).toBe(true);

@@ -592,7 +592,7 @@ const PASSING_FAILURE_PATTERNS: readonly RegExp[] = [
   /ECONNRESET/i,
   /socket hang up/i,
   /HTTP\s+(?:429|500|502|503|504)\b/i,
-  /\b(?:status|code)\s*[:=]?\s*(?:429|500|502|503|504)\b/i,
+  /\b(?:status|code)(?:\s*[:=])?\s?(?:429|500|502|503|504)\b/i,
   /provider request failed[^\n]*\b(?:429|500|502|503|504)\b/i,
   /model provider[^\n]*failed:\s*(?:429|500|502|503|504)\b/i,
   /service unavailable/i,

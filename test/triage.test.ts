@@ -14,6 +14,7 @@ import {
   validateTriageAnswers
 } from "../src/triage.ts";
 import type {
+  AgentProviderSelection,
   BugReport,
   Config,
   LedgerEvent,
@@ -350,6 +351,135 @@ describe("createOmegaTriage", () => {
     expect(result.answers).toHaveLength(1);
     expect(result.modelCalls).toBe(2);
     expect(model.calls).toBe(2);
+  });
+
+  it("returns not configured when the investigator config or model profile is missing", async () => {
+    const root = setupWorktree();
+    const noInvestigator = makeConfig(root);
+    delete noInvestigator.investigator;
+    const first = await createOmegaTriage(noInvestigator).triageBatch({ reports: reports(1), root });
+    expect(first.ok).toBe(false);
+    expect(first.reason).toBe("triage is not configured");
+    expect(first.serviceProblem).toBe(false);
+    expect(first.modelCalls).toBe(0);
+    expect(first.durationMs).toBe(0);
+
+    const noProfile = makeConfig(root);
+    noProfile.tirion.modelProfile = "missing";
+    const second = await createOmegaTriage(noProfile).triageBatch({ reports: reports(1), root });
+    expect(second.ok).toBe(false);
+    expect(second.reason).toBe("model profile is not configured");
+    expect(second.serviceProblem).toBe(false);
+    expect(second.durationMs).toBe(0);
+  });
+
+  it("reports a missing backup key as a service problem", async () => {
+    const root = setupWorktree();
+    const noKeyEnv: AgentProviderSelection = {
+      name: "nvidia",
+      kind: "chat",
+      provider: "nvidia",
+      model: "model"
+    };
+    const first = await createOmegaTriage(makeConfig(root)).triageBatch({
+      reports: reports(1),
+      root,
+      provider: noKeyEnv
+    });
+    expect(first.ok).toBe(false);
+    expect(first.serviceProblem).toBe(true);
+    expect(first.reason).toBe("backup key variable is not configured");
+    expect(first.modelCalls).toBe(0);
+
+    const envName = "NIGHT_SHIFT_TRIAGE_MISSING_KEY";
+    const saved = process.env[envName];
+    delete process.env[envName];
+    try {
+      const second = await createOmegaTriage(makeConfig(root)).triageBatch({
+        reports: reports(1),
+        root,
+        provider: { ...noKeyEnv, keyEnv: envName }
+      });
+      expect(second.ok).toBe(false);
+      expect(second.serviceProblem).toBe(true);
+      expect(second.reason).toContain(`${envName} is not set`);
+    } finally {
+      if (saved === undefined) delete process.env[envName];
+      else process.env[envName] = saved;
+    }
+  });
+
+  it("accepts a JSON array or prose answer and rejects a non-answers object", async () => {
+    const root = setupWorktree();
+    const arrayModel = functionModel({
+      respond: () =>
+        JSON.stringify([
+          { number: 1, kind: "ready", file: "src/foo.js", severity: "wrong result", why: "Wrong." }
+        ])
+    });
+    const first = await createOmegaTriage(makeConfig(root), { provider: arrayModel }).triageBatch({
+      reports: reports(1),
+      root
+    });
+    expect(first.ok).toBe(true);
+    expect(first.answers).toHaveLength(1);
+
+    const objectModel = functionModel({ respond: () => JSON.stringify({ other: [] }) });
+    const second = await createOmegaTriage(makeConfig(root), { provider: objectModel }).triageBatch({
+      reports: reports(1),
+      root
+    });
+    expect(second.ok).toBe(false);
+    expect(second.serviceProblem).toBe(false);
+    expect(second.reason).toBe("bad output: expected an answers array");
+  });
+
+  it("returns a service problem when the time limit is reached", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => JSON.stringify({ answers: [] }) });
+    const config = makeConfig(root);
+    config.investigator!.timeoutMs = 0;
+    const result = await createOmegaTriage(config, {
+      provider: model
+    }).triageBatch({ reports: reports(1), root });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("agent time limit reached");
+    expect(model.calls).toBe(0);
+  });
+
+  it("stops before a call when the signal is already aborted", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => JSON.stringify({ answers: [] }) });
+    const controller = new AbortController();
+    controller.abort();
+    const result = await createOmegaTriage(makeConfig(root), { provider: model }).triageBatch({
+      reports: reports(1),
+      root,
+      signal: controller.signal
+    });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("triage aborted");
+    expect(model.calls).toBe(0);
+  });
+
+  it("stops during a call when the signal aborts", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => new Promise(() => undefined) });
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = createOmegaTriage(makeConfig(root), { provider: model }).triageBatch({
+      reports: reports(1),
+      root,
+      signal: controller.signal
+    });
+    setTimeout(() => controller.abort(), 10);
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("triage aborted");
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -821,7 +951,7 @@ describe("renderTriageSection", () => {
     const detailRows = details.split("\n").filter((line) => /^\| \d+ \|/.test(line));
     expect(mainRows).toHaveLength(10);
     expect(detailRows).toHaveLength(49);
-    expect(section).toContain("<summary>All 59 sorted reports</summary>");
+    expect(section).toContain("<summary>The other 49 sorted reports</summary>");
     expect(section).toContain("</details>");
     expect(section).not.toContain("<details open");
   });

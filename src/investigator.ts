@@ -1,14 +1,7 @@
 import { promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import { basename, extname, isAbsolute, join, relative } from "node:path";
-import {
-  OmegaRuntime,
-  ProviderRegistry,
-  ToolRegistry,
-  agent,
-  chatCompletionsModel,
-  tool
-} from "@future-agi/omega-core";
+import { tool } from "@future-agi/omega-core";
 import type {
   ContentPart,
   JsonObject,
@@ -19,18 +12,14 @@ import type {
   ModelUsage,
   ToolDefinition
 } from "@future-agi/omega-core";
-import { createClaudeCodeProvider } from "./claude-code.ts";
-import { readSecret } from "./config.ts";
-import { isCreditRefusalError } from "./credits.ts";
 import {
-  addTokenUsage,
-  isBackupLimitText,
-  mainAgentsProvider,
-  parseRetryAt,
-  runAgentWithRetry,
-  usageMetaFor,
-  type AgentRetryAttempt
-} from "./fallback.ts";
+  agentConfigFailure,
+  parseJsonObject,
+  prepareAgentCall,
+  runAgentCall
+} from "./agent-call.ts";
+import { isCreditRefusalError } from "./credits.ts";
+import { addTokenUsage, isBackupLimitText, parseRetryAt } from "./fallback.ts";
 import { isProtectedConfig } from "./guard.ts";
 import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
 import { compareStrings, REPORTED_BUG_RULE } from "./queue.ts";
@@ -855,30 +844,17 @@ async function parseBrief(
   config: Config,
   item: Item
 ): Promise<ParsedBrief> {
-  const jsonText = extractJson(content);
-  if (jsonText === null) return { ok: false, reason: "bad output: not JSON" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    const start = jsonText.indexOf("{");
-    const end = jsonText.lastIndexOf("}");
-    if (start === -1 || end <= start) return { ok: false, reason: "bad output: not JSON" };
-    try {
-      parsed = JSON.parse(jsonText.slice(start, end + 1));
-    } catch {
-      return { ok: false, reason: "bad output: not JSON" };
-    }
-  }
-  if (!isRecord(parsed)) return { ok: false, reason: "bad output: not an object" };
-  const wrong = readString(parsed.wrong);
-  const cause = readString(parsed.cause);
-  const rootCause = readString(parsed.rootCause);
-  const filesRaw = parsed.files;
-  const mustNotChangeRaw = readStringArray(parsed.mustNotChange);
-  const testsRaw = readStringArray(parsed.tests);
-  const risk = parsed.risk;
-  const riskReason = readString(parsed.riskReason);
+  const parsed = parseJsonObject(content);
+  if (!parsed.ok) return parsed;
+  const record = parsed.value;
+  const wrong = readString(record.wrong);
+  const cause = readString(record.cause);
+  const rootCause = readString(record.rootCause);
+  const filesRaw = record.files;
+  const mustNotChangeRaw = readStringArray(record.mustNotChange);
+  const testsRaw = readStringArray(record.tests);
+  const risk = record.risk;
+  const riskReason = readString(record.riskReason);
   if (wrong === undefined) return { ok: false, reason: "bad output: missing wrong" };
   if (cause === undefined) return { ok: false, reason: "bad output: missing cause" };
   if (rootCause === undefined) return { ok: false, reason: "bad output: missing rootCause" };
@@ -1136,63 +1112,6 @@ interface AgentRunWithBrief extends AgentRunOutcome {
   brief?: InvestigationBrief;
 }
 
-function buildInvestigatorProvider(
-  config: Config,
-  selection: AgentProviderSelection,
-  options: InvestigatorOptions,
-  timeoutMs: number
-): { provider: ModelProvider; key?: string } {
-  const invConfig = config.investigator;
-  const profile = config.tirion.profiles[config.tirion.modelProfile];
-  if (invConfig === undefined || profile === undefined) {
-    throw new Error("investigator is not configured");
-  }
-  if (options.providerFor !== undefined) {
-    const provider = options.providerFor(selection);
-    if (provider !== undefined) {
-      return { provider, ...(options.apiKey !== undefined ? { key: options.apiKey } : {}) };
-    }
-  }
-  if (options.provider !== undefined) {
-    return {
-      provider: options.provider,
-      ...(options.apiKey !== undefined ? { key: options.apiKey } : {})
-    };
-  }
-  if (selection.kind === "claude-code") {
-    return { provider: createClaudeCodeProvider({ model: selection.model, timeoutMs }) };
-  }
-  if (selection.kind === "chat") {
-    const keyEnv = selection.keyEnv;
-    if (keyEnv === undefined) throw new Error("backup key variable is not configured");
-    const envKey = process.env[keyEnv];
-    if (envKey === undefined || envKey.trim() === "") throw new Error(`${keyEnv} is not set`);
-    return {
-      provider: chatCompletionsModel({
-        id: selection.provider,
-        baseUrl: selection.baseUrl ?? invConfig.baseUrl,
-        model: selection.model,
-        apiKey: envKey,
-        timeoutMs,
-        retry: false
-      }),
-      key: envKey
-    };
-  }
-  const key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
-  return {
-    provider: chatCompletionsModel({
-      id: profile.provider,
-      baseUrl: invConfig.baseUrl,
-      model: profile.model,
-      apiKey: key,
-      timeoutMs,
-      retry: false
-    }),
-    key
-  };
-}
-
 interface CallTotals {
   calls: number;
   toolCalls: number;
@@ -1205,133 +1124,16 @@ async function investigate(
   options: InvestigatorOptions
 ): Promise<InvestigatorResult> {
   const started = Date.now();
-  const invConfig = config.investigator;
-  if (invConfig === undefined) {
-    return {
-      ok: false,
-      reason: "investigator is not configured",
-      modelCalls: 0,
-      toolCalls: 0,
-      durationMs: Date.now() - started
-    };
-  }
-  const profile = config.tirion.profiles[config.tirion.modelProfile];
-  if (profile === undefined) {
-    return {
-      ok: false,
-      reason: "model profile is not configured",
-      modelCalls: 0,
-      toolCalls: 0,
-      durationMs: Date.now() - started
-    };
-  }
   const isReportedBug = request.item.rule === REPORTED_BUG_RULE;
-  const maxToolCalls = isReportedBug ? REPORTED_BUG_MAX_TOOL_CALLS : MAX_TOOL_CALLS;
-  const maxModelCalls = isReportedBug ? invConfig.maxModelCalls * 2 : invConfig.maxModelCalls;
-  const timeoutMs = isReportedBug ? invConfig.timeoutMs * 2 : invConfig.timeoutMs;
-  const selection = request.provider ?? mainAgentsProvider(config);
-  const includeProvider = config.fallback !== undefined || request.provider !== undefined;
-  const context: AgentCallContext = {
-    ...(options.context ?? {}),
-    ...(request.context ?? {})
-  };
-  const now = context.now ?? (() => new Date());
-  const deadline = now().getTime() + timeoutMs;
+  const prepared = prepareAgentCall(config, request, options, "investigator", isReportedBug);
+  if (!prepared.ok) return agentConfigFailure(prepared.reason, started);
+  const { selection, maxToolCalls, maxModelCalls, timeoutMs } = prepared.setup;
   const totalState: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
   let totalUsage: TokenUsage | undefined;
   const agentLogs: InvestigatorAgentLog[] = [];
   const activeAgents = new Map<string, { startedAt: string; finished: boolean }>();
   try {
     const rootReal = await fs.realpath(request.workspace.path);
-    const makeTools = (
-      signal: AbortSignal,
-      key: string | undefined,
-      state: CallState
-    ): ToolDefinition[] => [
-      readFileToolDefinition(rootReal, signal, key, state),
-      searchTextToolDefinition(rootReal, signal, key, state),
-      listRelatedTestsToolDefinition(rootReal, signal, key, state)
-    ];
-    const runAgentOnce = async (
-      agentId: string,
-      name: string,
-      instructions: string,
-      inputFor: (key: string | undefined) => string,
-      attempt: AgentRetryAttempt,
-      agentTotals: CallTotals,
-      setKey: (key: string | undefined) => void
-    ): Promise<AgentRunOutcome> => {
-      const tryState: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
-      const tryMeta = usageMetaFor(attempt.selection, includeProvider);
-      let recorded = false;
-      const record = (): void => {
-        if (recorded) return;
-        recorded = true;
-        totalState.calls += tryState.calls;
-        totalState.toolCalls += tryState.toolCalls;
-        agentTotals.calls += tryState.calls;
-        agentTotals.toolCalls += tryState.toolCalls;
-        const usage = finalUsage(tryState.usage, undefined, tryMeta);
-        totalUsage = addTokenUsage(totalUsage, usage);
-        agentTotals.usage = addTokenUsage(agentTotals.usage, usage);
-      };
-      const controller = new AbortController();
-      const onAbort = (): void => controller.abort(new Error("investigator aborted"));
-      if (attempt.signal !== undefined) {
-        if (attempt.signal.aborted) onAbort();
-        else attempt.signal.addEventListener("abort", onAbort, { once: true });
-      }
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const built = buildInvestigatorProvider(config, attempt.selection, options, attempt.timeoutMs);
-        setKey(built.key);
-        const provider = wrapProvider(built.provider, maxModelCalls, tryState);
-        const tools = new ToolRegistry();
-        for (const definition of makeTools(controller.signal, built.key, tryState)) {
-          tools.register(definition);
-        }
-        const providers = new ProviderRegistry();
-        providers.register(provider);
-        const spec = agent({
-          id: agentId,
-          name,
-          model: provider.id,
-          tools: ["read_file", "search_text", "list_related_tests"],
-          instructions
-        });
-        const runtime = new OmegaRuntime({
-          tools,
-          providers,
-          maxTurns: Math.max(1, maxModelCalls - 1),
-          maxModelCalls,
-          modelRetry: false,
-          journal: false,
-          autoTracing: false,
-          streaming: "off"
-        });
-        const runPromise = runtime.run(spec.spec, {
-          input: inputFor(built.key),
-          signal: controller.signal
-        });
-        runPromise.catch(() => undefined);
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            controller.abort(new Error("investigator timed out"));
-            reject(new Error(`investigator timed out after ${attempt.timeoutMs} ms`));
-          }, attempt.timeoutMs);
-        });
-        const out = await Promise.race([runPromise, timeoutPromise]);
-        record();
-        return { ok: true, content: contentToString(out.content), usage: out.usage };
-      } catch (error) {
-        record();
-        throw error;
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        if (attempt.signal !== undefined) attempt.signal.removeEventListener("abort", onAbort);
-        controller.abort();
-      }
-    };
     const startAgent = (role: string): void => {
       activeAgents.set(role, { startedAt: new Date().toISOString(), finished: false });
     };
@@ -1381,21 +1183,29 @@ async function investigate(
     ): Promise<AgentRunWithBrief> => {
       startAgent(role);
       const agentTotals: CallTotals = { calls: 0, toolCalls: 0 };
-      let agentKey: string | undefined;
-      const outcome = await runAgentWithRetry<AgentRunOutcome>({
-        agent: role,
-        crewAgent: "investigator",
+      const outcome = await runAgentCall({
         config,
-        provider: selection,
-        context,
-        totalTimeoutMs: Math.max(0, deadline - now().getTime()),
-        perTryTimeoutMs: timeoutMs,
-        run: (attempt) =>
-          runAgentOnce(agentId, name, instructions, inputFor, attempt, agentTotals, (key) => {
-            agentKey = key;
-          }),
-        redact: (text) => redactExact(text, agentKey)
+        setup: prepared.setup,
+        options,
+        spec: {
+          agent: role,
+          agentId,
+          agentName: name,
+          crewAgent: "investigator",
+          instructions,
+          input: inputFor,
+          root: request.workspace.path,
+          limits: { maxToolCalls, maxModelCalls, timeoutMs },
+          tools: ["read_file", "search_text", "list_related_tests"]
+        }
       });
+      totalState.calls += outcome.calls;
+      totalState.toolCalls += outcome.toolCalls;
+      agentTotals.calls += outcome.calls;
+      agentTotals.toolCalls += outcome.toolCalls;
+      totalUsage = addTokenUsage(totalUsage, outcome.usage);
+      agentTotals.usage = addTokenUsage(agentTotals.usage, outcome.usage);
+      const agentKey = outcome.key;
       if (!outcome.ok) {
         const message = errorMessage(outcome.error);
         const isBackup = outcome.selection.backup === true;
@@ -1409,7 +1219,7 @@ async function investigate(
           ...(limit ? { backupLimit: true, retryAt: parseRetryAt(message, new Date()) } : {})
         };
       }
-      const result = outcome.value;
+      const result: AgentRunOutcome = { ok: true, content: outcome.content };
       const parsed = await parseBrief(result.content, agentKey, rootReal, config, request.item);
       if (!parsed.ok) {
         finishAgent(role, false, undefined, cleanReason(parsed.reason, agentKey), agentTotals);

@@ -1,25 +1,10 @@
 import { existsSync, promises as fs } from "node:fs";
 import { resolve } from "node:path";
-import {
-  OmegaRuntime,
-  ProviderRegistry,
-  ToolRegistry,
-  agent,
-  chatCompletionsModel
-} from "@future-agi/omega-core";
 import type { ModelProvider } from "@future-agi/omega-core";
-import { createClaudeCodeProvider } from "./claude-code.ts";
+import { parseJsonAnswer, prepareAgentCall, runAgentCall } from "./agent-call.ts";
 import { readSecret } from "./config.ts";
 import { isCreditRefusalError } from "./credits.ts";
-import {
-  addTokenUsage,
-  isBackupLimitText,
-  mainAgentsProvider,
-  parseRetryAt,
-  runAgentWithRetry,
-  usageMetaFor,
-  type AgentRetryAttempt
-} from "./fallback.ts";
+import { isBackupLimitText, parseRetryAt } from "./fallback.ts";
 import {
   defaultSleep,
   requestJson,
@@ -28,19 +13,12 @@ import {
   type RequestOptions
 } from "./http.ts";
 import {
-  MAX_TOOL_CALLS,
   cleanLine,
-  contentToString,
-  createReadOnlyTools,
   errorMessage,
-  extractJson,
-  finalUsage,
   isRecord,
   redactExact,
   redactKnown,
-  resolveWorktreeFile,
-  wrapProvider,
-  type CallState
+  resolveWorktreeFile
 } from "./investigator.ts";
 import type {
   AgentCallContext,
@@ -188,107 +166,17 @@ function buildTriageInput(reports: BugReport[], key: string | undefined): string
   );
 }
 
-function parseJsonLoose(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    // Try the first object or array inside surrounding prose.
-  }
-  const candidates: string[] = [];
-  const objectStart = text.indexOf("{");
-  const objectEnd = text.lastIndexOf("}");
-  if (objectStart !== -1 && objectEnd > objectStart) {
-    candidates.push(text.slice(objectStart, objectEnd + 1));
-  }
-  const arrayStart = text.indexOf("[");
-  const arrayEnd = text.lastIndexOf("]");
-  if (arrayStart !== -1 && arrayEnd > arrayStart) {
-    candidates.push(text.slice(arrayStart, arrayEnd + 1));
-  }
-  for (const candidate of candidates) {
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // Try the next candidate.
-    }
-  }
-  return undefined;
-}
-
 function parseTriageOutput(
   content: string
 ): { ok: true; answers: unknown[] } | { ok: false; reason: string } {
-  const jsonText = extractJson(content);
-  if (jsonText === null) return { ok: false, reason: "bad output: not JSON" };
-  const parsed = parseJsonLoose(jsonText);
-  if (parsed === undefined) return { ok: false, reason: "bad output: not JSON" };
-  if (Array.isArray(parsed)) return { ok: true, answers: parsed };
-  if (isRecord(parsed)) {
-    if (Array.isArray(parsed.answers)) return { ok: true, answers: parsed.answers };
-    if (Array.isArray(parsed.reports)) return { ok: true, answers: parsed.reports };
+  const parsed = parseJsonAnswer(content);
+  if (!parsed.ok) return parsed;
+  if (Array.isArray(parsed.value)) return { ok: true, answers: parsed.value };
+  if (isRecord(parsed.value)) {
+    if (Array.isArray(parsed.value.answers)) return { ok: true, answers: parsed.value.answers };
+    if (Array.isArray(parsed.value.reports)) return { ok: true, answers: parsed.value.reports };
   }
   return { ok: false, reason: "bad output: expected an answers array" };
-}
-
-function buildTriageProvider(
-  config: Config,
-  selection: AgentProviderSelection,
-  options: TriageOptions,
-  timeoutMs: number
-): { provider: ModelProvider; key?: string } {
-  const invConfig = config.investigator;
-  const profile = config.tirion.profiles[config.tirion.modelProfile];
-  if (invConfig === undefined || profile === undefined) {
-    throw new Error("triage is not configured");
-  }
-  if (options.providerFor !== undefined) {
-    const provider = options.providerFor(selection);
-    if (provider !== undefined) {
-      return { provider, ...(options.apiKey !== undefined ? { key: options.apiKey } : {}) };
-    }
-  }
-  if (options.provider !== undefined) {
-    return {
-      provider: options.provider,
-      ...(options.apiKey !== undefined ? { key: options.apiKey } : {})
-    };
-  }
-  if (selection.kind === "claude-code") {
-    return { provider: createClaudeCodeProvider({ model: selection.model, timeoutMs }) };
-  }
-  if (selection.kind === "chat") {
-    const keyEnv = selection.keyEnv;
-    if (keyEnv === undefined) throw new Error("backup key variable is not configured");
-    const envKey = process.env[keyEnv];
-    if (envKey === undefined || envKey.trim() === "") throw new Error(`${keyEnv} is not set`);
-    return {
-      provider: chatCompletionsModel({
-        id: selection.provider,
-        baseUrl: selection.baseUrl ?? invConfig.baseUrl,
-        model: selection.model,
-        apiKey: envKey,
-        timeoutMs,
-        retry: false
-      }),
-      key: envKey
-    };
-  }
-  const key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
-  return {
-    provider: chatCompletionsModel({
-      id: profile.provider,
-      baseUrl: invConfig.baseUrl,
-      model: profile.model,
-      apiKey: key,
-      timeoutMs,
-      retry: false
-    }),
-    key
-  };
-}
-
-interface TriageAttemptOutcome {
-  parsed: ReturnType<typeof parseTriageOutput>;
 }
 
 async function triageBatch(
@@ -297,149 +185,61 @@ async function triageBatch(
   options: TriageOptions
 ): Promise<TriageBatchResult> {
   const started = Date.now();
-  const invConfig = config.investigator;
-  if (invConfig === undefined) {
+  const prepared = prepareAgentCall(config, request, options, "triage", false);
+  if (!prepared.ok) {
     return {
       ok: false,
-      reason: "triage is not configured",
+      reason: prepared.reason,
       serviceProblem: false,
       modelCalls: 0,
       toolCalls: 0,
       durationMs: 0
     };
   }
-  const profile = config.tirion.profiles[config.tirion.modelProfile];
-  if (profile === undefined) {
-    return {
-      ok: false,
-      reason: "model profile is not configured",
-      serviceProblem: false,
-      modelCalls: 0,
-      toolCalls: 0,
-      durationMs: 0
-    };
-  }
-  const selection = request.provider ?? mainAgentsProvider(config);
-  const includeProvider = config.fallback !== undefined || request.provider !== undefined;
-  const context: AgentCallContext = {
-    ...(options.context ?? {}),
-    ...(request.context ?? {}),
-    ...(request.signal !== undefined ? { signal: request.signal } : {})
-  };
-  const now = context.now ?? (() => new Date());
-  const deadline = now().getTime() + invConfig.timeoutMs;
-  const totalState: CallState = { calls: 0, toolCalls: 0, maxToolCalls: MAX_TOOL_CALLS };
-  let totalUsage: TokenUsage | undefined;
-  let lastKey: string | undefined;
-  const runOnce = async (attempt: AgentRetryAttempt): Promise<TriageAttemptOutcome> => {
-    const tryState: CallState = { calls: 0, toolCalls: 0, maxToolCalls: MAX_TOOL_CALLS };
-    const tryMeta = usageMetaFor(attempt.selection, includeProvider);
-    let recorded = false;
-    const record = (): void => {
-      if (recorded) return;
-      recorded = true;
-      totalState.calls += tryState.calls;
-      totalState.toolCalls += tryState.toolCalls;
-      totalUsage = addTokenUsage(totalUsage, finalUsage(tryState.usage, undefined, tryMeta));
-    };
-    const controller = new AbortController();
-    const onAbort = (): void => controller.abort(new Error("triage aborted"));
-    if (attempt.signal !== undefined) {
-      if (attempt.signal.aborted) onAbort();
-      else attempt.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const built = buildTriageProvider(config, attempt.selection, options, attempt.timeoutMs);
-      lastKey = built.key;
-      const rootReal = await fs.realpath(request.root);
-      const provider = wrapProvider(built.provider, invConfig.maxModelCalls, tryState);
-      const tools = new ToolRegistry();
-      for (const definition of createReadOnlyTools(rootReal, controller.signal, built.key, tryState)) {
-        tools.register(definition);
-      }
-      const providers = new ProviderRegistry();
-      providers.register(provider);
-      const triageAgent = agent({
-        id: "triage",
-        name: "Triage desk",
-        model: provider.id,
-        tools: ["read_file", "search_text", "list_related_tests"],
-        instructions: TRIAGE_INSTRUCTIONS
-      });
-      const runtime = new OmegaRuntime({
-        tools,
-        providers,
-        maxTurns: Math.max(1, invConfig.maxModelCalls - 1),
-        maxModelCalls: invConfig.maxModelCalls,
-        modelRetry: false,
-        journal: false,
-        autoTracing: false,
-        streaming: "off"
-      });
-      const input = buildTriageInput(request.reports, built.key);
-      const runPromise = runtime.run(triageAgent.spec, {
-        input,
-        signal: controller.signal
-      });
-      runPromise.catch(() => undefined);
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort(new Error("triage timed out"));
-          reject(new Error(`triage timed out after ${attempt.timeoutMs} ms`));
-        }, attempt.timeoutMs);
-      });
-      const out = await Promise.race([runPromise, timeoutPromise]);
-      const parsed = parseTriageOutput(contentToString(out.content));
-      record();
-      return { parsed };
-    } catch (error) {
-      record();
-      throw error;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (attempt.signal !== undefined) attempt.signal.removeEventListener("abort", onAbort);
-      controller.abort();
-    }
-  };
-  const outcome = await runAgentWithRetry<TriageAttemptOutcome>({
-    agent: "triage",
-    crewAgent: "triage",
+  const { maxToolCalls, maxModelCalls, timeoutMs } = prepared.setup;
+  const outcome = await runAgentCall({
     config,
-    provider: selection,
-    context,
-    totalTimeoutMs: Math.max(0, deadline - now().getTime()),
-    perTryTimeoutMs: invConfig.timeoutMs,
-    run: runOnce,
-    redact: (text) => redactExact(text, lastKey)
+    setup: prepared.setup,
+    options,
+    spec: {
+      agent: "triage",
+      agentId: "triage",
+      agentName: "Triage desk",
+      crewAgent: "triage",
+      instructions: TRIAGE_INSTRUCTIONS,
+      input: (key) => buildTriageInput(request.reports, key),
+      root: request.root,
+      limits: { maxToolCalls, maxModelCalls, timeoutMs },
+      tools: ["read_file", "search_text", "list_related_tests"]
+    }
   });
-  const usage = totalUsage;
+  const usage = outcome.usage;
   if (!outcome.ok) {
     const message = errorMessage(outcome.error);
     const isBackup = outcome.selection.backup === true;
     const limit = isBackup && isBackupLimitText(message);
     return {
       ok: false,
-      reason: cleanLine(message, lastKey, MAX_NOTE_CHARS),
+      reason: cleanLine(message, outcome.key, MAX_NOTE_CHARS),
       serviceProblem: true,
       ...(isCreditRefusalError(outcome.error) ? { creditProblem: true } : {}),
       ...(limit ? { backupLimit: true, retryAt: parseRetryAt(message, new Date()) } : {}),
-      modelCalls: totalState.calls,
-      toolCalls: totalState.toolCalls,
+      modelCalls: outcome.calls,
+      toolCalls: outcome.toolCalls,
       durationMs: Date.now() - started,
       ...(usage !== undefined ? { usage } : {})
     };
   }
-  const parsed = outcome.value.parsed;
+  const parsed = parseTriageOutput(outcome.content);
   if (!parsed.ok) {
     const limit = outcome.selection.backup === true && isBackupLimitText(parsed.reason);
     return {
       ok: false,
-      reason: cleanLine(parsed.reason, lastKey, MAX_NOTE_CHARS),
+      reason: cleanLine(parsed.reason, outcome.key, MAX_NOTE_CHARS),
       serviceProblem: false,
       ...(limit ? { backupLimit: true, retryAt: parseRetryAt(parsed.reason, new Date()) } : {}),
-      modelCalls: totalState.calls,
-      toolCalls: totalState.toolCalls,
+      modelCalls: outcome.calls,
+      toolCalls: outcome.toolCalls,
       durationMs: Date.now() - started,
       ...(usage !== undefined ? { usage } : {})
     };
@@ -447,8 +247,8 @@ async function triageBatch(
   return {
     ok: true,
     answers: parsed.answers,
-    modelCalls: totalState.calls,
-    toolCalls: totalState.toolCalls,
+    modelCalls: outcome.calls,
+    toolCalls: outcome.toolCalls,
     durationMs: Date.now() - started,
     ...(usage !== undefined ? { usage } : {})
   };
@@ -846,7 +646,7 @@ export function renderTriageSection(events: LedgerEvent[]): string {
       lines.push("");
       if (rest.length > 0) {
         lines.push("<details>");
-        lines.push(`<summary>All ${sorted.length} sorted reports</summary>`);
+        lines.push(`<summary>The other ${rest.length} sorted reports</summary>`);
         lines.push("");
         lines.push(...renderTriageTable(rest));
         lines.push("");
