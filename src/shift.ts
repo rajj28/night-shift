@@ -16,6 +16,7 @@ import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import { createTirionCoder } from "./coder.ts";
+import { createTriage } from "./triage.ts";
 import { createWorkspace } from "./worktree.ts";
 import type {
   CoderPort,
@@ -31,6 +32,7 @@ import type {
   ReviewerPort,
   ScanPort,
   SonarPort,
+  TriagePort,
   WorkspacePort
 } from "./types.ts";
 
@@ -53,7 +55,7 @@ export interface LoadedShiftConfig {
   targets: ShiftTargetConfig[];
 }
 
-export interface ShiftPorts {
+export interface CrewDepsPorts {
   sonar?: SonarPort;
   forge?: ForgePort;
   workspace?: WorkspacePort;
@@ -62,6 +64,15 @@ export interface ShiftPorts {
   reviewer?: ReviewerPort;
   scan?: ScanPort;
   fallback?: FallbackPort;
+  triage?: TriagePort;
+}
+
+export type ShiftPorts = CrewDepsPorts;
+
+export interface CrewDepsExtras {
+  now?: () => Date;
+  credits?: CreditsConfig;
+  creditLedgers?: () => LedgerEvent[][];
 }
 
 export type ShiftPortsFactory = (config: Config, configPath: string) => ShiftPorts;
@@ -461,17 +472,12 @@ function ledgerSummary(runDir: string): { merged: string[]; needsYou: string[] }
   return { merged: [...merged], needsYou: [...needsYou] };
 }
 
-function buildDepsForTarget(
+/** Build the ports and optional agents shared by single-repo runs and shift targets. */
+export function buildCrewDeps(
   config: Config,
-  runId: string,
-  options: { now?: () => Date },
-  ports: ShiftPorts,
-  shift?: { loaded: LoadedShiftConfig; shiftId: string }
-): CrewDeps {
-  const stateDir = resolve(process.cwd(), config.paths.stateDir);
-  const runDir = resolve(process.cwd(), config.paths.runsDir, runId);
-  const ledger = openLedger(runDir);
-  const queue = openQueue(stateDir);
+  ports: CrewDepsPorts,
+  extras: CrewDepsExtras = {}
+): Omit<CrewDeps, "ledger" | "queue"> {
   const sonar = ports.sonar ?? createSonar(config);
   const forge = ports.forge ?? createForge(config);
   const workspace =
@@ -489,14 +495,36 @@ function buildDepsForTarget(
       ? createOmegaReviewer(config)
       : undefined);
   const scan = ports.scan ?? createScan(config);
-  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
+  const triage =
+    ports.triage ??
+    (config.triage !== undefined && ports.coder === undefined ? createTriage(config) : undefined);
+  const deps: Omit<CrewDeps, "ledger" | "queue"> = { config, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
   if (reviewer !== undefined) deps.reviewer = reviewer;
   if (ports.fallback !== undefined) deps.fallback = ports.fallback;
-  if (options.now !== undefined) deps.now = options.now;
+  if (triage !== undefined) deps.triage = triage;
+  if (extras.now !== undefined) deps.now = extras.now;
+  if (extras.credits !== undefined) deps.credits = extras.credits;
+  if (extras.creditLedgers !== undefined) deps.creditLedgers = extras.creditLedgers;
+  return deps;
+}
+
+export function buildDepsForTarget(
+  config: Config,
+  runId: string,
+  options: { now?: () => Date },
+  ports: ShiftPorts,
+  shift?: { loaded: LoadedShiftConfig; shiftId: string }
+): CrewDeps {
+  const stateDir = resolve(process.cwd(), config.paths.stateDir);
+  const runDir = resolve(process.cwd(), config.paths.runsDir, runId);
+  const ledger = openLedger(runDir);
+  const queue = openQueue(stateDir);
+  const extras: CrewDepsExtras = {};
+  if (options.now !== undefined) extras.now = options.now;
   if (shift !== undefined) {
-    if (shift.loaded.config.credits !== undefined) deps.credits = shift.loaded.config.credits;
-    deps.creditLedgers = () =>
+    if (shift.loaded.config.credits !== undefined) extras.credits = shift.loaded.config.credits;
+    extras.creditLedgers = () =>
       shift.loaded.targets.map((target) => {
         const dir = resolve(
           process.cwd(),
@@ -506,7 +534,8 @@ function buildDepsForTarget(
         return readLedgerEvents(dir);
       });
   }
-  return deps;
+  const shared = buildCrewDeps(config, ports, extras);
+  return { ...shared, ledger, queue };
 }
 
 function portsForTarget(
