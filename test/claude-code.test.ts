@@ -39,6 +39,58 @@ describe("createClaudeCodeProvider", () => {
     );
   });
 
+  it("leaves requests out of the schema and prompt when there are no tools", async () => {
+    let seen: ClaudeRunInput | undefined;
+    const provider = createClaudeCodeProvider({
+      model: "claude-haiku-5-5",
+      run: async (input) => {
+        seen = input;
+        return { exitCode: 0, stdout: output({ text: "done" }), stderr: "" };
+      }
+    });
+    const response = await provider.generate(request());
+    expect(response.content).toBe("done");
+    expect(response.toolCalls).toBeUndefined();
+    const args = seen?.args ?? [];
+    const schema = JSON.parse(args[args.indexOf("--json-schema") + 1] ?? "{}") as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    expect(schema.properties).toEqual({ text: { type: "string" } });
+    expect(schema.required).toEqual(["text"]);
+    expect(JSON.stringify(schema)).not.toContain("requests");
+    expect(JSON.stringify(schema)).not.toContain("enum");
+    const prompt = args[args.indexOf("--system-prompt") + 1] ?? "";
+    expect(prompt).not.toContain("requests");
+    expect(prompt).not.toContain("Tools you can request");
+  });
+
+  it("keeps the requests schema and prompt when there are tools", async () => {
+    let seen: ClaudeRunInput | undefined;
+    const provider = createClaudeCodeProvider({
+      model: "claude-haiku-5-5",
+      run: async (input) => {
+        seen = input;
+        return { exitCode: 0, stdout: output({ text: "", requests: [] }), stderr: "" };
+      }
+    });
+    await provider.generate(
+      request({
+        tools: [{ name: "read_file", description: "Read a file", inputSchema: { type: "object" } }]
+      })
+    );
+    const args = seen?.args ?? [];
+    const schema = JSON.parse(args[args.indexOf("--json-schema") + 1] ?? "{}") as {
+      properties?: { requests?: { items?: { properties?: { action?: { enum?: string[] } } } } };
+      required?: string[];
+    };
+    expect(schema.required).toEqual(["text", "requests"]);
+    expect(schema.properties?.requests?.items?.properties?.action?.enum).toEqual(["read_file"]);
+    const prompt = args[args.indexOf("--system-prompt") + 1] ?? "";
+    expect(prompt).toContain('put it in "requests"');
+    expect(prompt).toContain("Tools you can request:");
+  });
+
   it("maps a tool request to an Omega tool call with a unique id", async () => {
     const provider = createClaudeCodeProvider({
       model: "claude-haiku-5-5",

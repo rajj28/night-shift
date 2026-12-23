@@ -4720,3 +4720,150 @@ describe("credit guard", () => {
     expect(waits2[0]?.data?.waitMs).toBe(30000);
   });
 });
+
+describe("backup models", () => {
+  const itemId = "javascript-s7773-src-lib-a-js";
+
+  function withBackups(h: Harness): void {
+    h.config.fallback = [
+      { name: "claude-code", coder: { configSet: "night-shift-coder-claude", model: "claude-haiku-5-5" } },
+      { name: "nvidia", coder: { configSet: "night-shift-coder-nvidia", model: "nvidia/nemotron" } }
+    ];
+    h.deps.fallback = {
+      available: async () => ({ available: true }),
+      probeMain: async () => ({
+        ok: false,
+        reason: "main down",
+        retryAt: new Date(h.now().getTime() + 30 * 60_000).toISOString()
+      })
+    };
+  }
+
+  function creditRefusal() {
+    return {
+      ok: false,
+      summary: "HTTP 402 Payment Required: Insufficient credits",
+      changedFiles: [],
+      serviceProblem: true,
+      service: "tirion",
+      reason: "HTTP 402 Payment Required: Insufficient credits",
+      creditProblem: true
+    };
+  }
+
+  it("moves a backup coder to the next backup on HTTP 429", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    withBackups(h);
+    let calls = 0;
+    h.coder.resultFor = (request) => {
+      calls += 1;
+      if (calls === 1) return creditRefusal();
+      if (request.provider?.name === "claude-code") {
+        return {
+          ok: false,
+          summary: "HTTP 429 Too Many Requests",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 429 Too Many Requests"
+        };
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    const switches = h.ledger.read().filter((event) => event.kind === "model.switch");
+    expect(switches.map((event) => [event.data?.from, event.data?.to])).toEqual([
+      ["main", "claude-code"],
+      ["claude-code", "nvidia"]
+    ]);
+    expect(switches[1]?.data?.retryAt).toBe(
+      new Date(h.now().getTime() + 30 * 60_000).toISOString()
+    );
+  });
+
+  it("keeps main provider 429 handling when backups exist", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    withBackups(h);
+    let failures = 0;
+    h.coder.resultFor = () => {
+      if (failures < 1) {
+        failures += 1;
+        return {
+          ok: false,
+          summary: "HTTP 429 Too Many Requests",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 429 Too Many Requests"
+        };
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    expect(h.ledger.read().filter((event) => event.kind === "model.switch")).toHaveLength(0);
+    const waits = h.ledger.read().filter((event) => event.kind === "service.waiting");
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.data?.service).toBe("tirion");
+    expect(waits[0]?.data?.waitMs).toBe(30000);
+  });
+
+  it("does not treat a bare 429 in repo test text as a backup limit", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    withBackups(h);
+    let calls = 0;
+    const testText =
+      "test/unit-tests/function/combinatorics/catalan.test.js: assert.deepStrictEqual(catalan(math.bignumber(7)), math.bignumber(429))";
+    h.coder.resultFor = (request) => {
+      calls += 1;
+      if (calls === 1) return creditRefusal();
+      if (request.provider?.name === "claude-code" && calls === 2) {
+        return {
+          ok: false,
+          summary: testText,
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: testText
+        };
+      }
+      return undefined;
+    };
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    expect(result.merged).toEqual([itemId]);
+    const switches = h.ledger.read().filter((event) => event.kind === "model.switch");
+    expect(switches.map((event) => [event.data?.from, event.data?.to])).toEqual([
+      ["main", "claude-code"]
+    ]);
+  });
+
+  it("keeps the item's place and tries when every backup is at its limit", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    withBackups(h);
+    let calls = 0;
+    h.coder.resultFor = (request) => {
+      calls += 1;
+      if (calls === 1) return creditRefusal();
+      if (request.provider?.backup === true) {
+        return {
+          ok: false,
+          summary: "HTTP 429 Too Many Requests",
+          changedFiles: [],
+          serviceProblem: true,
+          service: "tirion",
+          reason: "HTTP 429 Too Many Requests"
+        };
+      }
+      return undefined;
+    };
+    const nightEnd = new Date(h.now().getTime() + 120_000);
+    const result = await createCrew(h.deps, { ...crewOptions(h, 1), nightEnd }).run(h.runId);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([]);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    expect(h.queue.get(itemId)?.status).toBe("active");
+    expect(h.ledger.read().some((event) => event.kind === "item.needs-you")).toBe(false);
+    expect(h.ledger.read().some((event) => event.kind === "service.waiting")).toBe(true);
+  });
+});
