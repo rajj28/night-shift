@@ -13,7 +13,7 @@ The default shift in `shift.json` covers four forks, in this order: mathjs (`nig
 | Dispatcher | Splits open SonarQube issues into one item per file and rule, keeps the queue moving, refreshes the queue from SonarQube, and logs crew start and stop. | Investigator |
 | Investigator | Confirms the SonarQube issue is still open and that the item is fixable (allowed rule, non-empty file), and recalls lessons for the rule. Then an Omega agent with a model reads the code through three read-only tools and writes a short brief for Tirion: what is wrong, the likely cause, what must not change, which tests cover it, and the risk. | Coder |
 | Coder | Runs Tirion headless in the item's worktree to make the fix. | Gatekeeper |
-| Reviewer | Challenges each real fix before it is pushed: it reads the bug report or SonarQube message, the root cause, the full diff and the proof test, and approves or sends it back once with concrete findings. | Coder (send-back), Gatekeeper (approve) |
+| Reviewer | Challenges each real fix before it is pushed: it reads the bug report or SonarQube message, the root cause, the full diff and the proof test, and approves or sends it back once with concrete findings; a second send-back goes to needs-you, unmerged. | Coder (send-back), Gatekeeper (approve) |
 | Gatekeeper | Checks the diff, runs tests and lint, commits and pushes, opens or finds the pull request, waits for the SonarQube gate on the pushed commit, and merges only when it is green. | Dispatcher (merged or needs-you), Coder (retry with findings), Night Editor (report) |
 | Night Editor | Writes the morning report from the run ledger only. | Nobody |
 | Triage desk | Reads the project's open bug reports once a night, checks each against the code with the Investigator's read-only tools, and sorts them into ready, duplicate, needs-info and not-a-bug for the morning report; it never starts a fix. | Nobody |
@@ -225,7 +225,19 @@ The integrations file can also set `slack.baseUrl` (http on loopback only), `jir
 
 ## The unattended run
 
-Results of the overnight run go here.
+The crew ran on its own for 6 h 10 min on 23 December 2026, from 16:25:10 to 22:35:45 IST.
+
+- 4 projects and 90 jobs.
+- 69 jobs were merged and 21 were left for a person.
+- SonarQube closed 141 of 179 issues as fixed. Most of them were small clean-ups.
+
+The Sarvam credit had already run out when this run started, so the crew used its backup, Claude Code with Claude Haiku.
+
+Two earlier runs that day were cut off by power cuts. They do not count.
+
+- [Run log](runs/shift-20261223T105510/LOG.md)
+- [Morning report](runs/shift-20261223T105510/MORNING.md)
+- [SonarQube Cloud project for this repo](https://sonarcloud.io/summary/new_code?id=rajj28_night-shift)
 
 ## How it was built
 
@@ -240,7 +252,15 @@ Results of the overnight run go here.
 
 ## Tools used
 
-Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam. Claude Code and Claude Duet were used for planning, writing the task prompts, running commands and reviewing the diffs. Each item runs as an Omega workflow with checkpoints (@future-agi/omega-core), lessons are kept in Omega's file memory store (omega-memory), and test and lint commands run through Omega's governed harness (omega-sdk). In the investigate step, the Investigator is an Omega agent with a model and three read-only tools. It uses the same model profile as Tirion (`sarvam`, `deepseekv4.1-flash-1214`) through Omega. It writes a short brief that Tirion gets as advice; if it fails or takes more than 60 seconds, the crew carries on without the brief and records why. The other roles are fixed code: the Coder step calls Tirion, and the Gatekeeper decides with checks, not with a model. SonarQube Cloud checks both this repo and the target.
+Tirion wrote the code in this repo, using DeepSeek V4.1 Flash served by Sarvam and, after that credit ran out, Claude Haiku. Other AI tools used:
+
+- Claude Code and Claude Duet: planning, writing the task prompts, running commands and reviewing the diffs. Claude Haiku is also the crew's backup model.
+- Omega by Future AGI: the crew's agents.
+- DeepSeek V4.1 Flash through Sarvam: the crew's main model, until the credit ran out.
+- NVIDIA Nemotron: second backup model, only tested.
+- Microsoft's text-to-speech voice: the narration of the demo video.
+
+Each item runs as an Omega workflow with checkpoints (@future-agi/omega-core), lessons are kept in Omega's file memory store (omega-memory), and test and lint commands run through Omega's governed harness (omega-sdk). In the investigate step, the Investigator is an Omega agent with a model and three read-only tools. It uses the same model profile as Tirion (`sarvam`, `deepseekv4.1-flash-1214`) through Omega. It writes a short brief that Tirion gets as advice; if it fails or takes more than 60 seconds, the crew carries on without the brief and records why. The Reviewer and the Triage desk are also Omega agents with a model. The other roles are fixed code: the Coder step calls Tirion, and the Gatekeeper decides with checks, not with a model. SonarQube Cloud checks both this repo and the target.
 
 ## Known limits
 

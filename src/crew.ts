@@ -2891,9 +2891,9 @@ async function reviewStep(ctx: StepContext): Promise<StepResult> {
   if (hasPriorSendBack(deps.ledger, item.id)) {
     return {
       ...base,
-      ok: true,
+      ok: false,
       verdict: "send-back",
-      recordedOnly: true,
+      objectedTwice: true,
       sentBack: false,
       findings,
       reason: reason === "" ? findings[0] : reason
@@ -3515,6 +3515,25 @@ type StepOutcome =
       creditProblem?: boolean;
     };
 
+async function objectedTwiceOutcome(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  content: Record<string, unknown>
+): Promise<StepOutcome> {
+  const reason = stringField(content, "reason") ?? firstFinding(content) ?? "no reason given";
+  const findings = stringArrayField(content, "findings");
+  const outcome = await markNeedsYou(
+    deps,
+    runId,
+    item,
+    `the Reviewer objected twice: ${reason}`,
+    "reviewer",
+    { verdict: "send-back", findings }
+  );
+  return { kind: "done", outcome };
+}
+
 async function handleStepOutcome(
   deps: CrewDeps,
   runId: string,
@@ -3652,6 +3671,9 @@ async function handleStepOutcome(
       kind: "done",
       outcome: await markNeedsYou(deps, runId, item, `workflow ended after ${step} without merging`)
     };
+  }
+  if (content.objectedTwice === true) {
+    return objectedTwiceOutcome(deps, runId, item, content);
   }
   if (step === "investigate") {
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "issue is not fixable";
