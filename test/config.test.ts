@@ -224,16 +224,28 @@ describe("loadConfig", () => {
       expect(knex.rules.allow).toContain(rule);
     }
     expect(knex.proof).toEqual({
-      rules: ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+      rules: ["night-shift:reported-bug", "javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
       required: ["javascript:S8786"],
       file: "test/unit/night-shift/{id}.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
       timeoutMs: 120000
     });
+    expect(knex.proof?.hint).toContain("toSQL()");
     for (const rule of knex.proof?.rules ?? []) {
+      if (rule === "night-shift:reported-bug") continue;
       expect(knex.rules.allow).toContain(rule);
     }
+    expect(knex.reports?.map((report) => report.number)).toEqual([
+      6124, 5307, 5175, 6354, 6134, 5775
+    ]);
+    expect(knex.reports?.[0]).toEqual({
+      number: 6124,
+      project: "knex",
+      title: "delete with a join quotes onVal values as column names",
+      file: "lib/dialects/postgres/query/pg-querycompiler.js",
+      symptom: expect.stringContaining("onVal")
+    });
     expect(knex.paths.stateDir).toBe("state/knex");
     expect(knex.paths.targetDir).toBe("../knex-fork");
     expect(knex.triage).toBeUndefined();
