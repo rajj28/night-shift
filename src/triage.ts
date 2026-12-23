@@ -438,11 +438,16 @@ function pathCandidate(text: string): string {
   return cut === -1 ? text : text.slice(0, cut);
 }
 
+function trimChars(text: string, chars: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && chars.includes(text[start] ?? "")) start += 1;
+  while (end > start && chars.includes(text[end - 1] ?? "")) end -= 1;
+  return text.slice(start, end);
+}
+
 async function resolveTriageFile(rootReal: string, text: string): Promise<string | undefined> {
-  const trimmed = text
-    .trim()
-    .replace(/^`+|`+$/g, "")
-    .replace(/^["']+|["']+$/g, "");
+  const trimmed = trimChars(trimChars(text.trim(), "`"), "\"'");
   if (trimmed === "") return undefined;
   const direct = await resolveWorktreeFile(rootReal, trimmed);
   if (direct !== undefined) return direct;

@@ -10,7 +10,8 @@ import {
   createTriageReader,
   extractTriageResults,
   renderTriageSection,
-  runTriage
+  runTriage,
+  validateTriageAnswers
 } from "../src/triage.ts";
 import type {
   BugReport,
@@ -641,6 +642,21 @@ describe("runTriage", () => {
     expect(section).toContain("| 1 |");
     expect(section).not.toContain("#1");
     expect(section).not.toContain("github.com");
+  });
+
+  it("trims a long run of backticks and quotes in linear time", async () => {
+    const root = setupWorktree();
+    for (const hostile of ["`".repeat(100_000), "\"".repeat(100_000)]) {
+      const started = performance.now();
+      const results = await validateTriageAnswers(
+        [{ number: 1, title: "report", body: "body" }],
+        new Set([1]),
+        [{ number: 1, kind: "ready", file: hostile, severity: "other", why: "Why." }],
+        root
+      );
+      expect(results[0]?.kind).toBe("needs-info");
+      expect(performance.now() - started).toBeLessThan(1000);
+    }
   });
 
   it("puts ready and wrong result first in the table", async () => {

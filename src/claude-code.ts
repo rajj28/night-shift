@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { accessSync, constants, mkdtempSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import type {
   ContentPart,
   JsonObject,
@@ -217,9 +217,63 @@ function parseUsage(stdout: string): ModelUsage {
   };
 }
 
+export interface ClaudeBinaryOptions {
+  configured?: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeDirectory(path: string): boolean {
+  try {
+    const stats = statSync(path);
+    return stats.isDirectory() && (stats.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function expandHome(path: string, home: string): string {
+  return path.startsWith("~/") ? join(home, path.slice(2)) : path;
+}
+
+function claudeCandidates(env: NodeJS.ProcessEnv, home: string, configured?: string): string[] {
+  const candidates: string[] = [];
+  const first = expandHome(configured ?? join(home, ".local", "bin", "claude"), home);
+  if (isAbsolute(first)) candidates.push(first);
+  for (const entry of (env.PATH ?? "").split(delimiter)) {
+    if (entry === "" || !isAbsolute(entry)) continue;
+    candidates.push(join(entry, "claude"));
+  }
+  return candidates;
+}
+
+/** Resolve the Claude Code command to an absolute executable path, or null when it is not installed. */
+export function resolveClaudeBinary(options: ClaudeBinaryOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  for (const candidate of claudeCandidates(env, home, options.configured)) {
+    if (isExecutableFile(candidate) && isSafeDirectory(dirname(candidate))) return candidate;
+  }
+  return null;
+}
+
 function defaultRunClaude(input: ClaudeRunInput): Promise<ClaudeRunResult> {
+  const binary = resolveClaudeBinary();
+  if (binary === null) {
+    return Promise.resolve({ exitCode: 1, stdout: "", stderr: "Claude Code is not installed" });
+  }
   return new Promise((resolve) => {
-    const child = spawn("claude", input.args, {
+    const child = spawn(binary, input.args, {
       cwd: input.cwd,
       env: childEnv(),
       stdio: ["pipe", "pipe", "pipe"]

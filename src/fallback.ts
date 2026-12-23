@@ -1,7 +1,7 @@
 import { chatCompletionsModel } from "@future-agi/omega-core";
 import type { AgentSpec, ModelRequest } from "@future-agi/omega-core";
 import { runTracked } from "./children.ts";
-import { createClaudeCodeProvider } from "./claude-code.ts";
+import { createClaudeCodeProvider, resolveClaudeBinary } from "./claude-code.ts";
 import { readSecret } from "./config.ts";
 import { isCreditRefusalError } from "./credits.ts";
 import { childEnv } from "./worktree.ts";
@@ -30,7 +30,7 @@ function normalizeLimitText(text: string): string {
   for (let index = 0; index < 3; index += 1) {
     const next = value
       .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-        String.fromCharCode(parseInt(hex, 16))
+        String.fromCharCode(Number.parseInt(hex, 16))
       )
       .replace(/\\(['’"])/g, "$1");
     if (next === value) break;
@@ -251,16 +251,104 @@ function parseEpochReset(text: string): string | null {
   return date.toISOString();
 }
 
+const ISO_DATE_AT_START = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/i;
+const NUMBER_AT_START = /^\d+(?:\.\d+)?/;
+const RESET_SLICE_CHARS = 256;
+const ISO_CONNECTORS = ["at", "on", "after", "until"];
+
+function isWhitespace(char: string): boolean {
+  return /\s/.test(char);
+}
+
+function skipWhitespace(text: string, index: number): number {
+  let current = index;
+  while (current < text.length && isWhitespace(text[current] ?? "")) current += 1;
+  return current;
+}
+
+function startsWithWord(text: string, index: number, word: string): boolean {
+  return text.slice(index, index + word.length).toLowerCase() === word;
+}
+
+function parseIsoAfterKeyword(slice: string): string | null {
+  let index = skipWhitespace(slice, 0);
+  for (const connector of ISO_CONNECTORS) {
+    if (startsWithWord(slice, index, connector)) {
+      index += connector.length;
+      break;
+    }
+  }
+  index = skipWhitespace(slice, index);
+  if (slice[index] === ":") index += 1;
+  index = skipWhitespace(slice, index);
+  if (slice[index] === '"' || slice[index] === "'") index += 1;
+  const match = ISO_DATE_AT_START.exec(slice.slice(index));
+  return match === null ? null : match[0];
+}
+
+function parseIsoReset(text: string): string | null {
+  const keyword = /(?:resets?|try again|available|retry(?:[- ]after)?)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = keyword.exec(text)) !== null) {
+    const start = match.index + match[0].length;
+    const slice = text.slice(start, start + RESET_SLICE_CHARS);
+    const dateText = parseIsoAfterKeyword(slice);
+    if (dateText !== null) {
+      const ms = Date.parse(dateText);
+      return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    }
+  }
+  return null;
+}
+
+interface RetryAfterParse {
+  matched: boolean;
+  value: string | null;
+}
+
+function parseRetryAfterSlice(slice: string, now: Date): RetryAfterParse {
+  let index = skipWhitespace(slice, 0);
+  if (slice[index] === ":") index += 1;
+  index = skipWhitespace(slice, index);
+  if (slice[index] === '"' || slice[index] === "'") index += 1;
+  const numberMatch = NUMBER_AT_START.exec(slice.slice(index));
+  if (numberMatch === null) return { matched: false, value: null };
+  index += numberMatch[0].length;
+  if (slice[index] === '"' || slice[index] === "'") index += 1;
+  index = skipWhitespace(slice, index);
+  const unitMatch = /^[A-Za-z]+/.exec(slice.slice(index));
+  const unit = unitMatch === null ? undefined : unitMatch[0];
+  const amount = Number(numberMatch[0]);
+  if (!Number.isFinite(amount) || amount < 0) return { matched: true, value: null };
+  if (unit === undefined || /^(?:seconds?|secs?|s)$/i.test(unit)) {
+    return { matched: true, value: new Date(now.getTime() + amount * 1000).toISOString() };
+  }
+  if (/^(?:minutes?|mins?|m)$/i.test(unit)) {
+    return { matched: true, value: new Date(now.getTime() + amount * MINUTE_MS).toISOString() };
+  }
+  if (/^(?:hours?|hrs?|h)$/i.test(unit)) {
+    return { matched: true, value: new Date(now.getTime() + amount * 3_600_000).toISOString() };
+  }
+  return { matched: true, value: null };
+}
+
+function parseRetryAfter(text: string, now: Date): string | null {
+  const keyword = /retry[- ]after/gi;
+  let match: RegExpExecArray | null;
+  while ((match = keyword.exec(text)) !== null) {
+    const start = match.index + match[0].length;
+    const slice = text.slice(start, start + RESET_SLICE_CHARS);
+    const parsed = parseRetryAfterSlice(slice, now);
+    if (parsed.matched) return parsed.value;
+  }
+  return null;
+}
+
 /** Read the reset time from a limit message, or 30 minutes from now when it gives none. */
 export function parseRetryAt(text: string, now: Date): string {
   const normalized = normalizeLimitText(text);
-  const iso = /(?:resets?|reset|try again|available|retry(?:[- ]after)?)\s*(?:at|on|after|until)?\s*:?\s*["']?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)["']?/i.exec(
-    normalized
-  );
-  if (iso?.[1] !== undefined) {
-    const ms = Date.parse(iso[1]);
-    if (Number.isFinite(ms)) return new Date(ms).toISOString();
-  }
+  const iso = parseIsoReset(normalized);
+  if (iso !== null) return iso;
   const relative = /(?:resets?|reset|try again|retry|available)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i.exec(
     normalized
   );
@@ -270,24 +358,8 @@ export function parseRetryAt(text: string, now: Date): string {
       return new Date(now.getTime() + relativeMs(amount, relative[2])).toISOString();
     }
   }
-  const retryAfter = /retry[- ]after\s*:?\s*["']?(\d+(?:\.\d+)?)["']?\s*([A-Za-z]+)?/i.exec(
-    normalized
-  );
-  if (retryAfter?.[1] !== undefined) {
-    const amount = Number(retryAfter[1]);
-    const unit = retryAfter[2];
-    if (Number.isFinite(amount) && amount >= 0) {
-      if (unit === undefined || /^(?:seconds?|secs?|s)$/i.test(unit)) {
-        return new Date(now.getTime() + amount * 1000).toISOString();
-      }
-      if (/^(?:minutes?|mins?|m)$/i.test(unit)) {
-        return new Date(now.getTime() + amount * MINUTE_MS).toISOString();
-      }
-      if (/^(?:hours?|hrs?|h)$/i.test(unit)) {
-        return new Date(now.getTime() + amount * 3_600_000).toISOString();
-      }
-    }
-  }
+  const retryAfter = parseRetryAfter(normalized, now);
+  if (retryAfter !== null) return retryAfter;
   const epoch = parseEpochReset(normalized);
   if (epoch !== null) return epoch;
   const clock = parseClockReset(normalized, now);
@@ -415,7 +487,9 @@ async function probeChat(
 }
 
 async function claudeAuthStatus(): Promise<FallbackAvailability> {
-  const result = await runTracked("claude", ["auth", "status"], {
+  const binary = resolveClaudeBinary();
+  if (binary === null) return { available: false, reason: "Claude Code is not installed" };
+  const result = await runTracked(binary, ["auth", "status"], {
     cwd: process.cwd(),
     timeoutMs: 10_000,
     env: childEnv()

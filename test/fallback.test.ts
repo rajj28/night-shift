@@ -144,4 +144,24 @@ describe("fallback helpers", () => {
     );
     expect(parseRetryAt("HTTP 429 Too Many Requests", now)).toBe("2026-01-01T00:30:00.000Z");
   });
+
+  it("parses quoted reset and retry-after values", () => {
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    expect(parseRetryAt('resets at "2026-01-01T02:00:00Z"', now)).toBe("2026-01-01T02:00:00.000Z");
+    expect(parseRetryAt("retry-after: '120'", now)).toBe("2026-01-01T00:02:00.000Z");
+    expect(parseRetryAt("retry after 2 hours", now)).toBe("2026-01-01T02:00:00.000Z");
+  });
+
+  it("parses hostile reset and retry-after text in linear time", () => {
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    const cases = [
+      "resets" + " ".repeat(100_000) + "x",
+      "retry-after" + " ".repeat(100_000) + "x"
+    ];
+    for (const text of cases) {
+      const started = performance.now();
+      expect(parseRetryAt(text, now)).toBe("2026-01-01T00:30:00.000Z");
+      expect(performance.now() - started).toBeLessThan(1000);
+    }
+  });
 });
