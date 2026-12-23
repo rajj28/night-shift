@@ -1,8 +1,19 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { eventData, extractRepeated, extractSonar, firstNumber, firstString, isRecord } from "./story.ts";
+import { triageCountsFromEvents } from "./triage.ts";
 import type { LedgerEvent } from "./types.ts";
-import type { HeldView, JobView, NightView, RepoView, RestartView, StepView } from "./desk-types.ts";
+import type {
+  CreditAlertView,
+  CreditOutageView,
+  HeldView,
+  JobView,
+  ModelSwitchView,
+  NightView,
+  RepoView,
+  RestartView,
+  StepView
+} from "./desk-types.ts";
 
 export interface RawRun {
   runId: string;
@@ -786,6 +797,72 @@ function repeatedSteps(raw: RawNight, runs: RawRun[]): number | null {
   return anySteps ? total : null;
 }
 
+function extractSwitches(runs: RawRun[]): ModelSwitchView[] {
+  const switches: ModelSwitchView[] = [];
+  for (const run of runs) {
+    for (const event of run.events) {
+      if (event.kind !== "model.switch") continue;
+      const data = eventData(event);
+      switches.push({
+        ts: event.ts,
+        role: firstString(data, ["role"]) ?? "model",
+        from: firstString(data, ["from"]) ?? "main",
+        to: firstString(data, ["to"]) ?? "main",
+        reason: firstString(data, ["reason"]) ?? ""
+      });
+    }
+  }
+  switches.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  return switches;
+}
+
+function extractCredits(runs: RawRun[]): NightView["credits"] {
+  const events = runs
+    .flatMap((run) => run.events)
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  const alerts: CreditAlertView[] = [];
+  const outages: CreditOutageView[] = [];
+  let open: CreditOutageView | null = null;
+  for (const event of events) {
+    const data = eventData(event);
+    if (event.kind === "credits.low") {
+      const estimate = firstNumber(data, ["estimate"]);
+      if (estimate !== null) {
+        const missing = firstNumber(data, ["missingCosts"]);
+        alerts.push({
+          ts: event.ts,
+          estimate,
+          missingCosts: missing !== null ? missing > 0 : data.missingCosts === true,
+          currency: firstString(data, ["currency"]) ?? "INR"
+        });
+      }
+      continue;
+    }
+    if (event.kind === "service.waiting" && firstString(data, ["service"]) === "credits") {
+      const waitMs = firstNumber(data, ["waitMs", "delayMs"]) ?? 0;
+      if (open === null) {
+        open = { startedAt: event.ts, recoveredAt: null, waitedMs: Math.max(0, waitMs), waits: 1 };
+        outages.push(open);
+      } else {
+        open.waitedMs += Math.max(0, waitMs);
+        open.waits += 1;
+      }
+      continue;
+    }
+    if (event.kind === "service.recovered" && firstString(data, ["service"]) === "credits") {
+      if (open !== null) {
+        open.recoveredAt = event.ts;
+        const waitedMs = firstNumber(data, ["waitedMs"]);
+        if (waitedMs !== null) open.waitedMs = Math.max(0, waitedMs);
+        const waits = firstNumber(data, ["waits"]);
+        if (waits !== null) open.waits = waits;
+        open = null;
+      }
+    }
+  }
+  return { alerts, outages };
+}
+
 export function buildView(raw: RawNight, until?: string): NightView | null {
   const shiftEvents = raw.shiftEvents.filter((line) => withinUntil(line.ts, until));
   const runs: RawRun[] = raw.runs.map((run) => ({
@@ -819,6 +896,9 @@ export function buildView(raw: RawNight, until?: string): NightView | null {
     repos,
     jobs,
     restarts: buildRestarts(raw, shiftEvents, runs),
+    credits: extractCredits(runs),
+    switches: extractSwitches(runs),
+    triage: triageCountsFromEvents(runs.flatMap((run) => run.events)),
     repeatedSteps: repeatedSteps(raw, runs),
     unreadableLines: raw.unreadable
   };

@@ -1,13 +1,23 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runTracked, type TrackedResult } from "./children.ts";
+import { isCreditRefusalText } from "./credits.ts";
+import { isBackupLimitText, parseRetryAt } from "./fallback.ts";
 import { briefSection } from "./investigator.ts";
 import { KNOWN_TOKEN_PATTERNS, sanitizeLesson } from "./lessons.ts";
 import { proofFileFor } from "./proof.ts";
 import { REPORTED_BUG_RULE } from "./queue.ts";
 import { matchesStatusPattern } from "./http.ts";
 import { childEnv } from "./worktree.ts";
-import type { BriefFile, CoderPort, CoderRequest, CoderResult, Config, TokenUsage } from "./types.ts";
+import type {
+  BriefFile,
+  CoderPort,
+  CoderProviderConfig,
+  CoderRequest,
+  CoderResult,
+  Config,
+  TokenUsage
+} from "./types.ts";
 
 const PERMISSION_MODE = "auto-approve-ask";
 const PROCESS_GRACE_MS = 500;
@@ -70,6 +80,7 @@ export interface TirionServiceProblem {
   service: string;
   reason: string;
   clearOutage: boolean;
+  creditProblem?: boolean;
 }
 
 export interface TirionRunInfo {
@@ -305,7 +316,11 @@ function toNumber(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function parseUsage(file: TirionResultFile, config: Config): TokenUsage | undefined {
+function parseUsage(
+  file: TirionResultFile,
+  config: Config,
+  provider?: CoderProviderConfig
+): TokenUsage | undefined {
   const turn = file.usage?.turn;
   if (turn === undefined) return undefined;
   const inputTokens = toNumber(turn.input_tokens);
@@ -313,8 +328,20 @@ function parseUsage(file: TirionResultFile, config: Config): TokenUsage | undefi
   const outputTokens = toNumber(turn.output_tokens);
   const usage: TokenUsage = { inputTokens, cachedInputTokens, outputTokens };
   const profile = config.tirion.profiles[config.tirion.modelProfile];
-  if (profile !== undefined) {
-    const pricing = profile.pricing;
+  const includeProvider = provider !== undefined || config.fallback !== undefined;
+  const providerName = provider?.provider ?? profile?.provider;
+  const model = provider?.model ?? profile?.model;
+  if (includeProvider) {
+    if (providerName !== undefined) usage.provider = providerName;
+    if (model !== undefined) usage.model = model;
+    if (provider?.backup === true) usage.backup = provider.name;
+  }
+  if (provider?.planUsage === true) {
+    usage.planUsage = true;
+    return usage;
+  }
+  const pricing = provider?.pricing ?? profile?.pricing;
+  if (pricing !== undefined) {
     const nonCached = Math.max(0, inputTokens - cachedInputTokens);
     const cost =
       (nonCached * pricing.inputPerMillion +
@@ -532,7 +559,21 @@ function failureSummary(
   return noResultReason(info);
 }
 
-function toCoderResult(file: TirionResultFile, changedFiles: string[], config: Config): CoderResult {
+function withBackupLimit(
+  result: CoderResult,
+  provider: CoderProviderConfig | undefined,
+  text: string
+): CoderResult {
+  if (provider?.backup !== true || !isBackupLimitText(text)) return result;
+  return { ...result, backupLimit: true, retryAt: parseRetryAt(text, new Date()) };
+}
+
+function toCoderResult(
+  file: TirionResultFile,
+  changedFiles: string[],
+  config: Config,
+  provider?: CoderProviderConfig
+): CoderResult {
   const completed = file.outcome?.status === "completed";
   const requestLimit = isRequestLimitText(file.error ?? "") || isRequestLimitText(file.final_text ?? "");
   const hasChanges = changedFiles.length > 0;
@@ -540,11 +581,11 @@ function toCoderResult(file: TirionResultFile, changedFiles: string[], config: C
   const summary = completed
     ? (file.final_text ?? "")
     : (lastErrorLines(file.error ?? file.final_text ?? "") || "Tirion failed");
-  const usage = parseUsage(file, config);
+  const usage = parseUsage(file, config, provider);
   const result: CoderResult = { ok, summary, changedFiles };
   if (!completed && hasChanges && !requestLimit) result.note = NOT_COMPLETED_NOTE;
   if (usage !== undefined) result.usage = usage;
-  return result;
+  return ok ? result : withBackupLimit(result, provider, summary);
 }
 
 function usageHasTokens(usage: TirionTurnUsage | undefined): boolean {
@@ -608,7 +649,12 @@ export function classifyTirionServiceProblem(
     if (isProviderRefusal(errorText) || execResult.exitCode === 75) {
       const reason =
         errorText !== "" ? lastErrorLines(errorText) : `Tirion exited with code ${execResult.exitCode}`;
-      return { service: "tirion", reason, clearOutage: true };
+      return {
+        service: "tirion",
+        reason,
+        clearOutage: true,
+        creditProblem: isCreditRefusalText(errorText)
+      };
     }
     if (didWork) return null;
     if (
@@ -623,7 +669,8 @@ export function classifyTirionServiceProblem(
       return {
         service: "tirion",
         reason,
-        clearOutage: isClearOutageText(text) || execResult.exitCode === 75
+        clearOutage: isClearOutageText(text) || execResult.exitCode === 75,
+        creditProblem: isCreditRefusalText(text)
       };
     }
     return null;
@@ -633,10 +680,20 @@ export function classifyTirionServiceProblem(
   if (isRequestLimitText(stderr) || isRequestLimitText(stdout)) return null;
   if (execResult.exitCode === 75) {
     const reason = stderr !== "" ? lastErrorLines(stderr) : "Tirion exited with code 75";
-    return { service: "tirion", reason, clearOutage: true };
+    return {
+      service: "tirion",
+      reason,
+      clearOutage: true,
+      creditProblem: isCreditRefusalText(stderr)
+    };
   }
   if (isProviderRefusal(stderr)) {
-    return { service: "tirion", reason: lastErrorLines(stderr), clearOutage: true };
+    return {
+      service: "tirion",
+      reason: lastErrorLines(stderr),
+      clearOutage: true,
+      creditProblem: isCreditRefusalText(stderr)
+    };
   }
   if (didWork) return null;
   if (
@@ -653,7 +710,8 @@ export function classifyTirionServiceProblem(
     return {
       service: "tirion",
       reason: lastErrorLines(message),
-      clearOutage: isClearOutageText(message)
+      clearOutage: isClearOutageText(message),
+      creditProblem: isCreditRefusalText(message)
     };
   }
   return null;
@@ -671,7 +729,8 @@ function withServiceProblem(
     service: problem.service,
     reason: problem.reason,
     clearOutage: problem.clearOutage,
-    workedSeconds
+    workedSeconds,
+    ...(problem.creditProblem === true ? { creditProblem: true } : {})
   };
 }
 
@@ -728,10 +787,13 @@ function tirionArgs(
     "--timeout",
     String(timeoutSeconds),
     "--session-id",
-    `item-${request.item.id}-try-${request.attempt}`
+    request.provider?.backup === true
+      ? `item-${request.item.id}-try-${request.attempt}-${request.provider.name}`
+      : `item-${request.item.id}-try-${request.attempt}`
   ];
-  if (config.tirion.configSet !== undefined) {
-    args.push("--config-set", config.tirion.configSet);
+  const configSet = request.provider?.configSet ?? config.tirion.configSet;
+  if (configSet !== undefined) {
+    args.push("--config-set", configSet);
   }
   if (config.tirion.maxModelRequests !== undefined) {
     args.push("--max-model-requests", String(config.tirion.maxModelRequests));
@@ -751,7 +813,7 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
   if (existing !== null) {
     const changed = await changedFiles(request.workspace.path);
     if (!changed.ok) return { ok: false, summary: changed.summary ?? "git status failed", changedFiles: [] };
-    const result = toCoderResult(existing, changed.files, config);
+    const result = toCoderResult(existing, changed.files, config, request.provider);
     const noRun = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
     const problem = classifyTirionServiceProblem(
       existing,
@@ -761,7 +823,8 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
     );
     if (problem !== null) {
       rmSync(resultPath, { force: true });
-      return withServiceProblem({ ...result, summary: problem.reason }, problem, 0);
+      const failed = withBackupLimit({ ...result, summary: problem.reason }, request.provider, problem.reason);
+      return withServiceProblem(failed, problem, 0);
     }
     return result;
   }
@@ -769,11 +832,17 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
 
   writeFileSync(taskPath, buildTask(request, config));
   const timeoutSeconds = Math.max(1, Math.ceil(config.limits.itemTimeoutMs / 1000));
+  const tirionEnv = childEnv({ keepTirion: true });
+  const keyEnv = request.provider?.keyEnv;
+  if (keyEnv !== undefined) {
+    const key = process.env[keyEnv];
+    if (key !== undefined && key.trim() !== "") tirionEnv[keyEnv] = key;
+  }
   const runTirion = (resumeExisting: boolean): Promise<TrackedResult> =>
     runTracked("tirion", tirionArgs(config, request, taskPath, resultPath, timeoutSeconds, resumeExisting), {
       cwd: dir,
       timeoutMs: config.limits.itemTimeoutMs + PROCESS_GRACE_MS,
-      env: childEnv({ keepTirion: true })
+      env: tirionEnv
     });
   let workedSeconds = 0;
   const runOnce = async (
@@ -801,13 +870,14 @@ async function fix(config: Config, request: CoderRequest): Promise<CoderResult &
   const info = runInfoFor(execResult, workedSeconds, existsSync(resultPath));
   const problem = classifyTirionServiceProblem(parsed, execResult, changed.files, info);
   if (problem !== null) {
-    const usage = parsed === null ? undefined : parseUsage(parsed, config);
+    const usage = parsed === null ? undefined : parseUsage(parsed, config, request.provider);
     if (existsSync(resultPath)) rmSync(resultPath, { force: true });
     const result: CoderResult = { ok: false, summary: problem.reason, changedFiles: changed.files };
     if (usage !== undefined) result.usage = usage;
-    return withServiceProblem(result, problem, workedSeconds);
+    const failed = withBackupLimit(result, request.provider, problem.reason);
+    return withServiceProblem(failed, problem, workedSeconds);
   }
-  if (parsed !== null) return toCoderResult(parsed, changed.files, config);
+  if (parsed !== null) return toCoderResult(parsed, changed.files, config, request.provider);
   return { ok: false, summary: failureSummary(parsed, execResult, info), changedFiles: changed.files };
 }
 

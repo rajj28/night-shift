@@ -1,7 +1,10 @@
 import { basename } from "node:path";
+import { creditWaitMs, creditsFromEvents, estimateCredits } from "./credits.ts";
 import { latestProofForItem, repoFromEvents, type ProofRecord } from "./proof.ts";
 import { isInfrastructureProblem, lessonKey } from "./lessons.ts";
-import type { LedgerEvent } from "./types.ts";
+import { formatDuration } from "./night-log.ts";
+import { renderTriageSection } from "./triage.ts";
+import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 export const NOT_RECORDED = "not recorded";
 
@@ -41,6 +44,10 @@ export interface UsageTotals {
   cachedInputTokens: number;
   outputTokens: number;
   costInr: number | null;
+  provider?: string;
+  model?: string;
+  backup?: string;
+  planUsage?: boolean;
 }
 
 export interface SonarCounts {
@@ -394,7 +401,12 @@ export function extractUsage(event: LedgerEvent): UsageTotals | null {
     return null;
   }
   const costInr = typeof usage.costInr === "number" && Number.isFinite(usage.costInr) ? usage.costInr : null;
-  return { inputTokens, cachedInputTokens, outputTokens, costInr };
+  const result: UsageTotals = { inputTokens, cachedInputTokens, outputTokens, costInr };
+  if (typeof usage.provider === "string" && usage.provider !== "") result.provider = usage.provider;
+  if (typeof usage.model === "string" && usage.model !== "") result.model = usage.model;
+  if (typeof usage.backup === "string" && usage.backup !== "") result.backup = usage.backup;
+  if (usage.planUsage === true) result.planUsage = true;
+  return result;
 }
 
 export function sumUsage(events: LedgerEvent[]): UsageTotals | null {
@@ -433,6 +445,8 @@ export function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
       existing.totalMs += Math.max(0, waitMs);
     }
   }
+  const credits = waits.get("credits");
+  if (credits !== undefined) credits.totalMs = creditWaitMs(events);
   return [...waits.values()].sort((a, b) => a.service.localeCompare(b.service));
 }
 
@@ -538,6 +552,114 @@ export function formatCost(cost: number | null): string {
 
 export function formatTokens(value: number | null): string {
   return value === null ? NOT_RECORDED : String(value);
+}
+
+export interface ModelUsageSummary {
+  provider: string;
+  model: string;
+  backup: string | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costInr: number | null;
+  planUsage: boolean;
+}
+
+/** Sum usage per provider and model, keeping backup costs apart from the main provider. */
+export function extractModelUsage(events: LedgerEvent[]): ModelUsageSummary[] {
+  const groups = new Map<string, ModelUsageSummary>();
+  for (const event of events) {
+    const usage = extractUsage(event);
+    if (usage === null) continue;
+    const provider = usage.provider ?? "main";
+    const model = usage.model ?? "main";
+    const backup = usage.backup ?? null;
+    const planUsage = usage.planUsage === true;
+    const key = `${provider}\u0000${model}\u0000${backup ?? ""}\u0000${planUsage ? "plan" : "cost"}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = {
+        provider,
+        model,
+        backup,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        costInr: 0,
+        planUsage
+      };
+      groups.set(key, group);
+    }
+    group.inputTokens += usage.inputTokens;
+    group.cachedInputTokens += usage.cachedInputTokens;
+    group.outputTokens += usage.outputTokens;
+    if (planUsage || usage.costInr === null) group.costInr = null;
+    else if (group.costInr !== null) group.costInr += usage.costInr;
+  }
+  return [...groups.values()];
+}
+
+function formatModelTime(ts: string): string {
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return ts;
+  const date = new Date(ms);
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absolute = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} ${offset}`;
+}
+
+function modelRoleLabel(role: string): string {
+  if (role === "coder") return "Coder";
+  if (role === "agents") return "Omega agents";
+  return role;
+}
+
+function modelCostText(group: ModelUsageSummary): string {
+  if (group.planUsage) return "plan usage (unknown)";
+  if (group.costInr === null) return NOT_RECORDED;
+  return `${group.costInr.toFixed(2)} INR`;
+}
+
+/** Render the Models section: switches and usage per provider and model. */
+export function renderModelSection(events: LedgerEvent[]): string {
+  const switches = events.filter((event) => event.kind === "model.switch");
+  const usage = extractModelUsage(events);
+  const hasModelUsage = usage.some(
+    (group) =>
+      group.provider !== "main" ||
+      group.model !== "main" ||
+      group.backup !== null ||
+      group.planUsage
+  );
+  if (switches.length === 0 && !hasModelUsage) return "";
+  const lines: string[] = ["## Models", ""];
+  for (const event of switches) {
+    const data = eventData(event);
+    const role = firstString(data, ["role"]) ?? "model";
+    const from = firstString(data, ["from"]) ?? "main";
+    const to = firstString(data, ["to"]) ?? "main";
+    const reason = firstString(data, ["reason"]);
+    const time = formatModelTime(event.ts);
+    const action =
+      to === "main"
+        ? `${modelRoleLabel(role)} went back to main`
+        : `${modelRoleLabel(role)} switched from ${from} to ${to}`;
+    lines.push(`- ${time}: ${action}${reason === null ? "" : ` (${reason})`}.`);
+  }
+  if (usage.length > 0) {
+    if (switches.length > 0) lines.push("");
+    lines.push("Usage by provider and model:");
+    for (const group of usage) {
+      const backupPart = group.backup === null ? "" : ` (backup ${group.backup})`;
+      lines.push(
+        `- ${group.provider} / ${group.model}${backupPart}: ${group.inputTokens} input, ${group.cachedInputTokens} cached, ${group.outputTokens} output, cost ${modelCostText(group)}`
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 export function formatPr(item: MergedItem): string {
@@ -1264,6 +1386,23 @@ export function renderLessonEntries(events: LedgerEvent[]): string[] {
   return renderLessonEntriesFor([events]);
 }
 
+export function creditNumberLines(credits: CreditsConfig | null, events: LedgerEvent[]): string[] {
+  const waitMs = creditWaitMs(events);
+  const waitLine =
+    events.length === 0
+      ? `- Time lost waiting for credits: ${NOT_RECORDED}`
+      : `- Time lost waiting for credits: ${formatDuration(waitMs)}`;
+  if (credits === null) {
+    return [`- Model credits left (estimate): ${NOT_RECORDED}`, waitLine];
+  }
+  const estimate = estimateCredits(credits, [events]);
+  const missing = estimate.missingCosts > 0 ? " (some steps have no recorded cost)" : "";
+  return [
+    `- Model credits left (estimate): ${estimate.estimate.toFixed(2)} INR${missing}`,
+    waitLine
+  ];
+}
+
 export function renderNumberLines(events: LedgerEvent[]): string[] {
   const hasEvents = events.length > 0;
   const mergedCount = hasEvents ? extractMerged(events).length : null;
@@ -1278,6 +1417,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
   const usage = sumUsage(events);
   const sonar = extractSonar(events);
   const repeated = extractRepeated(events);
+  const credits = creditsFromEvents(events);
   const lines = [
     `- Merged: ${formatCount(mergedCount)}`,
     `- Real bugs fixed: ${formatCount(counts?.real ?? null)}`,
@@ -1291,6 +1431,7 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ...creditNumberLines(credits, events),
     `- Time the crew was running: ${formatHours(runningHours)}`,
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`
@@ -1728,6 +1869,10 @@ export function buildMorningReport(events: LedgerEvent[], runId: string): string
       ""
     );
   }
+  const modelSection = renderModelSection(events);
+  if (modelSection !== "") parts.push(modelSection, "");
+  const triageSection = renderTriageSection(events);
+  if (triageSection !== "") parts.push(triageSection, "");
   const needsHumanEntries = renderNeedsHumanEntries(events);
   if (needsHumanEntries.length > 0) {
     parts.push("## Needs you", "", ...needsHumanEntries, "");

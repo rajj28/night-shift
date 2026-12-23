@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { creditsFromEvents, readCreditsConfig } from "./credits.ts";
 import { openLedger } from "./ledger.ts";
 import { compareStrings } from "./queue.ts";
 import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
+import { renderTriageSection } from "./triage.ts";
 import {
   NOT_RECORDED,
   buildMorningReport,
@@ -13,6 +15,7 @@ import {
   computeRunningHours,
   countCrashes,
   countReviewerSendBacks,
+  creditNumberLines,
   eventData,
   extractFailures,
   extractMerged,
@@ -30,6 +33,7 @@ import {
   renderFailureEntries,
   renderFalseAlarms,
   renderLessonEntriesFor,
+  renderModelSection,
   renderNeedsHumanEntries,
   renderRealBugsFixed,
   renderServiceWaitLines,
@@ -41,7 +45,7 @@ import {
   sumUsage
 } from "./story.ts";
 import type { RepeatedWork, StoryContext } from "./story.ts";
-import type { LedgerEvent } from "./types.ts";
+import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 /** Write runs/<runId>/MORNING.md from the run ledger and return its markdown. */
 export function writeMorningReport(runDir: string): string {
@@ -419,6 +423,15 @@ function renderNightWrongLines(nightEvents: NightEvent[], targetEvents: LedgerEv
   return entries.map((entry) => entry.text);
 }
 
+function creditsFromShiftEvents(shiftEvents: ShiftEvent[]): CreditsConfig | null {
+  for (const event of shiftEvents) {
+    if (event.kind !== "shift.started") continue;
+    const credits = readCreditsConfig(eventData(event).credits);
+    if (credits !== null) return credits;
+  }
+  return null;
+}
+
 function buildShiftMorningReport(
   shiftDir: string,
   shiftEvents: ShiftEvent[],
@@ -460,6 +473,7 @@ function buildShiftMorningReport(
   const crashes = combined.crashes;
   const allEvents = data.flatMap((entry) => entry.events);
   const sentBackCount = hasEvents ? countReviewerSendBacks(allEvents) : null;
+  const credits = creditsFromShiftEvents(shiftEvents) ?? creditsFromEvents(allEvents);
   const usage = sumUsage(allEvents);
   const runningValues = data
     .map((entry) => computeRunningHours(entry.events))
@@ -502,6 +516,10 @@ function buildShiftMorningReport(
       ""
     );
   }
+  const modelSection = renderModelSection(allEvents);
+  if (modelSection !== "") parts.push(modelSection, "");
+  const triageSection = renderTriageSection(allEvents);
+  if (triageSection !== "") parts.push(triageSection, "");
   const wrongLines = [
     ...data.flatMap((entry) => renderFailureEntries(entry.events, entry.repo)),
     ...renderTargetFailureEntries(shiftEvents, targets),
@@ -530,6 +548,7 @@ function buildShiftMorningReport(
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ...creditNumberLines(credits, allEvents),
     `- Time the crew was running: ${formatHours(runningHours)}`,
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`
@@ -628,6 +647,13 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const minutes = Math.round(waitedMs / 60_000);
       return `${service} is back after ${waits} pause${waits === 1 ? "" : "s"}, about ${minutes} min`;
     }
+    case "credits.low": {
+      const estimate = firstNumber(data, ["estimate"]);
+      const missing = firstNumber(data, ["missingCosts"]) ?? 0;
+      const amount = estimate === null ? NOT_RECORDED : `${estimate.toFixed(2)} INR`;
+      const note = missing > 0 ? ", some steps have no recorded cost" : "";
+      return `model credits low: about ${amount} left (estimate)${note}`;
+    }
     case "scan.started": {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";
       return `started ${kind} scan`;
@@ -660,6 +686,52 @@ function describeLedgerEvent(event: LedgerEvent): string {
         settle = ", counts not settled";
       }
       return `finished ${kind} scan: ${result}${settle}${reason === null ? "" : ` (${reason})`}`;
+    }
+    case "model.switch": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const from = firstString(data, ["from"]) ?? "main";
+      const to = firstString(data, ["to"]) ?? "main";
+      const reason = firstString(data, ["reason"]);
+      const action =
+        to === "main"
+          ? `${role} went back to main`
+          : `${role} switched from ${from} to ${to}`;
+      return `${action}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "model.skip": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const backup = firstString(data, ["backup"]) ?? "backup";
+      const reason = firstString(data, ["reason"]);
+      return `skipped ${backup} for ${role}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "model.probe": {
+      const role = firstString(data, ["role"]) ?? "model";
+      const reason = firstString(data, ["reason"]);
+      if (data.ok === true) return `main provider works for ${role}`;
+      return `main provider still failing for ${role}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "triage.started": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const total = firstNumber(data, ["total"]);
+      return `triage started for ${repo}${total === null ? "" : `: ${total} open bug reports`}`;
+    }
+    case "triage.batch": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const numbers = Array.isArray(data.numbers) ? data.numbers.length : 0;
+      return `triage sorted ${numbers} bug report${numbers === 1 ? "" : "s"} for ${repo}`;
+    }
+    case "triage.finished": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const reason = firstString(data, ["reason"]);
+      if (data.stopped === true) {
+        return `triage stopped for ${repo}${reason === null ? "" : `: ${reason}`}`;
+      }
+      return `triage finished for ${repo}`;
+    }
+    case "triage.note": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const reason = firstString(data, ["reason"]);
+      return `triage note for ${repo}${reason === null ? "" : `: ${reason}`}`;
     }
     default:
       return event.kind;

@@ -176,9 +176,52 @@
       "symptom": "zeta(-6) returns 0.000108 and zeta(-8) returns 0.1003, both must be 0; zeta(-7.5) returns 0.02228, correct 0.00326903957260022; zeta(-9.0686) returns 3.2065, correct -0.00775027580602894."
     }
   ],
+  "triage": {
+    "repo": "josdejong/mathjs",
+    "label": "bug",
+    "max": 60
+  },
   "investigator": {
     "baseUrl": "https://api.sarvam.ai/v2"
   },
+  "fallback": [
+    {
+      "name": "claude-code",
+      "coder": {
+        "configSet": "night-shift-coder-claude",
+        "model": "claude-haiku-5-5"
+      },
+      "agents": {
+        "kind": "claude-code",
+        "model": "claude-haiku-5-5"
+      }
+    },
+    {
+      "name": "nvidia",
+      "coder": {
+        "configSet": "night-shift-coder-nvidia",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      },
+      "agents": {
+        "kind": "chat",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "keyEnv": "NVIDIA_API_KEY",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      }
+    }
+  ],
   "paths": {
     "stateDir": "state/mathjs",
     "runsDir": "runs",

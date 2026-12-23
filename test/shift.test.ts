@@ -585,6 +585,27 @@ describe("loadShiftConfig", () => {
       "knex"
     ]);
   });
+
+  it("validates the optional credits block in shift.json", () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const credits = { balance: 100, readAt: "2026-01-01T00:00:00.000Z", alertAt: 20, currency: "INR" };
+    const path = join(root, "credits.json");
+    writeFileSync(path, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits }));
+    expect(loadShiftConfig(path).config.credits).toEqual(credits);
+
+    const badCurrency = join(root, "bad-currency.json");
+    writeFileSync(badCurrency, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, currency: "USD" } }));
+    expect(() => loadShiftConfig(badCurrency)).toThrow(/credits.currency/);
+
+    const badReadAt = join(root, "bad-read-at.json");
+    writeFileSync(badReadAt, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, readAt: "yesterday" } }));
+    expect(() => loadShiftConfig(badReadAt)).toThrow(/credits.readAt/);
+
+    const badBalance = join(root, "bad-balance.json");
+    writeFileSync(badBalance, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, balance: -1 } }));
+    expect(() => loadShiftConfig(badBalance)).toThrow(/credits.balance/);
+  });
 });
 
 describe("runShift", () => {

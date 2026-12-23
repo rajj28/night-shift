@@ -7,7 +7,10 @@ import {
   chatCompletionsModel
 } from "@future-agi/omega-core";
 import type { ModelProvider } from "@future-agi/omega-core";
+import { createClaudeCodeProvider } from "./claude-code.ts";
 import { readSecret } from "./config.ts";
+import { isCreditRefusalError } from "./credits.ts";
+import { isBackupLimitText, mainAgentsProvider, parseRetryAt } from "./fallback.ts";
 import {
   MAX_TOOL_CALLS,
   REPORTED_BUG_MAX_TOOL_CALLS,
@@ -23,7 +26,8 @@ import {
   readStringArray,
   redactExact,
   wrapProvider,
-  type CallState
+  type CallState,
+  type UsageMeta
 } from "./investigator.ts";
 import { REPORTED_BUG_RULE } from "./queue.ts";
 import type {
@@ -157,12 +161,19 @@ function parseReview(content: string, key: string | undefined): ParsedReview {
   return { ok: true, verdict, reason, findings };
 }
 
+interface ReviewFailureExtra {
+  creditProblem?: boolean;
+  backupLimit?: boolean;
+  retryAt?: string;
+}
+
 function failedReview(
   started: number,
   reason: string,
   key: string | undefined,
   state: CallState,
-  usage: TokenUsage | undefined
+  usage: TokenUsage | undefined,
+  extra: ReviewFailureExtra = {}
 ): ReviewResult {
   return {
     ok: false,
@@ -170,7 +181,10 @@ function failedReview(
     modelCalls: state.calls,
     toolCalls: state.toolCalls,
     durationMs: Date.now() - started,
-    ...(usage !== undefined ? { usage } : {})
+    ...(usage !== undefined ? { usage } : {}),
+    ...(extra.creditProblem === true ? { creditProblem: true } : {}),
+    ...(extra.backupLimit === true ? { backupLimit: true } : {}),
+    ...(extra.retryAt !== undefined ? { retryAt: extra.retryAt } : {})
   };
 }
 
@@ -205,19 +219,50 @@ async function review(
   const maxModelCalls = isReportedBug ? invConfig.maxModelCalls * 2 : invConfig.maxModelCalls;
   const timeoutMs = isReportedBug ? invConfig.timeoutMs * 2 : invConfig.timeoutMs;
   const state: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
+  const selection = request.provider ?? mainAgentsProvider(config);
+  const includeProvider = config.fallback !== undefined || request.provider !== undefined;
+  const meta: UsageMeta = {
+    provider: selection.provider,
+    model: selection.model,
+    includeProvider,
+    ...(selection.backup === true ? { backup: selection.name } : {}),
+    ...(selection.kind === "claude-code" ? { planUsage: true } : {}),
+    ...(selection.pricing !== undefined ? { pricing: selection.pricing } : {})
+  };
   let key: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const controller = new AbortController();
   try {
-    if (options.provider === undefined) {
-      key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
-    } else {
+    let baseProvider: ModelProvider;
+    if (options.provider !== undefined) {
       key = options.apiKey;
-    }
-    const rootReal = await fs.realpath(request.workspace.path);
-    const baseProvider =
-      options.provider ??
-      chatCompletionsModel({
+      baseProvider = options.provider;
+    } else if (selection.kind === "claude-code") {
+      baseProvider = createClaudeCodeProvider({
+        model: selection.model,
+        timeoutMs
+      });
+    } else if (selection.kind === "chat") {
+      const keyEnv = selection.keyEnv;
+      if (keyEnv === undefined) {
+        return failedReview(started, "backup key variable is not configured", key, state, undefined);
+      }
+      const envKey = process.env[keyEnv];
+      if (envKey === undefined || envKey.trim() === "") {
+        return failedReview(started, `${keyEnv} is not set`, key, state, undefined);
+      }
+      key = envKey;
+      baseProvider = chatCompletionsModel({
+        id: selection.provider,
+        baseUrl: selection.baseUrl ?? invConfig.baseUrl,
+        model: selection.model,
+        apiKey: key,
+        timeoutMs,
+        retry: false
+      });
+    } else {
+      key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
+      baseProvider = chatCompletionsModel({
         id: profile.provider,
         baseUrl: invConfig.baseUrl,
         model: profile.model,
@@ -225,6 +270,8 @@ async function review(
         timeoutMs,
         retry: false
       });
+    }
+    const rootReal = await fs.realpath(request.workspace.path);
     const provider = wrapProvider(baseProvider, maxModelCalls, state);
     const tools = new ToolRegistry();
     for (const definition of createReadOnlyTools(rootReal, controller.signal, key, state)) {
@@ -260,9 +307,12 @@ async function review(
     });
     const out = await Promise.race([runPromise, timeoutPromise]);
     const parsed = parseReview(contentToString(out.content), key);
-    const usage = finalUsage(state.usage, undefined, profile);
+    const usage = finalUsage(state.usage, undefined, meta);
     if (!parsed.ok) {
-      return failedReview(started, parsed.reason, key, state, usage);
+      const limit = selection.backup === true && isBackupLimitText(parsed.reason);
+      return failedReview(started, parsed.reason, key, state, usage, {
+        ...(limit ? { backupLimit: true, retryAt: parseRetryAt(parsed.reason, new Date()) } : {})
+      });
     }
     return {
       ok: true,
@@ -275,8 +325,13 @@ async function review(
       ...(usage !== undefined ? { usage } : {})
     };
   } catch (error) {
-    const usage = finalUsage(state.usage, undefined, profile);
-    return failedReview(started, errorMessage(error), key, state, usage);
+    const message = errorMessage(error);
+    const usage = finalUsage(state.usage, undefined, meta);
+    const limit = selection.backup === true && isBackupLimitText(message);
+    return failedReview(started, message, key, state, usage, {
+      ...(isCreditRefusalError(error) ? { creditProblem: true } : {}),
+      ...(limit ? { backupLimit: true, retryAt: parseRetryAt(message, new Date()) } : {})
+    });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     controller.abort();

@@ -95,6 +95,7 @@ describe("loadConfig", () => {
       timeoutMs: 120000
     });
     expect(config.paths.targetDir).toBe("../moment-fork");
+    expect(config.triage).toBeUndefined();
     expect(config.tirion.modelProfile).toBe("sarvam");
     expect(config.tirion.configSet).toBe("night-shift-coder");
     expect(config.tirion.maxModelRequests).toBe(60);
@@ -235,6 +236,7 @@ describe("loadConfig", () => {
     }
     expect(knex.paths.stateDir).toBe("state/knex");
     expect(knex.paths.targetDir).toBe("../knex-fork");
+    expect(knex.triage).toBeUndefined();
 
     const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
     expect(nodemailer.target).toEqual({
@@ -280,6 +282,7 @@ describe("loadConfig", () => {
     expect(nodemailer.rules.allow.some((rule) => rule.startsWith("javascript:"))).toBe(false);
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
+    expect(nodemailer.triage).toBeUndefined();
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     expect(knex.paths.linkNodeModules).toBe(true);
 
@@ -329,6 +332,11 @@ describe("loadConfig", () => {
       title: "isPrime calls some large composite numbers prime",
       file: "src/function/utils/isPrime.js",
       symptom: expect.stringContaining("math.isPrime")
+    });
+    expect(mathjs.triage).toEqual({
+      repo: "josdejong/mathjs",
+      label: "bug",
+      max: 60
     });
     expect(mathjs.investigator).toEqual({
       baseUrl: "https://api.sarvam.ai/v2",
@@ -668,6 +676,47 @@ describe("loadConfig", () => {
       entry.reports = { number: 3829 };
     });
     expect(() => loadConfig(writeConfig(dir, notArray))).toThrow(/reports must be an array/);
+  });
+
+  it("parses triage and rejects invalid triage settings", () => {
+    const dir = tempDir();
+    const withTriage = (mutate: (config: Record<string, unknown>) => void): Record<string, unknown> => {
+      const config = validConfig();
+      config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+      mutate(config);
+      return config;
+    };
+
+    const loaded = loadConfig(writeConfig(dir, withTriage(() => undefined)));
+    expect(loaded.triage).toEqual({ repo: "josdejong/mathjs", label: "bug", max: 60 });
+    expect(loadConfig(writeConfig(dir, validConfig())).triage).toBeUndefined();
+
+    for (const max of [1, 100]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).max = max;
+      });
+      expect(loadConfig(writeConfig(dir, config)).triage?.max).toBe(max);
+    }
+    for (const max of [0, -1, 101, 1.5, "60"]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).max = max;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/triage\.max/);
+    }
+    for (const repo of ["", "mathjs", "a/b/c", "a /b", "a/ b"]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).repo = repo;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/triage\.repo/);
+    }
+    const noLabel = withTriage((entry) => {
+      (entry.triage as Record<string, unknown>).label = " ";
+    });
+    expect(() => loadConfig(writeConfig(dir, noLabel))).toThrow(/triage\.label/);
+    const notObject = withTriage((entry) => {
+      entry.triage = "mathjs";
+    });
+    expect(() => loadConfig(writeConfig(dir, notObject))).toThrow(/triage must be an object/);
   });
 
   it("loads the optional investigator section with defaults", () => {

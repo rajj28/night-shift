@@ -1008,6 +1008,115 @@ describe("writeMorningReport", () => {
     expect(writeMorningReport(dir)).not.toContain("## Bugs proven");
   });
 
+  it("writes the Bug reports sorted section with counts, sorted rows, escaped titles and picked reports", () => {
+    const dir = join(tempDir(), "run-1");
+    const hostileTitle = "# Heading <script>alert(1)</script> [link](https://example.com) | pipe";
+    const reports = [
+      { number: 10, title: "not a bug" },
+      { number: 11, title: "ready other" },
+      { number: 12, title: "ready wrong" },
+      { number: 13, title: hostileTitle }
+    ];
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started" }),
+      event({
+        agent: "triage",
+        kind: "triage.started",
+        data: { repo: "josdejong/mathjs", label: "bug", max: 60, total: 4, reports, picked: [12] }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [10, 11, 12, 13],
+          reports,
+          answers: [
+            { number: 10, kind: "not-a-bug", severity: "other", why: "Expected." },
+            { number: 11, kind: "ready", file: "src/a.js", severity: "other", why: "Ready other." },
+            { number: 12, kind: "ready", file: "src/b.js", severity: "wrong result", why: "Ready wrong." },
+            { number: 13, kind: "needs-info", severity: "other", why: "No steps." }
+          ],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1,
+          usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+        }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 4, stopped: false }
+      }),
+      event({ itemId: "reported-bug-12", agent: "gatekeeper", kind: "item.merged", data: {} }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+    expect(markdown).toContain("## Bug reports sorted");
+    expect(markdown).toContain("ready: 2, duplicate: 0, needs-info: 1, not-a-bug: 1, not sorted: 0");
+    expect(markdown).toContain("| Number | Title | Kind | Likely file | Why |");
+    const rows = markdown.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(rows.map((line) => line.split("|")[1]?.trim())).toEqual(["12", "11", "13", "10"]);
+    expect(markdown).toContain("picked by a person");
+    expect(markdown).toContain("result: merged");
+    expect(markdown).not.toContain("<script>");
+    expect(markdown).not.toContain("[link](");
+    expect(markdown).toContain("&lt;script&gt;");
+    expect(markdown).toContain("\\[link\\]");
+    expect(markdown).toContain("\\|");
+    expect(markdown).not.toContain("#12");
+    expect(markdown).not.toContain("github.com/josdejong/mathjs/issues");
+    expect(markdown).toContain("- Input tokens: 100");
+  });
+
+  it("includes the Bug reports sorted section in a shift report", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-1");
+    const runDir = join(root, "run-1");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-12-22T03:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-1",
+        data: { targets: [{ repo: "mathjs", runId: "run-1", runDir }] }
+      })}\n`
+    );
+    writeLedger(runDir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "mathjs" } }),
+      event({
+        agent: "triage",
+        kind: "triage.started",
+        data: { repo: "josdejong/mathjs", reports: [{ number: 1, title: "one" }], picked: [] }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [1],
+          reports: [{ number: 1, title: "one" }],
+          answers: [{ number: 1, kind: "ready", file: "src/a.js", severity: "wrong result", why: "Wrong." }],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1
+        }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 1, stopped: false }
+      }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("## Bug reports sorted");
+    expect(markdown).toContain("| 1 | one | ready | src/a.js | Wrong. |");
+  });
+
   it("reports a SIGKILLed crew process and its automatic restart", () => {
     const root = tempDir();
     const shiftDir = join(root, "shift-kill");

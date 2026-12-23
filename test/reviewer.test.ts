@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { functionModel, toolOutputs } from "@future-agi/omega-core/testing";
+import { estimateCredits } from "../src/credits.ts";
 import { createOmegaReviewer } from "../src/reviewer.ts";
 import { REPORTED_BUG_RULE } from "../src/queue.ts";
 import type { Config, InvestigatorConfig, Item, ReviewRequest, Workspace } from "../src/types.ts";
@@ -430,5 +431,115 @@ describe("createOmegaReviewer", () => {
     expect(second.ok).toBe(true);
     expect(second.usage).toBeUndefined();
     expect("usage" in second).toBe(false);
+  });
+
+  it("records provider and model usage that counts in the credit estimate for the main provider", async () => {
+    const root = setupSource();
+    const config = makeConfig(root);
+    config.fallback = [
+      { name: "claude-code", agents: { kind: "claude-code", model: "claude-haiku-5-5" } }
+    ];
+    const model = functionModel({
+      respond: () => ({
+        content: JSON.stringify(APPROVE),
+        usage: {
+          inputTokens: 1000,
+          cacheReadInputTokens: 200,
+          outputTokens: 100,
+          reasoningTokens: 50,
+          totalTokens: 1150
+        }
+      })
+    });
+    const result = await createOmegaReviewer(config, { provider: model }).review(
+      makeRequest(root)
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.usage).toEqual({
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 150,
+      costInr: 0.0195,
+      provider: "sarvam",
+      model: "deepseekv4.1-flash-1214"
+    });
+    const estimate = estimateCredits(
+      { balance: 10, readAt: "2026-01-01T00:00:00.000Z", alertAt: 5, currency: "INR" },
+      [
+        [
+          {
+            ts: "2026-01-01T00:01:00.000Z",
+            runId: "run-1",
+            agent: "reviewer",
+            kind: "step.finished",
+            step: "review",
+            data: { ok: true, usage: result.usage }
+          }
+        ]
+      ]
+    );
+    expect(estimate.spent).toBeCloseTo(0.0195);
+    expect(estimate.missingCosts).toBe(0);
+  });
+
+  it("records plan usage and no cost for a Claude Code backup", async () => {
+    const root = setupSource();
+    const config = makeConfig(root);
+    config.fallback = [
+      { name: "claude-code", agents: { kind: "claude-code", model: "claude-haiku-5-5" } }
+    ];
+    const model = functionModel({
+      respond: () => ({
+        content: JSON.stringify(APPROVE),
+        usage: {
+          inputTokens: 1000,
+          cacheReadInputTokens: 200,
+          outputTokens: 100,
+          reasoningTokens: 50,
+          totalTokens: 1150
+        }
+      })
+    });
+    const result = await createOmegaReviewer(config, { provider: model }).review(
+      makeRequest(root, {
+        provider: {
+          name: "claude-code",
+          kind: "claude-code",
+          provider: "claude-code",
+          model: "claude-haiku-5-5",
+          backup: true
+        }
+      })
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.usage).toEqual({
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 150,
+      provider: "claude-code",
+      model: "claude-haiku-5-5",
+      backup: "claude-code",
+      planUsage: true
+    });
+    expect(result.usage?.costInr).toBeUndefined();
+  });
+
+  it("marks a credit refusal from the provider", async () => {
+    const root = setupSource();
+    const failing = functionModel({
+      respond: () => {
+        throw Object.assign(new Error("HTTP 402 Payment Required: Insufficient credits"), {
+          status: 402
+        });
+      }
+    });
+    const result = await createOmegaReviewer(makeConfig(root), { provider: failing }).review(
+      makeRequest(root)
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.creditProblem).toBe(true);
   });
 });

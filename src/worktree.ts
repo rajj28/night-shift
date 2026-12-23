@@ -728,6 +728,23 @@ async function cleanup(
   await removeWorktree(repoRoot, workspace.path);
 }
 
+async function resetToBase(
+  config: Config,
+  repoRoot: string,
+  item: Item,
+  pins: PinStore
+): Promise<void> {
+  const workspace = workspaceFor(config, repoRoot, item);
+  const pin = await requirePin(pins, repoRoot, item, workspace);
+  const wt = await assertOurWorktree(repoRoot, workspace.path);
+  await clearStaleGitLocks(workspace.path);
+  await git(wt.path, wtArgs(wt, ["reset", "--hard", pin.base]));
+  await git(wt.path, wtArgs(wt, ["clean", "-ffd"]));
+  pin.approved = undefined;
+  pin.last = undefined;
+  pins.save(item.id, pin);
+}
+
 async function prepareProof(
   config: Config,
   repoRoot: string,
@@ -885,6 +902,7 @@ export function createWorkspace(config: Config, options: WorkspaceOptions = {}):
     copyProofFile: (item, relativePath) => copyProofFile(config, repoRoot(), item, relativePath),
     runProof: (item, command, timeoutMs) => runProof(config, repoRoot(), item, command, timeoutMs),
     cleanupProof: (item) => cleanupProof(config, repoRoot(), item),
-    proofFileExists: (item, relativePath) => proofFileExists(config, repoRoot(), item, relativePath)
+    proofFileExists: (item, relativePath) => proofFileExists(config, repoRoot(), item, relativePath),
+    reset: (item) => resetToBase(config, repoRoot(), item, pins)
   };
 }
