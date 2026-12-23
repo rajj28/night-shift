@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runDesk, type DeskOptions } from "../src/desk.ts";
+import { buildNotes, buildTickets } from "../src/desk-notes.ts";
+import type { NightView } from "../src/desk-types.ts";
 import { compareStrings } from "../src/queue.ts";
 
 const dirs: string[] = [];
@@ -266,6 +268,64 @@ describe("runDesk", () => {
     expect(readdirSync(join(f.nightDir, "desk")).sort(compareStrings)).toEqual(["outbox.jsonl"]);
   });
 
+  it("shows one line with the triage counts in the finished note", async () => {
+    const f = await setup();
+    const ledgerPath = join(f.nightDir, "ledger.jsonl");
+    const existing = readFileSync(ledgerPath, "utf8");
+    const triageEvents = [
+      {
+        ts: "2026-01-01T22:11:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.started",
+        data: {
+          repo: "josdejong/mathjs",
+          reports: [
+            { number: 1, title: "one" },
+            { number: 2, title: "two" }
+          ],
+          picked: []
+        }
+      },
+      {
+        ts: "2026-01-01T22:12:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [1, 2],
+          reports: [
+            { number: 1, title: "one" },
+            { number: 2, title: "two" }
+          ],
+          answers: [
+            { number: 1, kind: "ready", file: "src/a.js", severity: "wrong result", why: "Wrong." },
+            { number: 2, kind: "not-a-bug", severity: "other", why: "Expected." }
+          ],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1
+        }
+      },
+      {
+        ts: "2026-01-01T22:13:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 2, stopped: false }
+      }
+    ];
+    writeFileSync(ledgerPath, `${existing}${triageEvents.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    const c = clock();
+    const logs: string[] = [];
+    expect(await runDesk(deskOptions(f, c, logs, { once: true }))).toBe(0);
+    const end = f.slackState.posts.find((post) => post.text.includes("Night shift finished"));
+    expect(end?.text).toContain(
+      "Bug reports sorted: ready 1, duplicate 0, needs-info 0, not-a-bug 1, not sorted 0"
+    );
+  });
+
   it("retries Slack 429 with Retry-After and 500 later without ending", async () => {
     const f = await setup({ slackFailNext: [429, 500] });
     const c = clock();
@@ -328,6 +388,78 @@ describe("runDesk", () => {
     expect(logs.join("\n")).toContain("Night shift started");
   });
 
+  it("tells Slack and Jira that SonarQube looks wrong without saying the crew failed", () => {
+    const view: NightView = {
+      id: "night-1",
+      dir: "/tmp/night-1",
+      kind: "run",
+      startedAt: "2026-01-01T22:00:00.000Z",
+      plannedEnd: null,
+      plannedRepos: ["express"],
+      finishedAt: "2026-01-01T23:00:00.000Z",
+      finishReason: "done",
+      lastEventAt: "2026-01-01T23:00:00.000Z",
+      repos: [
+        {
+          runId: "night-1",
+          name: "express",
+          owner: "rajj28",
+          startedAt: "2026-01-01T22:00:00.000Z",
+          error: null,
+          sonarBefore: null,
+          sonarAfter: null,
+          closedByMerges: null,
+          sonarHost: null,
+          sonarProject: null,
+          coderModel: null,
+          held: []
+        }
+      ],
+      jobs: [
+        {
+          key: "night-1/item-1",
+          runId: "night-1",
+          itemId: "item-1",
+          repo: "express",
+          rule: "javascript:S8786",
+          reportLabel: null,
+          file: "src/a.js",
+          line: 12,
+          says: "slow regex",
+          findings: 1,
+          issueKey: "k1",
+          status: "needs-you",
+          startedAt: "2026-01-01T22:00:00.000Z",
+          endedAt: "2026-01-01T22:10:00.000Z",
+          attempts: 1,
+          pr: null,
+          proof: "none",
+          falseAlarm: true,
+          reason: "SonarQube looks wrong here: the old code is already fast",
+          failedStep: "test",
+          steps: []
+        }
+      ],
+      restarts: [],
+      credits: { alerts: [], outages: [] },
+      switches: [],
+      triage: null,
+      repeatedSteps: 0,
+      unreadableLines: 0
+    };
+    const notes = buildNotes(view);
+    const needs = notes.find((note) => note.kind === "needs-you");
+    expect(needs?.text).toContain(
+      "SonarQube looks wrong here. If you agree, mark it as a false positive."
+    );
+    expect(needs?.text).not.toMatch(/failed|Stopped at/i);
+    const tickets = buildTickets(view);
+    expect(tickets[0]?.description).toContain(
+      "SonarQube looks wrong here. If you agree, mark it as a false positive."
+    );
+    expect(tickets[0]?.description).not.toMatch(/failed|Stopped at/i);
+  });
+
   it("--once ends after one pass on an unfinished night", async () => {
     const f = await setup({ finished: false });
     const c = clock();
@@ -340,5 +472,25 @@ describe("runDesk", () => {
     expect(sleepMs.includes(1000)).toBe(false);
     expect(f.slackState.posts).toHaveLength(3);
     expect(f.slackState.posts.some((post) => post.text.includes("Night shift finished"))).toBe(false);
+  });
+
+  it("posts one low-credit warning and one credit outage start and recovery note", async () => {
+    const f = await setup();
+    const events = [
+      { ts: "2026-01-01T22:00:00.000Z", runId: "night-1", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } },
+      { ts: "2026-01-01T22:01:00.000Z", runId: "night-1", agent: "dispatcher", kind: "credits.low", data: { estimate: 4.5, missingCosts: 1, currency: "INR" } },
+      { ts: "2026-01-01T22:02:00.000Z", runId: "night-1", itemId: "item-1", attempt: 1, step: "code", agent: "coder", kind: "service.waiting", data: { service: "credits", waitMs: 300000 } },
+      { ts: "2026-01-01T22:07:00.000Z", runId: "night-1", itemId: "item-1", attempt: 1, step: "code", agent: "coder", kind: "service.recovered", data: { service: "credits", waits: 1, waitedMs: 300000 } },
+      { ts: "2026-01-01T22:08:00.000Z", runId: "night-1", agent: "dispatcher", kind: "crew.stopped", data: { reason: "all done" } }
+    ];
+    writeFileSync(join(f.nightDir, "ledger.jsonl"), `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+    const c = clock();
+    const logs: string[] = [];
+    expect(await runDesk(deskOptions(f, c, logs, { once: true }))).toBe(0);
+    const texts = f.slackState.posts.map((post) => post.text);
+    expect(texts.some((text) => text.includes("About ₹4.50 of model credits left (estimate). The crew keeps working. Please top up."))).toBe(true);
+    expect(texts.some((text) => text.includes("Some steps have no recorded cost"))).toBe(true);
+    expect(texts.some((text) => text.includes("Model credits ran out. The crew is waiting and carries on by itself after a top-up."))).toBe(true);
+    expect(texts.some((text) => text.includes("Model credits are back. The crew waited 5 min and is carrying on."))).toBe(true);
   });
 });

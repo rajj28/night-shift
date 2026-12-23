@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { compareStrings, heldFindings, issuesToItems, openQueue } from "../src/queue.ts";
+import {
+  compareStrings,
+  heldFindings,
+  issuesToItems,
+  openQueue,
+  REPORTED_BUG_RULE,
+  reportsToItems
+} from "../src/queue.ts";
 import type { Config, Item, SonarIssue } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -134,6 +141,19 @@ describe("openQueue", () => {
 
     expect(queue.claimNext(["javascript:S8786"])?.id).toBe("active");
     expect(queue.get("bug")?.status).toBe("queued");
+  });
+
+  it("takes a reported bug before other proof rules even when it is later in the queue", () => {
+    const dir = tempDir();
+    const queue = openQueue(dir);
+    queue.add([
+      item("proof", { rule: "javascript:S8786" }),
+      item("reported-bug-3829", { rule: REPORTED_BUG_RULE, issueKeys: [] })
+    ]);
+
+    expect(queue.claimNext(["javascript:S8786", REPORTED_BUG_RULE])?.id).toBe(
+      "reported-bug-3829"
+    );
   });
 
   it("updates an item and persists the patch", () => {
@@ -340,6 +360,66 @@ describe("issuesToItems", () => {
       config()
     );
     expect(items.map((entry) => entry.file)).toEqual(["src/lib/A.js", "src/lib/B.js", "src/lib/a.js"]);
+  });
+});
+
+describe("reportsToItems", () => {
+  it("converts reports to items in config order with no issue keys", () => {
+    const cfg = config({
+      reports: [
+        {
+          number: 3829,
+          project: "mathjs",
+          title: "isPrime calls some large composite numbers prime",
+          file: "./src/function/utils/isPrime.js",
+          symptom: "math.isPrime returns true for a composite."
+        },
+        {
+          number: 3854,
+          project: "mathjs",
+          title: "mode gives the wrong answer for words like constructor",
+          file: "src/function/statistics/mode.js",
+          symptom: "math.mode returns the wrong word."
+        }
+      ]
+    });
+
+    expect(reportsToItems(cfg)).toEqual([
+      {
+        id: "reported-bug-3829",
+        rule: REPORTED_BUG_RULE,
+        file: "src/function/utils/isPrime.js",
+        issueKeys: [],
+        messages: [
+          {
+            line: 0,
+            message:
+              "isPrime calls some large composite numbers prime. math.isPrime returns true for a composite."
+          }
+        ],
+        status: "queued",
+        attempts: 0
+      },
+      {
+        id: "reported-bug-3854",
+        rule: REPORTED_BUG_RULE,
+        file: "src/function/statistics/mode.js",
+        issueKeys: [],
+        messages: [
+          {
+            line: 0,
+            message:
+              "mode gives the wrong answer for words like constructor. math.mode returns the wrong word."
+          }
+        ],
+        status: "queued",
+        attempts: 0
+      }
+    ]);
+  });
+
+  it("returns no items when reports are not configured", () => {
+    expect(reportsToItems(config())).toEqual([]);
   });
 });
 

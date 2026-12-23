@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
+import { REPORTED_BUG_RULE } from "../src/queue.ts";
 import {
   checkProof,
   lastLines,
@@ -12,7 +13,7 @@ import {
   proofFileFor,
   proofFileProblems,
   proofFromLedger,
-  renderBugsProven
+  latestProofForItem
 } from "../src/proof.ts";
 import type {
   CommandResult,
@@ -343,6 +344,50 @@ describe("checkProof", () => {
     expect(workspace.calls).toContain("cleanupProof");
   });
 
+  it("tells the coder what a reported-bug proof test must show when it passes on the old code", async () => {
+    const config = makeConfig([REPORTED_BUG_RULE]);
+    config.reports = [
+      {
+        number: 3854,
+        project: "mathjs",
+        title: "mode gives the wrong answer for words like constructor",
+        file: "src/lib/a.js",
+        symptom:
+          "math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']."
+      }
+    ];
+    const item = makeItem({
+      id: "reported-bug-3854",
+      rule: REPORTED_BUG_RULE,
+      issueKeys: [],
+      messages: [
+        {
+          line: 0,
+          message:
+            "mode gives the wrong answer for words like constructor. math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']."
+        }
+      ]
+    });
+    const workspace = new FakeProofWorkspace();
+    workspace.oldResult = { exitCode: 0, stdout: "passed", stderr: "", timedOut: false };
+
+    const result = await checkProof({ config, item, workspace, timeoutMs: 5000 });
+
+    expect(result.ok).toBe(false);
+    expect(result.findings[0]).toContain("proof test passed on the old code");
+    expect(result.findings[0]).toContain(
+      "assert the correct value on the exact input in the report"
+    );
+    expect(result.findings[0]).toContain("['x']");
+    expect(result.findings[0]).toContain("['constructor']");
+    expect(result.proof).toEqual({
+      file: "test/proof/reported-bug-3854.test.js",
+      failedOnOld: false,
+      passedOnNew: false,
+      oldOutput: "passed"
+    });
+  });
+
   it("fails when the test fails on the new code", async () => {
     const config = makeConfig();
     const item = makeItem();
@@ -533,6 +578,30 @@ describe("checkProof", () => {
     expect(result.proof).toBeUndefined();
   });
 
+  it("refuses NO-PROOF for a reported bug", async () => {
+    const config = makeConfig([REPORTED_BUG_RULE]);
+    const item = makeItem({
+      id: "reported-bug-3829",
+      rule: REPORTED_BUG_RULE,
+      issueKeys: [],
+      messages: [{ line: 0, message: "isPrime returns true for a composite." }]
+    });
+    const workspace = new FakeProofWorkspace();
+    workspace.exists = false;
+
+    const result = await checkProof({
+      config,
+      item,
+      workspace,
+      codeSummary: "fixed\nNO-PROOF: cannot observe from outside",
+      timeoutMs: 5000
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.findings).toEqual(["a reported bug needs a proof test"]);
+    expect(result.proof).toBeUndefined();
+  });
+
   it("does nothing for a non-proof item", async () => {
     const config = makeConfig(["javascript:S9999"]);
     const item = makeItem();
@@ -661,90 +730,17 @@ describe("proof ledger helpers", () => {
     expect(proofFromLedger(events, "item-1", 1)).toEqual({ noProof: "cannot observe" });
   });
 
-  it("renders proven bugs and items without proof, and nothing when there are none", () => {
-    expect(renderBugsProven([])).toBe("");
-
+  it("finds the latest proof for an item across attempts", () => {
     const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "crew.started",
-        data: { repo: "moment" }
-      }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: {
-          rule: "javascript:S2259",
-          file: "src/lib/a.js",
-          messages: [{ line: 1, message: "use Number" }]
-        }
-      }),
       event({
         itemId: "item-1",
         attempt: 1,
         step: "test",
-        data: {
-          ok: true,
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: true,
-            oldOutput: "old failed"
-          }
-        }
+        data: { ok: true, proof: { noProof: "cannot observe" } }
       }),
       event({
         itemId: "item-1",
-        attempt: 1,
-        step: "pr",
-        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
-      }),
-      event({ itemId: "item-1", kind: "item.merged" }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-2",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S3923", file: "src/lib/b.js" }
-      }),
-      event({
-        itemId: "item-2",
-        attempt: 1,
-        step: "test",
-        data: { ok: true, proof: { noProof: "cannot observe from outside" } }
-      })
-    ];
-
-    const section = renderBugsProven(events);
-    expect(section).toContain("## Bugs proven");
-    expect(section).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
-    );
-    expect(section).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
-  });
-
-  it("lists a proven bug whose fix was not merged on its own line", () => {
-    const events: LedgerEvent[] = [
-      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: {
-          rule: "javascript:S2259",
-          file: "src/lib/a.js",
-          messages: [{ line: 1, message: "use Number" }]
-        }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
+        attempt: 2,
         step: "test",
         data: {
           ok: true,
@@ -757,80 +753,12 @@ describe("proof ledger helpers", () => {
         }
       })
     ];
-    const section = renderBugsProven(events);
-    expect(section).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — proven but not merged"
-    );
-  });
-
-  it("never calls a bug proven unless both checks are in the ledger", () => {
-    const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "crew.started",
-        data: { repo: "moment" }
-      }),
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S2259", file: "src/lib/a.js" }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "test",
-        data: {
-          ok: false,
-          findings: ["proof test failed on the new code"],
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: false,
-            oldOutput: "old failed"
-          }
-        }
-      })
-    ];
-
-    const section = renderBugsProven(events);
-    expect(section).not.toContain("PR");
-    expect(section).toContain("- moment: `src/lib/a.js` — no proof: proof test failed on the new code");
-  });
-
-  it("takes the repo from the PR link when the ledger has no repo field", () => {
-    const events: LedgerEvent[] = [
-      event({
-        agent: "dispatcher",
-        kind: "handoff",
-        itemId: "item-1",
-        attempt: 1,
-        to: "investigator",
-        data: { rule: "javascript:S2259", file: "src/lib/a.js" }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "test",
-        data: {
-          ok: true,
-          proof: {
-            file: "test/proof/item-1.test.js",
-            failedOnOld: true,
-            passedOnNew: true,
-            oldOutput: "old failed"
-          }
-        }
-      }),
-      event({
-        itemId: "item-1",
-        attempt: 1,
-        step: "pr",
-        data: { prNumber: 7, prUrl: "https://github.com/rajj28/knex/pull/7" }
-      })
-    ];
-    expect(renderBugsProven(events)).toContain("- knex: `src/lib/a.js`");
+    expect(latestProofForItem(events, "item-1")).toEqual({
+      file: "test/proof/item-1.test.js",
+      failedOnOld: true,
+      passedOnNew: true,
+      oldOutput: "old failed"
+    });
+    expect(latestProofForItem(events, "item-2")).toBeNull();
   });
 });

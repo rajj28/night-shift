@@ -1,8 +1,19 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { eventData, extractRepeated, extractSonar, firstNumber, firstString, isRecord } from "./story.ts";
+import { triageCountsFromEvents } from "./triage.ts";
 import type { LedgerEvent } from "./types.ts";
-import type { HeldView, JobView, NightView, RepoView, RestartView, StepView } from "./desk-types.ts";
+import type {
+  CreditAlertView,
+  CreditOutageView,
+  HeldView,
+  JobView,
+  ModelSwitchView,
+  NightView,
+  RepoView,
+  RestartView,
+  StepView
+} from "./desk-types.ts";
 
 export interface RawRun {
   runId: string;
@@ -459,11 +470,15 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   const events = run.events;
   let startedAt: string | null = null;
   let handoffRule: string | null = null;
+  let handoffReportLabel: string | null = null;
+  let terminalReportLabel: string | null = null;
   let handoffFile: string | null = null;
   let handoffMessages: { line: number; message: string }[] = [];
   let lessonRule: string | null = null;
   let lessonFile: string | null = null;
   let guardFile: string | null = null;
+  let guardFiles: string[] = [];
+  let mergedFiles: string[] = [];
   let terminalMessages: { line: number; message: string }[] = [];
   let issueKey: string | null = null;
   let status: JobView["status"] = "working";
@@ -473,6 +488,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   let prNumber: number | null = null;
   let prUrl: string | null = null;
   let proof: JobView["proof"] = null;
+  let falseAlarm = false;
   let failedStep: string | null = null;
 
   for (const event of events) {
@@ -485,6 +501,8 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     if (event.kind === "handoff" && event.to === "investigator") {
       const rule = firstString(data, ["rule"]);
       if (rule !== null) handoffRule = rule;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) handoffReportLabel = reportLabel;
       const file = firstString(data, ["file"]);
       if (file !== null) handoffFile = file;
       const messages = parseMessages(data.messages);
@@ -496,8 +514,11 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
       if (file !== null) lessonFile = file;
     } else if (event.kind === "step.finished") {
       if (event.step === "guard" && Array.isArray(data.files)) {
-        const first = data.files.find((entry) => typeof entry === "string" && entry !== "");
-        if (typeof first === "string") guardFile = first;
+        const files = data.files.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+        if (files.length > 0) {
+          guardFiles = files;
+          guardFile = files[0] ?? null;
+        }
       }
       if (event.step === "investigate" && issueKey === null) {
         const key = firstIssueKey(data);
@@ -512,6 +533,10 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
         if (url !== null) prUrl = url;
       }
     } else if (event.kind === "item.merged") {
+      if (Array.isArray(data.files)) {
+        const files = data.files.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+        if (files.length > 0) mergedFiles = files;
+      }
       if (issueKey === null) {
         const key = firstIssueKey(data);
         if (key !== null) issueKey = key;
@@ -522,12 +547,17 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
       if (url !== null) prUrl = url;
       const messages = parseMessages(data.messages);
       if (messages.length > 0) terminalMessages = messages;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) terminalReportLabel = reportLabel;
       status = "merged";
       endedAt = event.ts;
       reason = typeof data.reason === "string" ? data.reason : null;
     } else if (event.kind === "item.needs-you") {
       const messages = parseMessages(data.messages);
       if (messages.length > 0) terminalMessages = messages;
+      const reportLabel = firstString(data, ["reportLabel"]);
+      if (reportLabel !== null) terminalReportLabel = reportLabel;
+      if (data.falseAlarm === true) falseAlarm = true;
       status = "needs-you";
       endedAt = event.ts;
       reason = typeof data.reason === "string" ? data.reason : null;
@@ -538,6 +568,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
   const firstMessage = messages[0];
   const rule = handoffRule ?? lessonRule ?? "";
   const file = handoffFile ?? lessonFile ?? guardFile ?? itemId;
+  const files = mergedFiles.length > 0 ? mergedFiles : guardFiles.length > 0 ? guardFiles : [file];
   const pr = prNumber !== null && prUrl !== null ? { number: prNumber, url: prUrl } : null;
   return {
     key: `${run.runId}/${itemId}`,
@@ -545,7 +576,9 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     itemId,
     repo: repoName,
     rule,
+    reportLabel: handoffReportLabel ?? terminalReportLabel,
     file,
+    files,
     line: firstMessage !== undefined && firstMessage.line > 0 ? firstMessage.line : null,
     says: firstMessage !== undefined ? firstMessage.message : null,
     findings: messages.length,
@@ -556,6 +589,7 @@ function buildJob(run: RawRun, repoName: string, itemId: string): JobView {
     attempts,
     pr,
     proof,
+    falseAlarm,
     reason,
     failedStep: status === "merged" ? null : failedStep,
     steps: buildSteps(events, itemId)
@@ -763,6 +797,72 @@ function repeatedSteps(raw: RawNight, runs: RawRun[]): number | null {
   return anySteps ? total : null;
 }
 
+function extractSwitches(runs: RawRun[]): ModelSwitchView[] {
+  const switches: ModelSwitchView[] = [];
+  for (const run of runs) {
+    for (const event of run.events) {
+      if (event.kind !== "model.switch") continue;
+      const data = eventData(event);
+      switches.push({
+        ts: event.ts,
+        role: firstString(data, ["role"]) ?? "model",
+        from: firstString(data, ["from"]) ?? "main",
+        to: firstString(data, ["to"]) ?? "main",
+        reason: firstString(data, ["reason"]) ?? ""
+      });
+    }
+  }
+  switches.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  return switches;
+}
+
+function extractCredits(runs: RawRun[]): NightView["credits"] {
+  const events = runs
+    .flatMap((run) => run.events)
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+  const alerts: CreditAlertView[] = [];
+  const outages: CreditOutageView[] = [];
+  let open: CreditOutageView | null = null;
+  for (const event of events) {
+    const data = eventData(event);
+    if (event.kind === "credits.low") {
+      const estimate = firstNumber(data, ["estimate"]);
+      if (estimate !== null) {
+        const missing = firstNumber(data, ["missingCosts"]);
+        alerts.push({
+          ts: event.ts,
+          estimate,
+          missingCosts: missing !== null ? missing > 0 : data.missingCosts === true,
+          currency: firstString(data, ["currency"]) ?? "INR"
+        });
+      }
+      continue;
+    }
+    if (event.kind === "service.waiting" && firstString(data, ["service"]) === "credits") {
+      const waitMs = firstNumber(data, ["waitMs", "delayMs"]) ?? 0;
+      if (open === null) {
+        open = { startedAt: event.ts, recoveredAt: null, waitedMs: Math.max(0, waitMs), waits: 1 };
+        outages.push(open);
+      } else {
+        open.waitedMs += Math.max(0, waitMs);
+        open.waits += 1;
+      }
+      continue;
+    }
+    if (event.kind === "service.recovered" && firstString(data, ["service"]) === "credits") {
+      if (open !== null) {
+        open.recoveredAt = event.ts;
+        const waitedMs = firstNumber(data, ["waitedMs"]);
+        if (waitedMs !== null) open.waitedMs = Math.max(0, waitedMs);
+        const waits = firstNumber(data, ["waits"]);
+        if (waits !== null) open.waits = waits;
+        open = null;
+      }
+    }
+  }
+  return { alerts, outages };
+}
+
 export function buildView(raw: RawNight, until?: string): NightView | null {
   const shiftEvents = raw.shiftEvents.filter((line) => withinUntil(line.ts, until));
   const runs: RawRun[] = raw.runs.map((run) => ({
@@ -796,6 +896,9 @@ export function buildView(raw: RawNight, until?: string): NightView | null {
     repos,
     jobs,
     restarts: buildRestarts(raw, shiftEvents, runs),
+    credits: extractCredits(runs),
+    switches: extractSwitches(runs),
+    triage: triageCountsFromEvents(runs.flatMap((run) => run.events)),
     repeatedSteps: repeatedSteps(raw, runs),
     unreadableLines: raw.unreadable
   };

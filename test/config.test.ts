@@ -87,6 +87,7 @@ describe("loadConfig", () => {
     expect(config.rules.notes?.["javascript:S6861"]).toContain("exported setters");
     expect(config.proof).toEqual({
       rules: ["javascript:S2259", "javascript:S3923", "javascript:S5850", "javascript:S8786"],
+      required: ["javascript:S8786"],
       file: "src/test/moment/night-shift-{id}.js",
       command:
         "node -e \"const f=process.argv[1];const p=f.slice(9,-3);const r=require('child_process').spawnSync(process.execPath,['scripts/test.js','--only='+p],{stdio:'inherit'});process.exit(r.status===null?1:r.status)\" {file}",
@@ -94,6 +95,7 @@ describe("loadConfig", () => {
       timeoutMs: 120000
     });
     expect(config.paths.targetDir).toBe("../moment-fork");
+    expect(config.triage).toBeUndefined();
     expect(config.tirion.modelProfile).toBe("sarvam");
     expect(config.tirion.configSet).toBe("night-shift-coder");
     expect(config.tirion.maxModelRequests).toBe(60);
@@ -223,6 +225,7 @@ describe("loadConfig", () => {
     }
     expect(knex.proof).toEqual({
       rules: ["javascript:S8786", "javascript:S930", "javascript:S3403", "javascript:S2871"],
+      required: ["javascript:S8786"],
       file: "test/unit/night-shift/{id}.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
@@ -233,6 +236,7 @@ describe("loadConfig", () => {
     }
     expect(knex.paths.stateDir).toBe("state/knex");
     expect(knex.paths.targetDir).toBe("../knex-fork");
+    expect(knex.triage).toBeUndefined();
 
     const nodemailer = loadConfig(join(process.cwd(), "night-shift.nodemailer.json"));
     expect(nodemailer.target).toEqual({
@@ -266,6 +270,7 @@ describe("loadConfig", () => {
     }
     expect(nodemailer.proof).toEqual({
       rules: ["typescript:S8786", "typescript:S2310", "typescript:S6324"],
+      required: ["typescript:S8786"],
       file: "test/night-shift/{id}-test.ts",
       command: "bash -c 'node scripts/build.js --generate-only && node --import tsx --test {file}'",
       hint: expect.stringContaining("node:test"),
@@ -277,6 +282,7 @@ describe("loadConfig", () => {
     expect(nodemailer.rules.allow.some((rule) => rule.startsWith("javascript:"))).toBe(false);
     expect(nodemailer.paths.stateDir).toBe("state/nodemailer");
     expect(nodemailer.paths.targetDir).toBe("../nodemailer-fork");
+    expect(nodemailer.triage).toBeUndefined();
     expect(nodemailer.paths.linkNodeModules).toBe(true);
     expect(knex.paths.linkNodeModules).toBe(true);
 
@@ -296,27 +302,42 @@ describe("loadConfig", () => {
     });
     expect(mathjs.commands.lint).toContain("--no-eslintrc");
     expect(mathjs.rules.allow).toEqual([
-      "javascript:S7773",
-      "javascript:S7767",
       "javascript:S5850",
       "javascript:S8786"
     ]);
     expect(mathjs.rules.include).toEqual(["src/"]);
     expect(mathjs.rules.exclude).toEqual(["test/"]);
-    expect(mathjs.rules.notes?.["javascript:S7767"]).toContain("Math.trunc");
     for (const rule of Object.keys(mathjs.rules.notes ?? {})) {
       expect(mathjs.rules.allow).toContain(rule);
     }
     expect(mathjs.proof).toEqual({
-      rules: ["javascript:S5850", "javascript:S8786"],
+      rules: ["night-shift:reported-bug", "javascript:S5850", "javascript:S8786"],
+      required: ["javascript:S8786"],
       file: "test/unit-tests/night-shift/{id}.test.js",
       command: "npx mocha --exit -t 60000 {file}",
       hint: expect.stringContaining("Mocha"),
       timeoutMs: 120000
     });
     for (const rule of mathjs.proof?.rules ?? []) {
+      if (rule === "night-shift:reported-bug") continue;
       expect(mathjs.rules.allow).toContain(rule);
     }
+    expect(mathjs.reports?.map((report) => report.number)).toEqual([
+      3829, 3854, 3765, 3777, 3888, 3813, 3787,
+      3883, 3729, 3754, 3862, 3849, 3890, 1724, 3820, 3766
+    ]);
+    expect(mathjs.reports?.[0]).toEqual({
+      number: 3829,
+      project: "mathjs",
+      title: "isPrime calls some large composite numbers prime",
+      file: "src/function/utils/isPrime.js",
+      symptom: expect.stringContaining("math.isPrime")
+    });
+    expect(mathjs.triage).toEqual({
+      repo: "josdejong/mathjs",
+      label: "bug",
+      max: 60
+    });
     expect(mathjs.investigator).toEqual({
       baseUrl: "https://api.sarvam.ai/v2",
       maxModelCalls: 6,
@@ -562,6 +583,140 @@ describe("loadConfig", () => {
       command: "node --test {file}"
     };
     expect(() => loadConfig(writeConfig(dir, noHint))).toThrow(/proof.hint/);
+
+    const requiredNotInRules = validConfig();
+    requiredNotInRules.proof = {
+      rules: ["javascript:S1481"],
+      required: ["javascript:S9999"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, requiredNotInRules))).toThrow(/proof\.required/);
+
+    const requiredNotArray = validConfig();
+    requiredNotArray.proof = {
+      rules: ["javascript:S1481"],
+      required: "javascript:S1481",
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    expect(() => loadConfig(writeConfig(dir, requiredNotArray))).toThrow(/proof\.required/);
+  });
+
+  it("parses reports and rejects invalid report settings", () => {
+    const dir = tempDir();
+    const report = {
+      number: 3829,
+      project: "mathjs",
+      title: "isPrime calls some large composite numbers prime",
+      file: "src/lib/a.js",
+      symptom: "math.isPrime returns true for a composite."
+    };
+    const proof = {
+      rules: ["night-shift:reported-bug", "javascript:S1481"],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    const withReport = (mutate: (config: Record<string, unknown>) => void): Record<string, unknown> => {
+      const config = validConfig();
+      config.proof = { ...proof, rules: [...proof.rules] };
+      config.reports = [{ ...report }];
+      mutate(config);
+      return config;
+    };
+
+    const loaded = loadConfig(writeConfig(dir, withReport(() => undefined)));
+    expect(loaded.reports).toEqual([report]);
+
+    const badNumber = [0, -1, 1.5, "3829"];
+    for (const number of badNumber) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]!.number = number;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/reports\[0\]\.number/);
+    }
+
+    const duplicate = withReport((entry) => {
+      entry.reports = [{ ...report }, { ...report }];
+    });
+    expect(() => loadConfig(writeConfig(dir, duplicate))).toThrow(/reports\[1\]\.number must be unique/);
+
+    for (const field of ["project", "title", "file", "symptom"]) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]![field] = "  ";
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(
+        new RegExp(`reports\\[0\\]\\.${field}`)
+      );
+    }
+
+    for (const file of ["/tmp/a.js", "../a.js", "src/test/a.js", "other/a.js"]) {
+      const config = withReport((entry) => {
+        (entry.reports as Record<string, unknown>[])[0]!.file = file;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/reports\[0\]\.file/);
+    }
+
+    const noProof = withReport((entry) => {
+      delete entry.proof;
+    });
+    expect(() => loadConfig(writeConfig(dir, noProof))).toThrow(/reports require proof/);
+
+    const proofWithoutRule = withReport((entry) => {
+      (entry.proof as Record<string, unknown>).rules = ["javascript:S1481"];
+    });
+    expect(() => loadConfig(writeConfig(dir, proofWithoutRule))).toThrow(
+      /proof\.rules must include "night-shift:reported-bug"/
+    );
+
+    const notArray = withReport((entry) => {
+      entry.reports = { number: 3829 };
+    });
+    expect(() => loadConfig(writeConfig(dir, notArray))).toThrow(/reports must be an array/);
+  });
+
+  it("parses triage and rejects invalid triage settings", () => {
+    const dir = tempDir();
+    const withTriage = (mutate: (config: Record<string, unknown>) => void): Record<string, unknown> => {
+      const config = validConfig();
+      config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+      mutate(config);
+      return config;
+    };
+
+    const loaded = loadConfig(writeConfig(dir, withTriage(() => undefined)));
+    expect(loaded.triage).toEqual({ repo: "josdejong/mathjs", label: "bug", max: 60 });
+    expect(loadConfig(writeConfig(dir, validConfig())).triage).toBeUndefined();
+
+    for (const max of [1, 100]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).max = max;
+      });
+      expect(loadConfig(writeConfig(dir, config)).triage?.max).toBe(max);
+    }
+    for (const max of [0, -1, 101, 1.5, "60"]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).max = max;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/triage\.max/);
+    }
+    for (const repo of ["", "mathjs", "a/b/c", "a /b", "a/ b"]) {
+      const config = withTriage((entry) => {
+        (entry.triage as Record<string, unknown>).repo = repo;
+      });
+      expect(() => loadConfig(writeConfig(dir, config))).toThrow(/triage\.repo/);
+    }
+    const noLabel = withTriage((entry) => {
+      (entry.triage as Record<string, unknown>).label = " ";
+    });
+    expect(() => loadConfig(writeConfig(dir, noLabel))).toThrow(/triage\.label/);
+    const notObject = withTriage((entry) => {
+      entry.triage = "mathjs";
+    });
+    expect(() => loadConfig(writeConfig(dir, notObject))).toThrow(/triage must be an object/);
   });
 
   it("loads the optional investigator section with defaults", () => {

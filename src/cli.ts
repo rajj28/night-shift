@@ -5,19 +5,15 @@ import { reapOrphans, recordChildrenIn } from "./children.ts";
 import { loadConfig } from "./config.ts";
 import { createCrew, type CrewOptions } from "./crew.ts";
 import { runDesk } from "./desk.ts";
-import { createForge } from "./forge.ts";
-import { createOmegaInvestigator } from "./investigator.ts";
 import { openLedger } from "./ledger.ts";
 import { acquireStateLock } from "./lock.ts";
 import { openQueue } from "./queue.ts";
 import { superviseNight } from "./night.ts";
 import { writeMorningReport } from "./report.ts";
-import { createScan } from "./scan.ts";
-import { createSonar } from "./sonar.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
-import { createTirionCoder } from "./coder.ts";
-import { createWorkspace, runBaselineCheck, type BaselineCommandResult } from "./worktree.ts";
+import { runBaselineCheck, type BaselineCommandResult } from "./worktree.ts";
 import {
+  buildCrewDeps,
   checkShift,
   currentShiftId,
   DEFAULT_SHIFT_CONFIG,
@@ -28,31 +24,14 @@ import {
   stopShift,
   type CheckOptions,
   type CheckSummary,
+  type CrewDepsPorts,
   type ShiftPorts,
   type ShiftResult,
   type ShiftStatus
 } from "./shift.ts";
-import type {
-  CoderPort,
-  Config,
-  CrewDeps,
-  CrewResult,
-  ForgePort,
-  InvestigatorPort,
-  LedgerEvent,
-  ScanPort,
-  SonarPort,
-  WorkspacePort
-} from "./types.ts";
+import type { Config, CreditsConfig, CrewDeps, CrewResult, LedgerEvent } from "./types.ts";
 
-export interface CliPorts {
-  sonar?: SonarPort;
-  forge?: ForgePort;
-  workspace?: WorkspacePort;
-  coder?: CoderPort;
-  investigator?: InvestigatorPort;
-  scan?: ScanPort;
-}
+export type CliPorts = CrewDepsPorts;
 
 export interface CliRunOptions {
   configPath?: string;
@@ -234,31 +213,24 @@ function resolveRunIdForResume(config: Config, options: { runId?: string }): str
   throw new Error("No run to resume: pass --run-id or start a run first");
 }
 
-function buildDeps(
-  config: Config,
-  runId: string,
-  options: { now?: () => Date; ports?: CliPorts }
-): CrewDeps {
+export interface BuildDepsOptions {
+  now?: () => Date;
+  ports?: CliPorts;
+  credits?: CreditsConfig;
+  creditLedgers?: () => LedgerEvent[][];
+}
+
+export function buildDeps(config: Config, runId: string, options: BuildDepsOptions): CrewDeps {
   const stateDir = stateDirOf(config);
   const runDir = join(runsDirOf(config), runId);
   const ledger = openLedger(runDir);
   const queue = openQueue(stateDir);
-  const sonar = options.ports?.sonar ?? createSonar(config);
-  const forge = options.ports?.forge ?? createForge(config);
-  const workspace =
-    options.ports?.workspace ??
-    createWorkspace(config, { repoDir: resolve(process.cwd(), config.paths.targetDir) });
-  const coder = options.ports?.coder ?? createTirionCoder(config);
-  const investigator =
-    options.ports?.investigator ??
-    (config.investigator !== undefined && options.ports?.coder === undefined
-      ? createOmegaInvestigator(config)
-      : undefined);
-  const scan = options.ports?.scan ?? createScan(config);
-  const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
-  if (investigator !== undefined) deps.investigator = investigator;
-  if (options.now !== undefined) deps.now = options.now;
-  return deps;
+  const extras: { now?: () => Date; credits?: CreditsConfig; creditLedgers?: () => LedgerEvent[][] } = {};
+  if (options.now !== undefined) extras.now = options.now;
+  if (options.credits !== undefined) extras.credits = options.credits;
+  if (options.creditLedgers !== undefined) extras.creditLedgers = options.creditLedgers;
+  const shared = buildCrewDeps(config, options.ports ?? {}, extras);
+  return { ...shared, ledger, queue };
 }
 
 /** Start a night, or resume the current run when it was interrupted. */

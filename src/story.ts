@@ -1,7 +1,10 @@
 import { basename } from "node:path";
-import { collectBugsProven } from "./proof.ts";
+import { creditWaitMs, creditsFromEvents, estimateCredits } from "./credits.ts";
+import { latestProofForItem, repoFromEvents, type ProofRecord } from "./proof.ts";
 import { isInfrastructureProblem, lessonKey } from "./lessons.ts";
-import type { LedgerEvent } from "./types.ts";
+import { formatDuration } from "./night-log.ts";
+import { renderTriageSection } from "./triage.ts";
+import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 export const NOT_RECORDED = "not recorded";
 
@@ -41,6 +44,10 @@ export interface UsageTotals {
   cachedInputTokens: number;
   outputTokens: number;
   costInr: number | null;
+  provider?: string;
+  model?: string;
+  backup?: string;
+  planUsage?: boolean;
 }
 
 export interface SonarCounts {
@@ -100,16 +107,130 @@ export function extractMerged(events: LedgerEvent[]): MergedItem[] {
   return [...merged.values()];
 }
 
+function reviewEventsFor(events: LedgerEvent[], itemId: string): Record<string, unknown>[] {
+  const reviews: Record<string, unknown>[] = [];
+  for (const event of events) {
+    if (event.kind !== "step.finished" || event.step !== "review" || event.itemId !== itemId) continue;
+    const data = eventData(event);
+    if (data.skipped === true) continue;
+    const verdict = data.verdict;
+    if (verdict !== "approve" && verdict !== "send-back" && verdict !== "unavailable") continue;
+    reviews.push(data);
+  }
+  return reviews;
+}
+
+/** One line for the reviewer's verdict on an item, or null when it was not reviewed. */
+export function reviewSummaryFor(events: LedgerEvent[], itemId: string): string | null {
+  const reviews = reviewEventsFor(events, itemId);
+  if (reviews.length === 0) return null;
+  const sendBack =
+    reviews.find((data) => data.verdict === "send-back" && data.recordedOnly !== true) ??
+    reviews.find((data) => data.verdict === "send-back");
+  if (sendBack !== undefined) {
+    const findings = Array.isArray(sendBack.findings)
+      ? sendBack.findings.filter(
+          (entry): entry is string => typeof entry === "string" && entry.trim() !== ""
+        )
+      : [];
+    const finding = findings[0] ?? firstString(sendBack, ["reason"]) ?? NOT_RECORDED;
+    return `Reviewer sent it back once: ${finding}`;
+  }
+  if (reviews.some((data) => data.verdict === "approve")) return "Reviewer: approved";
+  const unavailable = [...reviews].reverse().find((data) => data.verdict === "unavailable");
+  if (unavailable !== undefined) {
+    const reason = firstString(unavailable, ["reason", "review"]) ?? NOT_RECORDED;
+    const text = reason.startsWith("review not available:")
+      ? reason
+      : `review not available: ${reason}`;
+    return `Reviewer: ${text}`;
+  }
+  return null;
+}
+
+/** Count items the Reviewer actually sent back, ignoring recorded-only second send-backs. */
+export function countReviewerSendBacks(events: LedgerEvent[]): number {
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== "step.finished" || event.step !== "review" || event.itemId === undefined) {
+      continue;
+    }
+    const data = eventData(event);
+    if (data.verdict !== "send-back") continue;
+    if (data.recordedOnly === true || data.sentBack === false) continue;
+    ids.add(event.itemId);
+  }
+  return ids.size;
+}
+
 export function extractNeedsYou(events: LedgerEvent[]): NeedsYouItem[] {
   const needsYou = new Map<string, NeedsYouItem>();
   for (const event of events) {
     if (event.kind !== "item.needs-you") continue;
     const data = eventData(event);
+    if (data.falseAlarm === true) continue;
     const itemId = event.itemId ?? "unknown";
     const reason = firstString(data, ["reason", "message"]) ?? NOT_RECORDED;
     needsYou.set(itemId, { itemId, reason });
   }
   return [...needsYou.values()];
+}
+
+export interface FalseAlarmItem {
+  itemId: string;
+  repo: string;
+  file: string;
+  rule: string;
+  line: number | null;
+  message: string | null;
+  reason: string;
+}
+
+function messageEntriesFromData(
+  data: Record<string, unknown>
+): { line: number | null; message: string }[] {
+  const result: { line: number | null; message: string }[] = [];
+  if (Array.isArray(data.messages)) {
+    for (const entry of data.messages) {
+      if (isRecord(entry) && typeof entry.message === "string" && entry.message.trim() !== "") {
+        const line =
+          typeof entry.line === "number" && Number.isFinite(entry.line) && entry.line > 0
+            ? entry.line
+            : null;
+        result.push({ line, message: entry.message.trim() });
+      } else if (typeof entry === "string" && entry.trim() !== "") {
+        result.push({ line: null, message: entry.trim() });
+      }
+    }
+  }
+  const single = firstString(data, ["message"]);
+  if (single !== null) result.push({ line: null, message: single });
+  return result;
+}
+
+export function extractFalseAlarms(events: LedgerEvent[], repoOverride?: string): FalseAlarmItem[] {
+  const alarms = new Map<string, FalseAlarmItem>();
+  for (const event of events) {
+    if (event.kind !== "item.needs-you") continue;
+    const data = eventData(event);
+    if (data.falseAlarm !== true) continue;
+    const itemId = event.itemId ?? "unknown";
+    const handoff = handoffDataFor(events, itemId);
+    const handoffEntries = messageEntriesFromData(handoff);
+    const terminalEntries = messageEntriesFromData(data);
+    const entries = handoffEntries.length > 0 ? handoffEntries : terminalEntries;
+    const first = entries[0];
+    alarms.set(itemId, {
+      itemId,
+      repo: repoOverride ?? repoFromEvents(events),
+      file: firstString(handoff, ["file"]) ?? itemId,
+      rule: firstString(handoff, ["rule"]) ?? NOT_RECORDED,
+      line: first?.line ?? null,
+      message: entries.length > 0 ? entries.map((entry) => entry.message).join("; ") : null,
+      reason: firstString(data, ["reason", "message"]) ?? NOT_RECORDED
+    });
+  }
+  return [...alarms.values()];
 }
 
 export function extractFailureRecords(events: LedgerEvent[]): FailureRecord[] {
@@ -119,6 +240,7 @@ export function extractFailureRecords(events: LedgerEvent[]): FailureRecord[] {
     if (event === undefined) continue;
     const data = eventData(event);
     if (event.kind === "step.finished") {
+      if (data.falseAlarm === true) continue;
       const error = firstString(data, ["error", "reason"]);
       const findings = Array.isArray(data.findings)
         ? data.findings.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
@@ -279,7 +401,12 @@ export function extractUsage(event: LedgerEvent): UsageTotals | null {
     return null;
   }
   const costInr = typeof usage.costInr === "number" && Number.isFinite(usage.costInr) ? usage.costInr : null;
-  return { inputTokens, cachedInputTokens, outputTokens, costInr };
+  const result: UsageTotals = { inputTokens, cachedInputTokens, outputTokens, costInr };
+  if (typeof usage.provider === "string" && usage.provider !== "") result.provider = usage.provider;
+  if (typeof usage.model === "string" && usage.model !== "") result.model = usage.model;
+  if (typeof usage.backup === "string" && usage.backup !== "") result.backup = usage.backup;
+  if (usage.planUsage === true) result.planUsage = true;
+  return result;
 }
 
 export function sumUsage(events: LedgerEvent[]): UsageTotals | null {
@@ -318,6 +445,8 @@ export function extractServiceWaits(events: LedgerEvent[]): ServiceWait[] {
       existing.totalMs += Math.max(0, waitMs);
     }
   }
+  const credits = waits.get("credits");
+  if (credits !== undefined) credits.totalMs = creditWaitMs(events);
   return [...waits.values()].sort((a, b) => a.service.localeCompare(b.service));
 }
 
@@ -423,6 +552,114 @@ export function formatCost(cost: number | null): string {
 
 export function formatTokens(value: number | null): string {
   return value === null ? NOT_RECORDED : String(value);
+}
+
+export interface ModelUsageSummary {
+  provider: string;
+  model: string;
+  backup: string | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costInr: number | null;
+  planUsage: boolean;
+}
+
+/** Sum usage per provider and model, keeping backup costs apart from the main provider. */
+export function extractModelUsage(events: LedgerEvent[]): ModelUsageSummary[] {
+  const groups = new Map<string, ModelUsageSummary>();
+  for (const event of events) {
+    const usage = extractUsage(event);
+    if (usage === null) continue;
+    const provider = usage.provider ?? "main";
+    const model = usage.model ?? "main";
+    const backup = usage.backup ?? null;
+    const planUsage = usage.planUsage === true;
+    const key = `${provider}\u0000${model}\u0000${backup ?? ""}\u0000${planUsage ? "plan" : "cost"}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = {
+        provider,
+        model,
+        backup,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        costInr: 0,
+        planUsage
+      };
+      groups.set(key, group);
+    }
+    group.inputTokens += usage.inputTokens;
+    group.cachedInputTokens += usage.cachedInputTokens;
+    group.outputTokens += usage.outputTokens;
+    if (planUsage || usage.costInr === null) group.costInr = null;
+    else if (group.costInr !== null) group.costInr += usage.costInr;
+  }
+  return [...groups.values()];
+}
+
+function formatModelTime(ts: string): string {
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return ts;
+  const date = new Date(ms);
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absolute = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} ${offset}`;
+}
+
+function modelRoleLabel(role: string): string {
+  if (role === "coder") return "Coder";
+  if (role === "agents") return "Omega agents";
+  return role;
+}
+
+function modelCostText(group: ModelUsageSummary): string {
+  if (group.planUsage) return "plan usage (unknown)";
+  if (group.costInr === null) return NOT_RECORDED;
+  return `${group.costInr.toFixed(2)} INR`;
+}
+
+/** Render the Models section: switches and usage per provider and model. */
+export function renderModelSection(events: LedgerEvent[]): string {
+  const switches = events.filter((event) => event.kind === "model.switch");
+  const usage = extractModelUsage(events);
+  const hasModelUsage = usage.some(
+    (group) =>
+      group.provider !== "main" ||
+      group.model !== "main" ||
+      group.backup !== null ||
+      group.planUsage
+  );
+  if (switches.length === 0 && !hasModelUsage) return "";
+  const lines: string[] = ["## Models", ""];
+  for (const event of switches) {
+    const data = eventData(event);
+    const role = firstString(data, ["role"]) ?? "model";
+    const from = firstString(data, ["from"]) ?? "main";
+    const to = firstString(data, ["to"]) ?? "main";
+    const reason = firstString(data, ["reason"]);
+    const time = formatModelTime(event.ts);
+    const action =
+      to === "main"
+        ? `${modelRoleLabel(role)} went back to main`
+        : `${modelRoleLabel(role)} switched from ${from} to ${to}`;
+    lines.push(`- ${time}: ${action}${reason === null ? "" : ` (${reason})`}.`);
+  }
+  if (usage.length > 0) {
+    if (switches.length > 0) lines.push("");
+    lines.push("Usage by provider and model:");
+    for (const group of usage) {
+      const backupPart = group.backup === null ? "" : ` (backup ${group.backup})`;
+      lines.push(
+        `- ${group.provider} / ${group.model}${backupPart}: ${group.inputTokens} input, ${group.cachedInputTokens} cached, ${group.outputTokens} output, cost ${modelCostText(group)}`
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 export function formatPr(item: MergedItem): string {
@@ -538,7 +775,14 @@ function handoffDataFor(events: LedgerEvent[], itemId: string): Record<string, u
     if (event.agent === "dispatcher") return data;
     if (fallback === null) fallback = data;
   }
-  return fallback ?? {};
+  if (fallback !== null) return fallback;
+  for (const event of events) {
+    if (event.itemId !== itemId) continue;
+    if (event.kind !== "item.merged" && event.kind !== "item.needs-you") continue;
+    const data = eventData(event);
+    if (Object.keys(data).length > 0) return data;
+  }
+  return {};
 }
 
 function prNumberForItem(events: LedgerEvent[], itemId: string): number | null {
@@ -643,108 +887,235 @@ export function cleanTranscript(text: string): string {
   return text;
 }
 
-type ProofKind = "proven" | "no-proof";
-
-function latestProofKind(events: LedgerEvent[], itemId: string): ProofKind | null {
-  let kind: ProofKind | null = null;
-  for (const event of events) {
-    if (event.kind !== "step.finished" || event.step !== "test" || event.itemId !== itemId) continue;
-    const data = eventData(event);
-    const proof = data.proof;
-    if (!isRecord(proof)) continue;
-    if (typeof proof.noProof === "string" && proof.noProof.trim() !== "") {
-      kind = "no-proof";
-      continue;
-    }
-    if (
-      typeof proof.file === "string" &&
-      typeof proof.failedOnOld === "boolean" &&
-      typeof proof.passedOnNew === "boolean" &&
-      typeof proof.oldOutput === "string"
-    ) {
-      kind = proof.failedOnOld && proof.passedOnNew ? "proven" : "no-proof";
-    }
-  }
-  return kind;
-}
-
-interface MergedEntry {
-  item: MergedItem;
-  file: string;
-  messages: string[];
-  proofKind: ProofKind | null;
-}
-
-interface MergedBlock {
-  header: string | null;
-  entries: { entry: MergedEntry; repo?: string }[];
-}
-
 export interface MergedSource {
   events: LedgerEvent[];
   repo?: string;
 }
 
-function mergedEntryFor(events: LedgerEvent[], item: MergedItem): MergedEntry {
-  const data = handoffDataFor(events, item.itemId);
+interface MergedReportEntry {
+  item: MergedItem;
+  repo: string;
+  file: string;
+  files: string[];
+  rule: string;
+  reportLabel: string | null;
+  reportProject: string | null;
+  messages: string[];
+  proof: ProofRecord | null;
+  proven: boolean;
+  review: string | null;
+}
+
+function itemField(events: LedgerEvent[], itemId: string, keys: string[]): string | null {
+  for (const event of events) {
+    if (event.itemId !== itemId) continue;
+    const value = firstString(eventData(event), keys);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function itemNumberField(events: LedgerEvent[], itemId: string, keys: string[]): number | null {
+  for (const event of events) {
+    if (event.itemId !== itemId) continue;
+    const value = firstNumber(eventData(event), keys);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function filesFromData(data: Record<string, unknown>): string[] {
+  const files: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value === "string" && value.trim() !== "" && !files.includes(value.trim())) {
+      files.push(value.trim());
+    }
+  };
+  if (Array.isArray(data.files)) for (const entry of data.files) add(entry);
+  if (Array.isArray(data.changedFiles)) for (const entry of data.changedFiles) add(entry);
+  add(data.file);
+  return files;
+}
+
+function filesForItem(events: LedgerEvent[], itemId: string, data: Record<string, unknown>): string[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "item.merged" || event.kind === "item.needs-you") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "step.finished" && event.step === "guard") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.itemId !== itemId) continue;
+    if (event.kind === "step.finished" && event.step === "code") {
+      const files = filesFromData(eventData(event));
+      if (files.length > 0) return files;
+    }
+  }
+  return filesFromData(data);
+}
+
+function formatFiles(files: string[], fallback: string): string {
+  const list = files.length > 0 ? files : [fallback];
+  return list.map((file) => `\`${file}\``).join(", ");
+}
+
+function mergedReportEntry(source: MergedSource, item: MergedItem): MergedReportEntry {
+  const data = handoffDataFor(source.events, item.itemId);
+  const files = filesForItem(source.events, item.itemId, data);
+  const proof = latestProofForItem(source.events, item.itemId);
+  const proven = proof !== null && "file" in proof && proof.failedOnOld && proof.passedOnNew;
+  const mergedItem: MergedItem = {
+    ...item,
+    prNumber: item.prNumber ?? itemNumberField(source.events, item.itemId, ["prNumber", "number"]),
+    prUrl: item.prUrl ?? itemField(source.events, item.itemId, ["prUrl", "pullRequestUrl"]),
+    gateUrl: item.gateUrl ?? itemField(source.events, item.itemId, ["gateUrl", "gateLink", "checkUrl"])
+  };
   return {
-    item,
-    file: firstString(data, ["file"]) ?? item.itemId,
+    item: mergedItem,
+    repo: source.repo ?? repoFromEvents(source.events),
+    file: files[0] ?? firstString(data, ["file"]) ?? item.itemId,
+    files,
+    rule: firstString(data, ["rule"]) ?? "",
+    reportLabel:
+      firstString(data, ["reportLabel"]) ?? itemField(source.events, item.itemId, ["reportLabel"]),
+    reportProject:
+      firstString(data, ["reportProject"]) ?? itemField(source.events, item.itemId, ["reportProject"]),
     messages: messagesFromData(data),
-    proofKind: latestProofKind(events, item.itemId)
+    proof,
+    proven,
+    review: reviewSummaryFor(source.events, item.itemId)
   };
 }
 
-function mergedPrLine(entry: MergedEntry, repo?: string): string {
-  const gate = entry.item.gateUrl === null ? `gate: ${NOT_RECORDED}` : `[gate](${entry.item.gateUrl})`;
-  const filePart = repo === undefined ? `\`${entry.file}\`` : `${repo}: \`${entry.file}\``;
-  let line = `PR ${formatPr(entry.item)} — ${filePart} (${gate}).`;
-  const said = formatMessageCounts(entry.messages);
-  if (said !== "") line += ` SonarQube said: ${ensureSentenceEnd(said)}`;
-  if (entry.proofKind === "proven") line += " Bug proven by a test.";
-  else if (entry.proofKind === "no-proof") line += " No proof of a real bug; see below.";
-  return line;
-}
-
-export function renderMergedEntriesFor(sources: MergedSource[]): string[] {
-  const blocks: MergedBlock[] = [];
-  const byKey = new Map<string, MergedBlock>();
+function mergedReportEntries(sources: MergedSource[]): MergedReportEntry[] {
+  const entries: MergedReportEntry[] = [];
   for (const source of sources) {
     for (const item of extractMerged(source.events)) {
-      const entry = mergedEntryFor(source.events, item);
-      const data = handoffDataFor(source.events, item.itemId);
-      const rule = firstString(data, ["rule"]);
-      if (rule === null) {
-        blocks.push({ header: null, entries: [{ entry, repo: source.repo }] });
-        continue;
-      }
-      const meaning = ruleMeaning(rule);
-      const key = meaning !== null ? `meaning:${meaning}` : `rule:${rule}`;
-      const header = meaning !== null ? `**${sentence(meaning)}**` : `**Rule ${rule}**`;
-      let block = byKey.get(key);
-      if (block === undefined) {
-        block = { header, entries: [] };
-        byKey.set(key, block);
-        blocks.push(block);
-      }
-      block.entries.push({ entry, repo: source.repo });
+      entries.push(mergedReportEntry(source, item));
     }
   }
+  return entries;
+}
+
+function issueText(entry: MergedReportEntry): string {
+  const messages = [...new Set(entry.messages)];
+  if (messages.length === 0) return entry.rule !== "" ? entry.rule : NOT_RECORDED;
+  const text = messages.join("; ");
+  return entry.rule !== "" ? `${text} (${entry.rule})` : text;
+}
+
+function prGateText(item: MergedItem): string {
+  const gate = item.gateUrl === null ? `gate: ${NOT_RECORDED}` : `[gate](${item.gateUrl})`;
+  return `PR ${formatPr(item)}, ${gate}`;
+}
+
+function realBugLine(entry: MergedReportEntry): string {
+  if (entry.reportLabel !== null) {
+    const project = entry.reportProject ?? NOT_RECORDED;
+    return `- ${entry.reportLabel} — ${entry.repo} — ${prGateText(entry.item)}. Reported by a user of ${project}.`;
+  }
+  return `- ${entry.repo}: ${formatFiles(entry.files, entry.file)} — ${issueText(entry)} — ${prGateText(entry.item)}.`;
+}
+
+export function renderRealBugsFixed(sources: MergedSource[]): string[] {
+  const entries = mergedReportEntries(sources).filter((entry) => entry.proven);
+  const reported = entries.filter((entry) => entry.reportLabel !== null);
+  const sonar = entries.filter((entry) => entry.reportLabel === null);
   const lines: string[] = [];
-  for (const block of blocks) {
-    if (block.header === null) {
-      for (const item of block.entries) lines.push(`- ${mergedPrLine(item.entry, item.repo)}`);
-      continue;
-    }
-    const count = block.entries.length;
-    lines.push(`- ${block.header} (${count} ${count === 1 ? "fix" : "fixes"})`);
-    for (const item of block.entries) lines.push(`  - ${mergedPrLine(item.entry, item.repo)}`);
+  for (const entry of [...reported, ...sonar]) {
+    lines.push(realBugLine(entry));
+    const proofFile = entry.proof !== null && "file" in entry.proof ? entry.proof.file : NOT_RECORDED;
+    lines.push(`  Proof: \`${proofFile}\` fails on the old code and passes on the fix.`);
+    if (entry.review !== null) lines.push(`  ${entry.review}`);
   }
   return lines;
 }
 
-export function renderMergedEntries(events: LedgerEvent[]): string[] {
-  return renderMergedEntriesFor([{ events }]);
+function tidyUpLine(entry: MergedReportEntry): string {
+  const gate = entry.item.gateUrl === null ? `gate: ${NOT_RECORDED}` : `[gate](${entry.item.gateUrl})`;
+  let line = `PR ${formatPr(entry.item)} — ${entry.repo}: ${formatFiles(entry.files, entry.file)} (${gate}).`;
+  const said = formatMessageCounts(entry.messages);
+  if (said !== "") {
+    line += entry.reportLabel !== null
+      ? ` Report: ${ensureSentenceEnd(said)}`
+      : ` SonarQube said: ${ensureSentenceEnd(said)}`;
+  }
+  return line;
+}
+
+export function renderTidyUps(sources: MergedSource[]): string[] {
+  const entries = mergedReportEntries(sources).filter((entry) => !entry.proven);
+  if (entries.length === 0) return [];
+  const blocks: { header: string | null; entries: MergedReportEntry[] }[] = [];
+  const byKey = new Map<string, { header: string | null; entries: MergedReportEntry[] }>();
+  for (const entry of entries) {
+    if (entry.reportLabel !== null) {
+      const key = `report:${entry.reportLabel}`;
+      let block = byKey.get(key);
+      if (block === undefined) {
+        block = { header: `**${entry.reportLabel}**`, entries: [] };
+        byKey.set(key, block);
+        blocks.push(block);
+      }
+      block.entries.push(entry);
+      continue;
+    }
+    if (entry.rule === "") {
+      blocks.push({ header: null, entries: [entry] });
+      continue;
+    }
+    const meaning = ruleMeaning(entry.rule);
+    const key = meaning !== null ? `meaning:${meaning}` : `rule:${entry.rule}`;
+    const header = meaning !== null ? `**${sentence(meaning)}**` : `**Rule ${entry.rule}**`;
+    let block = byKey.get(key);
+    if (block === undefined) {
+      block = { header, entries: [] };
+      byKey.set(key, block);
+      blocks.push(block);
+    }
+    block.entries.push(entry);
+  }
+  const lines: string[] = [];
+  for (const block of blocks) {
+    if (block.header === null) {
+      for (const entry of block.entries) lines.push(`- ${tidyUpLine(entry)}`);
+      continue;
+    }
+    const count = block.entries.length;
+    lines.push(`- ${block.header} (${count} ${count === 1 ? "tidy-up" : "tidy-ups"})`);
+    for (const entry of block.entries) lines.push(`  - ${tidyUpLine(entry)}`);
+  }
+  return lines;
+}
+
+export function renderFalseAlarms(sources: MergedSource[]): string[] {
+  const lines: string[] = [];
+  for (const source of sources) {
+    for (const alarm of extractFalseAlarms(source.events, source.repo)) {
+      const location = alarm.line !== null ? `\`${alarm.file}:${alarm.line}\`` : `\`${alarm.file}\``;
+      const messagePart = alarm.message !== null ? ` — ${alarm.message}` : "";
+      lines.push(`- ${alarm.repo}: ${location}${messagePart} — ${alarm.reason}`);
+    }
+  }
+  return lines;
+}
+
+function mergedReportCounts(events: LedgerEvent[]): { real: number; reported: number; tidy: number } {
+  const entries = mergedReportEntries([{ events }]);
+  const real = entries.filter((entry) => entry.proven).length;
+  const reported = entries.filter((entry) => entry.proven && entry.reportLabel !== null).length;
+  return { real, reported, tidy: entries.length - real };
 }
 
 interface FailureGroup {
@@ -878,8 +1249,9 @@ export function renderFailureEntries(events: LedgerEvent[], repo?: string): stri
       continue;
     }
     const data = handoffDataFor(events, block.itemId);
-    const file = firstString(data, ["file"]) ?? block.itemId;
-    const header = repo === undefined ? `- \`${file}\`` : `- ${repo}: \`${file}\``;
+    const files = filesForItem(events, block.itemId, data);
+    const file = formatFiles(files, firstString(data, ["file"]) ?? block.itemId);
+    const header = repo === undefined ? `- ${file}` : `- ${repo}: ${file}`;
     entries.push(`${header} — ${itemEnding(events, block.itemId)}`);
     for (const group of block.groups) {
       const detail = endWithPeriod(shortenDetail(cleanTranscript(group.detail)));
@@ -947,8 +1319,10 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
   const entries: string[] = [];
   for (const item of extractNeedsYou(events)) {
     const data = handoffDataFor(events, item.itemId);
-    const file = firstString(data, ["file"]) ?? item.itemId;
+    const files = filesForItem(events, item.itemId, data);
+    const file = formatFiles(files, firstString(data, ["file"]) ?? item.itemId);
     const rule = firstString(data, ["rule"]) ?? NOT_RECORDED;
+    const reportLabel = firstString(data, ["reportLabel"]);
     const reason = endWithPeriod(shortenDetail(cleanTranscript(item.reason)));
     const prLink = prLinkForItem(events, item.itemId);
     const gateLink = gateLinkForItem(events, item.itemId);
@@ -956,15 +1330,23 @@ export function renderNeedsHumanEntries(events: LedgerEvent[], repo?: string): s
     if (prLink !== null) linkParts.push(`PR ${prLink}`);
     if (gateLink !== null) linkParts.push(gateLink);
     const prefix = repo === undefined ? "- " : `- ${repo}: `;
-    let line = `${prefix}\`${file}\` — ${reason}`;
+    let line = `${prefix}${file} — ${reason}`;
     if (linkParts.length > 0) {
       line += ` ${linkParts.join(", ")}.`;
     } else {
       const said = formatMessageCounts(messagesFromData(data));
-      if (said !== "") line += ` SonarQube said: ${ensureSentenceEnd(said)}`;
+      if (said !== "") {
+        line += reportLabel !== null
+          ? ` Report: ${ensureSentenceEnd(said)}`
+          : ` SonarQube said: ${ensureSentenceEnd(said)}`;
+      }
     }
     entries.push(line);
-    entries.push(`  - Rule ${rule}, left for a human. The crew will not pick it up again in this run.`);
+    entries.push(
+      reportLabel !== null
+        ? `  - ${reportLabel}, left for a human. The crew will not pick it up again in this run.`
+        : `  - Rule ${rule}, left for a human. The crew will not pick it up again in this run.`
+    );
   }
   for (const item of unfinishedItems(events)) {
     const filePart = item.file === null ? "" : ` — \`${item.file}\``;
@@ -1004,9 +1386,29 @@ export function renderLessonEntries(events: LedgerEvent[]): string[] {
   return renderLessonEntriesFor([events]);
 }
 
+export function creditNumberLines(credits: CreditsConfig | null, events: LedgerEvent[]): string[] {
+  const waitMs = creditWaitMs(events);
+  const waitLine =
+    events.length === 0
+      ? `- Time lost waiting for credits: ${NOT_RECORDED}`
+      : `- Time lost waiting for credits: ${formatDuration(waitMs)}`;
+  if (credits === null) {
+    return [`- Model credits left (estimate): ${NOT_RECORDED}`, waitLine];
+  }
+  const estimate = estimateCredits(credits, [events]);
+  const missing = estimate.missingCosts > 0 ? " (some steps have no recorded cost)" : "";
+  return [
+    `- Model credits left (estimate): ${estimate.estimate.toFixed(2)} INR${missing}`,
+    waitLine
+  ];
+}
+
 export function renderNumberLines(events: LedgerEvent[]): string[] {
   const hasEvents = events.length > 0;
   const mergedCount = hasEvents ? extractMerged(events).length : null;
+  const counts = hasEvents ? mergedReportCounts(events) : null;
+  const falseAlarms = hasEvents ? extractFalseAlarms(events).length : null;
+  const sentBack = hasEvents ? countReviewerSendBacks(events) : null;
   const needsYouCount = hasEvents ? extractNeedsYou(events).length : null;
   const crashes = countCrashes(events);
   const cleanResumes = countCleanResumes(events);
@@ -1015,14 +1417,21 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
   const usage = sumUsage(events);
   const sonar = extractSonar(events);
   const repeated = extractRepeated(events);
+  const credits = creditsFromEvents(events);
   const lines = [
     `- Merged: ${formatCount(mergedCount)}`,
+    `- Real bugs fixed: ${formatCount(counts?.real ?? null)}`,
+    `- Reported by users: ${formatCount(counts?.reported ?? null)}`,
+    `- Tidy-ups: ${formatCount(counts?.tidy ?? null)}`,
+    `- Sent back by the Reviewer: ${formatCount(sentBack)}`,
+    `- SonarQube looks wrong: ${formatCount(falseAlarms)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     ...sonarLines(sonar, { omitMissingSources: true }),
     `- Input tokens: ${formatTokens(usage?.inputTokens ?? null)}`,
     `- Cached input tokens: ${formatTokens(usage?.cachedInputTokens ?? null)}`,
     `- Output tokens: ${formatTokens(usage?.outputTokens ?? null)}`,
     `- Cost: ${formatCost(usage?.costInr ?? null)}`,
+    ...creditNumberLines(credits, events),
     `- Time the crew was running: ${formatHours(runningHours)}`,
     `- Total time from first to last event: ${formatHours(totalHours)}`,
     `- Crashes survived: ${formatCount(crashes)}`
@@ -1046,6 +1455,10 @@ export interface StoryContext {
   repos: string[];
   pickedUpCount: number;
   mergedCount: number;
+  realBugsFixedCount: number;
+  reportedBugsFixedCount: number;
+  tidyUpsCount: number;
+  falseAlarmCount: number;
   needsYouCount: number;
   unfinishedCount: number;
   failureCount: number;
@@ -1114,21 +1527,42 @@ function countSonarTimeouts(events: LedgerEvent[]): number {
   return count;
 }
 
+function countProvenUnmerged(events: LedgerEvent[]): number {
+  const merged = new Set<string>();
+  const itemIds = new Set<string>();
+  for (const event of events) {
+    if (event.itemId === undefined) continue;
+    itemIds.add(event.itemId);
+    if (event.kind === "item.merged") merged.add(event.itemId);
+  }
+  let count = 0;
+  for (const itemId of itemIds) {
+    if (merged.has(itemId)) continue;
+    const proof = latestProofForItem(events, itemId);
+    if (proof !== null && "file" in proof && proof.failedOnOld && proof.passedOnNew) count += 1;
+  }
+  return count;
+}
+
 export function storyContext(events: LedgerEvent[]): StoryContext {
   const pickedUp = pickedUpItemIds(events);
   const mergedIds = new Set<string>();
   const needsYouIds = new Set<string>();
+  const falseAlarmIds = new Set<string>();
   for (const event of events) {
     if (event.itemId === undefined) continue;
     if (event.kind === "item.merged") mergedIds.add(event.itemId);
-    if (event.kind === "item.needs-you") needsYouIds.add(event.itemId);
+    if (event.kind === "item.needs-you") {
+      if (eventData(event).falseAlarm === true) falseAlarmIds.add(event.itemId);
+      else needsYouIds.add(event.itemId);
+    }
   }
-  const unfinishedCount = [...pickedUp].filter((id) => !mergedIds.has(id) && !needsYouIds.has(id)).length;
+  const unfinishedCount = [...pickedUp].filter(
+    (id) => !mergedIds.has(id) && !needsYouIds.has(id) && !falseAlarmIds.has(id)
+  ).length;
   const failures = extractFailureRecords(events);
   const needsYou = extractNeedsYou(events);
-  const provenUnmergedCount = collectBugsProven(events).lines.filter((line) =>
-    line.includes("proven but not merged")
-  ).length;
+  const counts = mergedReportCounts(events);
   const allFailuresMerged = failures.length > 0 && failures.every((failure) => mergedIds.has(failure.itemId));
   const shift = shiftEnding(events);
   const hours = computeRunningHours(events);
@@ -1139,13 +1573,17 @@ export function storyContext(events: LedgerEvent[]): StoryContext {
     repos: repo === null ? [] : [repo],
     pickedUpCount: pickedUp.size,
     mergedCount: mergedIds.size,
+    realBugsFixedCount: counts.real,
+    reportedBugsFixedCount: counts.reported,
+    tidyUpsCount: counts.tidy,
+    falseAlarmCount: falseAlarmIds.size,
     needsYouCount: needsYouIds.size,
     unfinishedCount,
     failureCount: failures.length,
     allFailuresMerged,
     firstFailureDetail: failures.length > 0 ? shortenDetail(cleanTranscript(failures[0]!.detail)) : null,
     firstNeedsYouReason: needsYou.length > 0 ? shortenDetail(cleanTranscript(needsYou[0]!.reason)) : null,
-    provenUnmergedCount,
+    provenUnmergedCount: countProvenUnmerged(events),
     shiftEnded: shift.ended,
     shiftError: shift.error,
     crashes: countCrashes(events),
@@ -1186,6 +1624,10 @@ export function combineStoryContexts(contexts: StoryContext[], options: CombineS
     repos,
     pickedUpCount: sum((ctx) => ctx.pickedUpCount),
     mergedCount: sum((ctx) => ctx.mergedCount),
+    realBugsFixedCount: sum((ctx) => ctx.realBugsFixedCount),
+    reportedBugsFixedCount: sum((ctx) => ctx.reportedBugsFixedCount),
+    tidyUpsCount: sum((ctx) => ctx.tidyUpsCount),
+    falseAlarmCount: sum((ctx) => ctx.falseAlarmCount),
     needsYouCount: sum((ctx) => ctx.needsYouCount),
     unfinishedCount: sum((ctx) => ctx.unfinishedCount),
     failureCount,
@@ -1275,6 +1717,13 @@ function statusSentence(ctx: StoryContext): string {
         : `${ctx.provenUnmergedCount} fixes are proven but not merged`
     );
   }
+  if (ctx.falseAlarmCount > 0) {
+    clauses.push(
+      ctx.falseAlarmCount === 1
+        ? "SonarQube looks wrong on 1 finding"
+        : `SonarQube looks wrong on ${ctx.falseAlarmCount} findings`
+    );
+  }
   if (ctx.failedTargets.length > 0) {
     const verb = ctx.failedTargets.length === 1 ? "stopped with an error" : "stopped with errors";
     clauses.push(`${listNames(ctx.failedTargets)} ${verb}`);
@@ -1337,12 +1786,39 @@ function humourSentences(ctx: StoryContext): string[] {
   return sentences;
 }
 
+function fixesSentence(ctx: StoryContext): string | null {
+  if (ctx.mergedCount === 0) return null;
+  const real = ctx.realBugsFixedCount;
+  const reported = ctx.reportedBugsFixedCount;
+  const tidy = ctx.tidyUpsCount;
+  let text: string;
+  if (real > 0) {
+    text = `fixed ${real} real ${real === 1 ? "bug" : "bugs"}`;
+    if (reported > 0) {
+      text +=
+        reported === 1
+          ? ", 1 of them reported by a user"
+          : `, ${reported} of them reported by users`;
+    }
+    if (tidy > 0) {
+      const tidyPart = `made ${tidy} ${tidy === 1 ? "tidy-up" : "tidy-ups"}`;
+      text += reported > 0 ? `, and ${tidyPart}` : ` and ${tidyPart}`;
+    }
+  } else {
+    text = "fixed no real bugs";
+    if (tidy > 0) text += ` and made ${tidy} ${tidy === 1 ? "tidy-up" : "tidy-ups"}`;
+  }
+  return `It ${text}.`;
+}
+
 export function buildStoryFromContext(ctx: StoryContext): string {
   const sentences: string[] = [];
   if (ctx.mergedCount === 0) {
     sentences.push("Nothing was merged, so this is a report, not a victory lap.");
   }
   sentences.push(workSentence(ctx));
+  const fixes = fixesSentence(ctx);
+  if (fixes !== null) sentences.push(fixes);
   sentences.push(statusSentence(ctx));
   if (ctx.mergedCount > 0) {
     sentences.push(...humourSentences(ctx));
@@ -1361,19 +1837,6 @@ export function buildStory(events: LedgerEvent[]): string {
   return buildStoryFromContext(storyContext(events));
 }
 
-export function renderBugsProvenSection(summary: { lines: string[]; provenCount: number; hasResults: boolean }): string {
-  if (!summary.hasResults) return "";
-  const withoutProof = summary.lines.length - summary.provenCount;
-  let intro: string;
-  if (summary.provenCount === 0) {
-    intro = "Nothing was proven tonight. Each fix below has the reason why.";
-  } else {
-    intro = `${summary.provenCount} proven: the test fails on the old code and passes on the fix.`;
-    if (withoutProof > 0) intro += ` ${withoutProof} without proof, and the reason why.`;
-  }
-  return ["## Bugs proven", "", intro, "", ...summary.lines].join("\n");
-}
-
 export function renderCrashLine(events: LedgerEvent[], repo?: string): string | null {
   const crashes = countCrashes(events);
   if (crashes === null || crashes <= 0) return null;
@@ -1388,13 +1851,31 @@ export function renderCrashLine(events: LedgerEvent[], repo?: string): string | 
 
 export function buildMorningReport(events: LedgerEvent[], runId: string): string {
   const parts: string[] = [`# Morning report — ${runId}`, "", buildStory(events), ""];
-  const mergedEntries = renderMergedEntries(events);
-  if (mergedEntries.length > 0) {
-    parts.push("## Merged", "", ...mergedEntries, "");
+  const sources: MergedSource[] = [{ events }];
+  const realBugs = renderRealBugsFixed(sources);
+  parts.push("## Real bugs fixed", "", ...(realBugs.length > 0 ? realBugs : ["None tonight."]), "");
+  const tidyUps = renderTidyUps(sources);
+  if (tidyUps.length > 0) {
+    parts.push("## Tidy-ups", "", "These keep the behaviour the same. They fix no bug.", "", ...tidyUps, "");
   }
-  const proofSection = renderBugsProvenSection(collectBugsProven(events));
-  if (proofSection !== "") {
-    parts.push(proofSection, "");
+  const falseAlarms = renderFalseAlarms(sources);
+  if (falseAlarms.length > 0) {
+    parts.push(
+      "## SonarQube looks wrong here",
+      "",
+      "The crew left this code alone. Mark each as a false positive if you agree.",
+      "",
+      ...falseAlarms,
+      ""
+    );
+  }
+  const modelSection = renderModelSection(events);
+  if (modelSection !== "") parts.push(modelSection, "");
+  const triageSection = renderTriageSection(events);
+  if (triageSection !== "") parts.push(triageSection, "");
+  const needsHumanEntries = renderNeedsHumanEntries(events);
+  if (needsHumanEntries.length > 0) {
+    parts.push("## Needs you", "", ...needsHumanEntries, "");
   }
   const failureEntries = renderFailureEntries(events);
   const crashLine = renderCrashLine(events);
@@ -1402,10 +1883,6 @@ export function buildMorningReport(events: LedgerEvent[], runId: string): string
   const wrongLines = [...failureEntries, ...(crashLine === null ? [] : [crashLine]), ...waitLines];
   if (wrongLines.length > 0) {
     parts.push("## What went wrong", "", ...wrongLines, "");
-  }
-  const needsHumanEntries = renderNeedsHumanEntries(events);
-  if (needsHumanEntries.length > 0) {
-    parts.push("## Needs a human", "", ...needsHumanEntries, "");
   }
   const lessonEntries = renderLessonEntries(events);
   if (lessonEntries.length > 0) {

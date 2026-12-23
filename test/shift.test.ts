@@ -3,11 +3,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { status } from "../src/cli.ts";
+import { buildDeps, status } from "../src/cli.ts";
 import { openLedger } from "../src/ledger.ts";
 import { acquireStateLock } from "../src/lock.ts";
 import { issuesToItems, openQueue } from "../src/queue.ts";
 import {
+  buildDepsForTarget,
   checkShift,
   loadShiftConfig,
   reportShift,
@@ -17,6 +18,7 @@ import {
   stopShift
 } from "../src/shift.ts";
 import type {
+  BugReport,
   CheckRun,
   CoderPort,
   CoderRequest,
@@ -25,6 +27,7 @@ import type {
   CommitResult,
   Config,
   CreatePullRequestInput,
+  FallbackPort,
   ForgePort,
   InvestigationBrief,
   InvestigatorPort,
@@ -42,6 +45,9 @@ import type {
   ScanResult,
   SonarIssue,
   SonarPort,
+  TriageBatchRequest,
+  TriageBatchResult,
+  TriagePort,
   Workspace,
   WorkspacePort
 } from "../src/types.ts";
@@ -302,6 +308,8 @@ class FakeCoder implements CoderPort {
 const SHIFT_BRIEF: InvestigationBrief = {
   wrong: "The variable is unused.",
   cause: "It was left behind after a refactor.",
+  rootCause: "The unused variable was left behind after a refactor.",
+  files: [{ path: "src/lib/a.js", reason: "the faulty file" }],
   mustNotChange: ["public API"],
   tests: ["test/foo.test.js"],
   risk: "low",
@@ -338,6 +346,54 @@ class FakeScan implements ScanPort {
   }
 }
 
+class FakeTriage implements TriagePort {
+  reports: BugReport[] = [{ number: 1, title: "ready report", body: "body" }];
+  batchCalls: TriageBatchRequest[] = [];
+  signals: (AbortSignal | undefined)[] = [];
+  hang = false;
+
+  async listReports(): Promise<BugReport[]> {
+    return this.reports.map((report) => ({ ...report }));
+  }
+
+  async triageBatch(request: TriageBatchRequest): Promise<TriageBatchResult> {
+    this.batchCalls.push(request);
+    this.signals.push(request.signal);
+    if (this.hang) {
+      return new Promise<TriageBatchResult>((resolve) => {
+        const signal = request.signal;
+        const aborted = (): TriageBatchResult => ({
+          ok: false,
+          reason: "aborted",
+          serviceProblem: false,
+          modelCalls: 0,
+          toolCalls: 0,
+          durationMs: 0
+        });
+        if (signal === undefined) return;
+        if (signal.aborted) {
+          resolve(aborted());
+          return;
+        }
+        signal.addEventListener("abort", () => resolve(aborted()), { once: true });
+      });
+    }
+    return {
+      ok: true,
+      answers: request.reports.map((report) => ({
+        number: report.number,
+        kind: "ready",
+        file: "src/lib/a.js",
+        severity: "wrong result",
+        why: "Wrong."
+      })),
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 1
+    };
+  }
+}
+
 interface TargetHarness {
   name: string;
   repoDir: string;
@@ -368,6 +424,8 @@ interface TargetOptions {
   nodeModules?: boolean;
   remote?: string;
   investigator?: boolean;
+  triage?: boolean;
+  fallback?: boolean;
 }
 
 function createTarget(root: string, name: string, options: TargetOptions = {}): TargetHarness {
@@ -423,6 +481,12 @@ function createTarget(root: string, name: string, options: TargetOptions = {}): 
     },
     ...(options.investigator === true
       ? { investigator: { baseUrl: "https://api.sarvam.ai/v2", maxModelCalls: 6, timeoutMs: 60000 } }
+      : {}),
+    ...(options.triage === true
+      ? { triage: { repo: `josdejong/${name}`, label: "bug", max: 60 } }
+      : {}),
+    ...(options.fallback === true
+      ? { fallback: [{ name: "backup", coder: { configSet: "backup", model: "backup-model" } }] }
       : {}),
     paths: {
       stateDir,
@@ -569,19 +633,40 @@ describe("loadShiftConfig", () => {
 
   it("loads the repository shift.json with the four targets in order", () => {
     const loaded = loadShiftConfig(join(process.cwd(), "shift.json"));
-    expect(loaded.config.nightHours).toBe(8);
+    expect(loaded.config.nightHours).toBe(6.5);
     expect(loaded.config.targets).toEqual([
-      "night-shift.nodemailer.json",
+      "night-shift.mathjs.json",
       "night-shift.knex.json",
-      "night-shift.config.json",
-      "night-shift.mathjs.json"
+      "night-shift.nodemailer.json",
+      "night-shift.config.json"
     ]);
     expect(loaded.targets.map((target) => target.config.target.repo)).toEqual([
-      "nodemailer",
+      "mathjs",
       "knex",
-      "moment",
-      "mathjs"
+      "nodemailer",
+      "moment"
     ]);
+  });
+
+  it("validates the optional credits block in shift.json", () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment");
+    const credits = { balance: 100, readAt: "2026-01-01T00:00:00.000Z", alertAt: 20, currency: "INR" };
+    const path = join(root, "credits.json");
+    writeFileSync(path, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits }));
+    expect(loadShiftConfig(path).config.credits).toEqual(credits);
+
+    const badCurrency = join(root, "bad-currency.json");
+    writeFileSync(badCurrency, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, currency: "USD" } }));
+    expect(() => loadShiftConfig(badCurrency)).toThrow(/credits.currency/);
+
+    const badReadAt = join(root, "bad-read-at.json");
+    writeFileSync(badReadAt, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, readAt: "yesterday" } }));
+    expect(() => loadShiftConfig(badReadAt)).toThrow(/credits.readAt/);
+
+    const badBalance = join(root, "bad-balance.json");
+    writeFileSync(badBalance, JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits: { ...credits, balance: -1 } }));
+    expect(() => loadShiftConfig(badBalance)).toThrow(/credits.balance/);
   });
 });
 
@@ -1171,6 +1256,145 @@ describe("runShift", () => {
     expect(result.targets[0]?.merged).toHaveLength(2);
     expect(moment.investigator.calls).toHaveLength(2);
     expect(moment.coder.calls[0]?.brief).toEqual(SHIFT_BRIEF);
+  });
+
+  it("runs triage through the port in a shift and writes the Bug reports sorted section", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { triage: true });
+    const shiftConfigPath = writeShiftConfig(root, 0.01, [moment]);
+    const clock = createClock();
+    const triage = new FakeTriage();
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-triage",
+      now: clock.now,
+      ports: { ...moment.ports, triage },
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.status).toBe("finished");
+    expect(triage.batchCalls.length).toBeGreaterThan(0);
+    const morning = readFileSync(join(root, "runs", "shift-triage", "MORNING.md"), "utf8");
+    expect(morning).toContain("## Bug reports sorted");
+    expect(morning).toContain("ready report");
+  }, 30_000);
+
+  it("does not create the real triage agent when a fake coder is passed", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { triage: true });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-no-real-triage",
+      now: clock.now,
+      ports: portsFor([moment]),
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets[0]?.status).toBe("finished");
+    const ledger = readLedger(join(root, "runs", "shift-no-real-triage-moment"));
+    expect(ledger.some((event) => event.kind.startsWith("triage."))).toBe(false);
+  }, 30_000);
+
+  it("stops a target's triage when its work ends and never delays the next target", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { triage: true });
+    const knex = createTarget(root, "knex");
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment, knex]);
+    const clock = createClock();
+    const triage = new FakeTriage();
+    triage.hang = true;
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-triage-stop",
+      now: clock.now,
+      ports: (config: Config) =>
+        config.target.repo === "moment" ? { ...moment.ports, triage } : knex.ports,
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.targets.map((target) => target.status)).toEqual(["finished", "finished"]);
+    expect(result.targets[0]?.merged).toHaveLength(2);
+    expect(result.targets[1]?.merged).toHaveLength(2);
+    expect(triage.batchCalls.length).toBeGreaterThan(0);
+    expect(triage.signals[0]?.aborted).toBe(true);
+    expect(knex.coder.calls).toHaveLength(2);
+  }, 30_000);
+
+  it("stops a target's triage when the night ends", async () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { triage: true });
+    const shiftConfigPath = writeShiftConfig(root, 0.002, [moment]);
+    const clock = createClock();
+    const triage = new FakeTriage();
+    triage.hang = true;
+    const result = await runShift({
+      shiftConfigPath,
+      shiftId: "shift-triage-night-end",
+      now: clock.now,
+      ports: { ...moment.ports, triage },
+      crewOptions: { sleep: clock.sleep, sonarPollMs: 1000, gateTimeoutMs: 1000, gatePollMs: 10 }
+    });
+
+    expect(result.finished).toBe(true);
+    expect(triage.batchCalls.length).toBeGreaterThan(0);
+    expect(triage.signals[0]?.aborted).toBe(true);
+  }, 30_000);
+
+  it("builds every optional dependency for a full config in both paths", () => {
+    const root = tempDir();
+    const moment = createTarget(root, "moment", { investigator: true, triage: true, fallback: true });
+    const credits = {
+      balance: 100,
+      readAt: "2026-01-01T00:00:00.000Z",
+      alertAt: 20,
+      currency: "INR" as const
+    };
+    const shiftConfigPath = join(root, "shift-full.json");
+    writeFileSync(
+      shiftConfigPath,
+      JSON.stringify({ nightHours: 8, targets: [moment.configPath], credits })
+    );
+    const loaded = loadShiftConfig(shiftConfigPath);
+    const fallback: FallbackPort = {
+      available: async () => ({ available: true }),
+      probeMain: async () => ({ ok: true })
+    };
+    const now = (): Date => new Date("2026-01-01T00:00:00.000Z");
+    const creditLedgers = (): LedgerEvent[][] => [];
+    const ports = { sonar: moment.sonar, forge: moment.forge, fallback };
+    const cliDeps = buildDeps(moment.config, "run-cli", {
+      ports,
+      credits,
+      creditLedgers,
+      now
+    });
+    const shiftDeps = buildDepsForTarget(
+      moment.config,
+      "run-shift",
+      { now },
+      ports,
+      { loaded, shiftId: "shift-full" }
+    );
+    const rows: { name: string; cli: unknown; shift: unknown }[] = [
+      { name: "investigator", cli: cliDeps.investigator, shift: shiftDeps.investigator },
+      { name: "reviewer", cli: cliDeps.reviewer, shift: shiftDeps.reviewer },
+      { name: "scan", cli: cliDeps.scan, shift: shiftDeps.scan },
+      { name: "triage", cli: cliDeps.triage, shift: shiftDeps.triage },
+      { name: "fallback", cli: cliDeps.fallback, shift: shiftDeps.fallback },
+      { name: "credits", cli: cliDeps.credits, shift: shiftDeps.credits },
+      { name: "creditLedgers", cli: cliDeps.creditLedgers, shift: shiftDeps.creditLedgers },
+      { name: "now", cli: cliDeps.now, shift: shiftDeps.now }
+    ];
+    for (const row of rows) {
+      expect(row.cli, `${row.name} in cli`).toBeDefined();
+      expect(row.shift, `${row.name} in shift`).toBeDefined();
+    }
+    expect(cliDeps.fallback).toBe(fallback);
+    expect(shiftDeps.fallback).toBe(fallback);
+    expect(cliDeps.credits).toEqual(credits);
+    expect(shiftDeps.credits).toEqual(credits);
   });
 });
 

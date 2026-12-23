@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   AgentWorkflowRunner,
   OmegaRuntime,
@@ -26,36 +27,88 @@ import type {
   ToolDefinition
 } from "@future-agi/omega-core";
 import { DEFAULT_PROOF_TIMEOUT_MS } from "./config.ts";
-import { checkDiff } from "./guard.ts";
+import {
+  CREDIT_WAIT_MS,
+  estimateCredits,
+  hasCreditAlert,
+  isCreditRefusalError,
+  isCreditRefusalText
+} from "./credits.ts";
+import {
+  backupAgentsProvider,
+  backupCoderProvider,
+  backupServesRole,
+  createFallbackPort,
+  isBackupLimitText,
+  mainAgentsProvider,
+  mainCoderProvider,
+  parseRetryAt
+} from "./fallback.ts";
+import { checkDiff, isProtectedConfig } from "./guard.ts";
 import { matchesStatusPattern, stripTrailingSlashes } from "./http.ts";
-import { runInvestigatorStep, validateBrief } from "./investigator.ts";
+import {
+  isTestFile,
+  runInvestigatorStep,
+  validateBrief,
+  type InvestigatorStepOutcome
+} from "./investigator.ts";
 import { createLessons, sanitizeLesson } from "./lessons.ts";
 import { ensureNightTag, itemBranch, nightTag } from "./night-tag.ts";
-import { checkProof, proofFromLedger, type ProofRecord } from "./proof.ts";
-import { issuesToItems, type DurableQueue } from "./queue.ts";
+import {
+  checkProof,
+  isRequiredProof,
+  parseNoProof,
+  proofFileFor,
+  proofFromLedger,
+  type ProofRecord
+} from "./proof.ts";
+import {
+  issuesToItems,
+  REPORTED_BUG_RULE,
+  reportForItem,
+  reportLabelFor,
+  reportsToItems,
+  type DurableQueue
+} from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
+import { reviewSummaryFor } from "./story.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
+import { runTriage } from "./triage.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
 import type {
   AgentName,
+  AgentProviderSelection,
+  BriefFile,
   CheckRun,
+  CoderProviderConfig,
   CommandResult,
   Config,
   Crew,
   CrewDeps,
   CrewResult,
+  CreditsConfig,
+  FallbackConfig,
+  FallbackPort,
+  InvestigationBrief,
+  InvestigatorAgentLog,
   Item,
   Ledger,
   LedgerEvent,
   LessonRecord,
   LessonsPort,
+  ModelRole,
   PullRequest,
   PullRequestFindings,
+  ReportConfig,
   Queue,
+  ReviewRequest,
+  ReviewResult,
+  ReviewerPort,
   ScanResult,
   SonarIssue,
   StepName,
   TokenUsage,
+  TriagePort,
   Workspace,
   WorkspacePort
 } from "./types.ts";
@@ -65,6 +118,7 @@ const STEP_NAMES: readonly StepName[] = [
   "code",
   "guard",
   "test",
+  "review",
   "push",
   "pr",
   "gate",
@@ -76,6 +130,7 @@ const STEP_AGENTS: Record<StepName, AgentName> = {
   code: "coder",
   guard: "gatekeeper",
   test: "gatekeeper",
+  review: "reviewer",
   push: "gatekeeper",
   pr: "gatekeeper",
   gate: "gatekeeper",
@@ -86,6 +141,7 @@ export const CREW_AGENT_IDS: readonly AgentName[] = [
   "dispatcher",
   "investigator",
   "coder",
+  "reviewer",
   "gatekeeper",
   "night-editor"
 ];
@@ -353,7 +409,7 @@ function serviceResult(
 
 function serviceForStep(step: StepName): string {
   if (step === "investigate") return "sonar";
-  if (step === "code") return "tirion";
+  if (step === "code" || step === "review") return "tirion";
   if (step === "push") return "git";
   if (step === "pr" || step === "gate" || step === "merge") return "github";
   return "workspace";
@@ -387,6 +443,406 @@ function openOutage(events: LedgerEvent[]): OpenOutage | null {
   }
   if (waits === 0) return null;
   return { service: service === "" ? "unknown" : service, waits, waitedMs };
+}
+
+function creditLedgersFor(deps: CrewDeps): LedgerEvent[][] {
+  if (deps.creditLedgers !== undefined) return deps.creditLedgers();
+  return [deps.ledger.read()];
+}
+
+function fallbackEntries(deps: CrewDeps): FallbackConfig[] {
+  return deps.config.fallback ?? [];
+}
+
+function fallbackPortFor(deps: CrewDeps): FallbackPort {
+  return deps.fallback ?? createFallbackPort(deps.config);
+}
+
+function roleForStep(step: StepName): ModelRole | undefined {
+  if (step === "code") return "coder";
+  if (step === "investigate" || step === "review") return "agents";
+  return undefined;
+}
+
+function currentProviderFor(deps: CrewDeps, role: ModelRole): string {
+  const events = deps.ledger.read();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.kind !== "model.switch") continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (data.role !== role) continue;
+    const to = stringField(data, "to");
+    if (to !== undefined) return to;
+  }
+  return "main";
+}
+
+function providerCooldownUntil(deps: CrewDeps, role: ModelRole, provider: string): number {
+  let until = 0;
+  for (const event of deps.ledger.read()) {
+    const data = isRecord(event.data) ? event.data : {};
+    if (event.kind === "model.switch" && data.role === role) {
+      if (data.to === provider) until = 0;
+      if (data.from === provider) {
+        const retryAt = stringField(data, "retryAt");
+        if (retryAt !== undefined) {
+          const ms = Date.parse(retryAt);
+          if (Number.isFinite(ms)) until = ms;
+        }
+      }
+    } else if (event.kind === "model.probe" && data.role === role && data.provider === provider) {
+      if (data.ok === true) {
+        until = 0;
+      } else {
+        const retryAt = stringField(data, "retryAt");
+        if (retryAt !== undefined) {
+          const ms = Date.parse(retryAt);
+          if (Number.isFinite(ms)) until = ms;
+        }
+      }
+    }
+  }
+  return until;
+}
+
+function fallbackByName(deps: CrewDeps, name: string): FallbackConfig | undefined {
+  return fallbackEntries(deps).find((entry) => entry.name === name);
+}
+
+function coderProviderFor(deps: CrewDeps): CoderProviderConfig {
+  const current = currentProviderFor(deps, "coder");
+  if (current !== "main") {
+    const entry = fallbackByName(deps, current);
+    if (entry !== undefined) {
+      const selection = backupCoderProvider(entry);
+      if (selection !== null) return selection;
+    }
+  }
+  return mainCoderProvider(deps.config);
+}
+
+function agentsProviderFor(deps: CrewDeps): AgentProviderSelection {
+  const current = currentProviderFor(deps, "agents");
+  if (current !== "main") {
+    const entry = fallbackByName(deps, current);
+    if (entry !== undefined) {
+      const selection = backupAgentsProvider(entry);
+      if (selection !== null) return selection;
+    }
+  }
+  return mainAgentsProvider(deps.config);
+}
+
+interface SwitchContext {
+  itemId?: string;
+  attempt?: number;
+  step?: StepName;
+  usage?: TokenUsage;
+}
+
+interface AdvanceOptions extends SwitchContext {
+  retryAt?: string;
+}
+
+interface AdvanceResult {
+  switched: boolean;
+  provider: string;
+}
+
+function logModelSwitch(
+  deps: CrewDeps,
+  runId: string,
+  role: ModelRole,
+  from: string,
+  to: string,
+  reason: string,
+  retryAt: string | undefined,
+  context: SwitchContext
+): void {
+  const data: Record<string, unknown> = { role, from, to, reason: shortReason(reason) };
+  if (retryAt !== undefined) data.retryAt = retryAt;
+  if (context.usage !== undefined) data.usage = context.usage;
+  const event: LedgerEvent = {
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: role === "coder" ? "coder" : "investigator",
+    kind: "model.switch",
+    data
+  };
+  if (context.itemId !== undefined) event.itemId = context.itemId;
+  if (context.attempt !== undefined) event.attempt = context.attempt;
+  if (context.step !== undefined) event.step = context.step;
+  deps.ledger.append(event);
+}
+
+function logModelSkipOnce(
+  deps: CrewDeps,
+  runId: string,
+  role: ModelRole,
+  backup: string,
+  reason: string
+): void {
+  const already = deps.ledger.read().some((event) => {
+    if (event.kind !== "model.skip") return false;
+    const data = isRecord(event.data) ? event.data : {};
+    return data.role === role && data.backup === backup;
+  });
+  if (already) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: role === "coder" ? "coder" : "investigator",
+    kind: "model.skip",
+    data: { role, backup, reason: shortReason(reason) }
+  });
+}
+
+function logModelProbe(
+  deps: CrewDeps,
+  runId: string,
+  role: ModelRole,
+  ok: boolean,
+  reason: string | undefined,
+  retryAt: string | undefined
+): void {
+  const data: Record<string, unknown> = { role, provider: "main", ok };
+  if (reason !== undefined) data.reason = shortReason(reason);
+  if (retryAt !== undefined) data.retryAt = retryAt;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: role === "coder" ? "coder" : "investigator",
+    kind: "model.probe",
+    data
+  });
+}
+
+function orderedBackupsForRole(deps: CrewDeps, role: ModelRole, current: string): FallbackConfig[] {
+  const entries = fallbackEntries(deps).filter((entry) => backupServesRole(entry, role));
+  if (current === "main") return entries;
+  const index = entries.findIndex((entry) => entry.name === current);
+  if (index === -1) return entries;
+  return [...entries.slice(index + 1), ...entries.slice(0, index)];
+}
+
+async function advanceProvider(
+  deps: CrewDeps,
+  runId: string,
+  role: ModelRole,
+  reason: string,
+  options: AdvanceOptions = {}
+): Promise<AdvanceResult> {
+  const entries = fallbackEntries(deps);
+  const current = currentProviderFor(deps, role);
+  if (entries.length === 0) return { switched: false, provider: current };
+  const now = nowOf(deps)();
+  const nowMs = now.getTime();
+  const port = fallbackPortFor(deps);
+  const fromRetryAt = options.retryAt ?? parseRetryAt(reason, now);
+  for (const candidate of orderedBackupsForRole(deps, role, current)) {
+    if (candidate.name === current) continue;
+    if (providerCooldownUntil(deps, role, candidate.name) > nowMs) continue;
+    let availability;
+    try {
+      availability = await port.available(candidate);
+    } catch (error) {
+      availability = { available: false, reason: errorMessage(error) };
+    }
+    if (!availability.available) {
+      logModelSkipOnce(deps, runId, role, candidate.name, availability.reason ?? "not available");
+      continue;
+    }
+    logModelSwitch(deps, runId, role, current, candidate.name, reason, fromRetryAt, options);
+    return { switched: true, provider: candidate.name };
+  }
+  if (current !== "main" && providerCooldownUntil(deps, role, "main") <= nowMs) {
+    let probe;
+    try {
+      probe = await port.probeMain(role);
+    } catch (error) {
+      probe = {
+        ok: false,
+        reason: errorMessage(error),
+        retryAt: new Date(nowMs + 30 * 60_000).toISOString()
+      };
+    }
+    if (probe.ok) {
+      logModelSwitch(deps, runId, role, current, "main", "main provider works again", undefined, options);
+      return { switched: true, provider: "main" };
+    }
+    logModelProbe(
+      deps,
+      runId,
+      role,
+      false,
+      probe.reason,
+      probe.retryAt ?? new Date(nowMs + 30 * 60_000).toISOString()
+    );
+  }
+  return { switched: false, provider: current };
+}
+
+async function maybeReturnToMain(deps: CrewDeps, runId: string, role: ModelRole): Promise<void> {
+  if (fallbackEntries(deps).length === 0) return;
+  const current = currentProviderFor(deps, role);
+  if (current === "main") return;
+  const now = nowOf(deps)();
+  if (providerCooldownUntil(deps, role, "main") > now.getTime()) return;
+  const port = fallbackPortFor(deps);
+  let probe;
+  try {
+    probe = await port.probeMain(role);
+  } catch (error) {
+    probe = {
+      ok: false,
+      reason: errorMessage(error),
+      retryAt: new Date(now.getTime() + 30 * 60_000).toISOString()
+    };
+  }
+  if (probe.ok) {
+    logModelSwitch(deps, runId, role, current, "main", "main provider works again", undefined, {});
+  } else {
+    logModelProbe(
+      deps,
+      runId,
+      role,
+      false,
+      probe.reason,
+      probe.retryAt ?? new Date(now.getTime() + 30 * 60_000).toISOString()
+    );
+  }
+}
+
+function backupServiceRetriesReached(
+  deps: CrewDeps,
+  itemId: string,
+  attempt: number,
+  step: StepName,
+  backup: string
+): boolean {
+  const events = deps.ledger.read();
+  const role = roleForStep(step);
+  let lastSwitch = -1;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.kind !== "model.switch") continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (data.role === role) {
+      lastSwitch = index;
+      break;
+    }
+  }
+  let count = 0;
+  for (let index = lastSwitch + 1; index < events.length; index += 1) {
+    const event = events[index];
+    if (event === undefined || event.kind !== "service.waiting") continue;
+    if (event.itemId !== itemId || event.attempt !== attempt || event.step !== step) continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (data.backup === backup) count += 1;
+  }
+  return count >= 3;
+}
+
+function needsCleanWorktree(deps: CrewDeps, itemId: string, attempt: number): boolean {
+  const current = currentProviderFor(deps, "coder");
+  if (current === "main") return false;
+  const events = deps.ledger.read();
+  let switchIndex = -1;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.kind !== "model.switch") continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (
+      data.role === "coder" &&
+      event.itemId === itemId &&
+      event.attempt === attempt &&
+      event.step === "code"
+    ) {
+      switchIndex = index;
+      break;
+    }
+  }
+  if (switchIndex === -1) return false;
+  for (let index = switchIndex + 1; index < events.length; index += 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (event.itemId !== itemId || event.attempt !== attempt || event.step !== "code") continue;
+    if (event.kind === "step.finished") return false;
+    if (event.kind === "service.waiting") {
+      const data = isRecord(event.data) ? event.data : {};
+      if (data.backup === current) return false;
+    }
+  }
+  return true;
+}
+
+async function resetWorkspace(deps: CrewDeps, item: Item): Promise<void> {
+  if (typeof deps.workspace.reset === "function") await deps.workspace.reset(item);
+}
+
+function isBackupServiceFailure(reason: string): boolean {
+  if (reason.startsWith("bad output:")) return false;
+  return (
+    isClearOutageReason(reason) ||
+    isBackupLimitText(reason) ||
+    /timed out|timeout|HTTP 401|HTTP 429|network|fetch failed|ECONN/i.test(reason)
+  );
+}
+
+function checkCreditAlert(deps: CrewDeps, runId: string): void {
+  const credits: CreditsConfig | undefined = deps.credits;
+  if (credits === undefined) return;
+  const ledgers = creditLedgersFor(deps);
+  if (hasCreditAlert(ledgers)) return;
+  const estimate = estimateCredits(credits, ledgers);
+  if (estimate.estimate > credits.alertAt) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: "dispatcher",
+    kind: "credits.low",
+    data: {
+      balance: credits.balance,
+      readAt: credits.readAt,
+      alertAt: credits.alertAt,
+      currency: credits.currency,
+      spent: estimate.spent,
+      estimate: estimate.estimate,
+      missingCosts: estimate.missingCosts
+    }
+  });
+}
+
+function openCreditOutage(events: LedgerEvent[]): { waits: number; waitedMs: number } | null {
+  let waits = 0;
+  let waitedMs = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    const data = isRecord(event.data) ? event.data : {};
+    if (event.kind === "service.recovered" && stringField(data, "service") === "credits") {
+      return null;
+    }
+    if (event.kind === "service.waiting" && stringField(data, "service") === "credits") {
+      waits += 1;
+      const waitMs = typeof data.waitMs === "number" && Number.isFinite(data.waitMs) ? data.waitMs : 0;
+      waitedMs += Math.max(0, waitMs);
+    }
+  }
+  return waits > 0 ? { waits, waitedMs } : null;
+}
+
+function closeCreditOutageIfOpen(deps: CrewDeps, runId: string, step: StepName): void {
+  const open = openCreditOutage(deps.ledger.read());
+  if (open === null) return;
+  deps.ledger.append({
+    ts: nowOf(deps)().toISOString(),
+    runId,
+    agent: STEP_AGENTS[step],
+    kind: "service.recovered",
+    step,
+    data: { service: "credits", waits: open.waits, waitedMs: open.waitedMs }
+  });
 }
 
 function serviceWaitDelayMs(
@@ -655,9 +1111,16 @@ async function reconcileFailedStep(
   if (event.itemId === undefined || typeof event.attempt !== "number" || event.step === undefined) {
     return;
   }
-  if (event.step !== "guard" && event.step !== "test" && event.step !== "gate") return;
+  if (
+    event.step !== "guard" &&
+    event.step !== "test" &&
+    event.step !== "gate" &&
+    event.step !== "review"
+  ) {
+    return;
+  }
   const data = isRecord(event.data) ? event.data : {};
-  if (data.ok !== false) return;
+  if (data.ok !== false || data.falseAlarm === true) return;
   const item = itemForLesson(deps, event.itemId);
   if (item === null) return;
   const findings = stringArrayField(data, "findings");
@@ -1007,6 +1470,175 @@ function finishedResult(
   return null;
 }
 
+function normalizeRepoPath(path: string): string {
+  let value = path.trim().replace(/\\/g, "/");
+  while (value.startsWith("./")) value = value.slice(2);
+  return value;
+}
+
+function briefForItem(ledger: Ledger, itemId: string): InvestigationBrief | undefined {
+  const investigate = finishedResult(ledger, itemId, 1, "investigate");
+  return investigate === null ? undefined : validateBrief(investigate.brief);
+}
+
+function isMultiFileRule(config: Config, item: Item): boolean {
+  return item.rule === REPORTED_BUG_RULE || (config.proof?.rules.includes(item.rule) ?? false);
+}
+
+function matchesRulePrefix(file: string, prefixes: string[]): boolean {
+  return prefixes.some((prefix) => file.startsWith(normalizeRepoPath(prefix)));
+}
+
+function isAllowedBriefFile(path: string, item: Item, config: Config): boolean {
+  if (path === "") return false;
+  if (isTestFile(path)) return false;
+  if (isProtectedConfig(path)) return false;
+  const rules = config.rules;
+  if (rules.include.length > 0 && !matchesRulePrefix(path, rules.include)) return false;
+  if (rules.exclude.length > 0 && matchesRulePrefix(path, rules.exclude)) return false;
+  if (
+    (rules.held ?? []).some(
+      (entry) => entry.rule === item.rule && normalizeRepoPath(entry.file) === path
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function allowedFilesFor(deps: CrewDeps, item: Item): string[] {
+  const base = normalizeRepoPath(item.file);
+  const files = [base];
+  if (!isMultiFileRule(deps.config, item)) return files;
+  const brief = briefForItem(deps.ledger, item.id);
+  if (brief === undefined) return files;
+  for (const entry of brief.files) {
+    if (files.length >= 4) break;
+    const path = normalizeRepoPath(entry.path);
+    if (path === "" || files.includes(path)) continue;
+    if (!isAllowedBriefFile(path, item, deps.config)) continue;
+    files.push(path);
+  }
+  return files;
+}
+
+function allowedFileEntries(deps: CrewDeps, item: Item): BriefFile[] {
+  const brief = briefForItem(deps.ledger, item.id);
+  const base = normalizeRepoPath(item.file);
+  return allowedFilesFor(deps, item).map((path) => {
+    const entry = brief?.files.find((file) => normalizeRepoPath(file.path) === path);
+    const reason =
+      entry !== undefined && entry.reason.trim() !== ""
+        ? entry.reason
+        : path === base
+          ? "the item's file"
+          : "needed for the fix";
+    return { path, reason };
+  });
+}
+
+function changedFilesFor(ledger: Ledger, itemId: string, attempt: number): string[] {
+  const events = ledger.read();
+  const collect = (data: unknown, key: string): string[] => {
+    const values = stringArrayField(data, key);
+    const files: string[] = [];
+    for (const value of values) {
+      const path = normalizeRepoPath(value);
+      if (path !== "" && !files.includes(path)) files.push(path);
+    }
+    return files;
+  };
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "guard" &&
+      event.attempt === attempt
+    ) {
+      const files = collect(event.data, "files");
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "guard"
+    ) {
+      const files = collect(event.data, "files");
+      if (files.length > 0) return files;
+    }
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (
+      event !== undefined &&
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "code" &&
+      event.attempt === attempt
+    ) {
+      const files = collect(event.data, "changedFiles");
+      if (files.length > 0) return files;
+    }
+  }
+  return [];
+}
+
+function logInvestigatorAgents(
+  deps: CrewDeps,
+  runId: string,
+  item: Item,
+  attempt: number,
+  agents: InvestigatorAgentLog[]
+): void {
+  for (const log of agents) {
+    deps.ledger.append({
+      ts: log.startedAt,
+      runId,
+      itemId: item.id,
+      attempt,
+      agent: "investigator",
+      kind: "agent.started",
+      step: "investigate",
+      data: { agent: log.agent, role: log.agent }
+    });
+    const data: Record<string, unknown> = { agent: log.agent, role: log.agent, ok: log.ok };
+    if (log.answer !== undefined && log.answer !== "") data.answer = log.answer;
+    if (log.reason !== undefined && log.reason !== "") data.reason = log.reason;
+    deps.ledger.append({
+      ts: log.finishedAt,
+      runId,
+      itemId: item.id,
+      attempt,
+      agent: "investigator",
+      kind: "agent.finished",
+      step: "investigate",
+      data
+    });
+  }
+}
+
+function sanitizeRootCause(text: string): string {
+  const cleaned = text
+    .replace(/https?:\/\/[^\s)]*\/issues\/\d+[^\s)]*/gi, "")
+    .replace(/\bgithub\.com\/[^\s)]*\/issues\/\d+[^\s)]*/gi, "")
+    .replace(/#\d+\b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 300 ? `${cleaned.slice(0, 297).trimEnd()}...` : cleaned;
+}
+
+function filesSection(files: string[], fallback: string): string[] {
+  const list = files.length > 0 ? files : [fallback];
+  if (list.length === 1) return [`File: \`${list[0]}\``];
+  return ["Files:", ...list.map((file) => `- \`${file}\``)];
+}
+
 function terminalEventFor(ledger: Ledger, itemId: string): LedgerEvent | null {
   const events = ledger.read();
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -1034,6 +1666,49 @@ function findingsForAttempt(ledger: Ledger, itemId: string, attempt: number): st
     }
   }
   return [];
+}
+
+function diffHash(diff: string): string {
+  return createHash("sha256").update(diff).digest("hex");
+}
+
+interface EarlierTry {
+  attempt: number;
+  finding: string;
+}
+
+function earlierIdenticalTry(
+  ledger: Ledger,
+  itemId: string,
+  attempt: number,
+  hash: string
+): EarlierTry | null {
+  let earliest: number | null = null;
+  for (const event of ledger.read()) {
+    if (
+      event.kind !== "step.finished" ||
+      event.itemId !== itemId ||
+      event.step !== "guard" ||
+      event.attempt === undefined ||
+      event.attempt >= attempt ||
+      !isRecord(event.data) ||
+      event.data.diffHash !== hash
+    ) {
+      continue;
+    }
+    if (earliest === null || event.attempt < earliest) earliest = event.attempt;
+  }
+  if (earliest === null) return null;
+  const findings = findingsForAttempt(ledger, itemId, earliest + 1);
+  const finding = findings.length > 0 ? findings.join("; ") : "it failed";
+  return { attempt: earliest, finding };
+}
+
+function stuckReasonFor(deps: CrewDeps, item: Item, reason: string): string {
+  if (item.attempts <= 1) return reason;
+  const previous = findingsForAttempt(deps.ledger, item.id, item.attempts).join("; ");
+  if (previous === "" || previous !== reason) return reason;
+  return `the crew was stuck on: ${reason}`;
 }
 
 function mergedIds(ledger: Ledger): string[] {
@@ -1080,6 +1755,7 @@ function claimNext(queue: Queue, proofRules: string[]): Item | null {
   if (active !== undefined) return active;
   const proof = new Set(proofRules);
   const queued =
+    items.find((item) => item.status === "queued" && item.rule === REPORTED_BUG_RULE) ??
     items.find((item) => item.status === "queued" && proof.has(item.rule)) ??
     items.find((item) => item.status === "queued");
   if (queued === undefined) return null;
@@ -1237,22 +1913,40 @@ async function prepareTarget(deps: CrewDeps): Promise<void> {
 }
 
 async function refreshQueueFromSonar(deps: CrewDeps, runId: string): Promise<number> {
+  const before = new Set(deps.queue.list().map((item) => item.id));
+  const reportItems = reportsToItems(deps.config);
+  if (reportItems.length > 0) {
+    const existing = deps.queue.list();
+    const reportIds = new Set(reportItems.map((item) => item.id));
+    const orderedReports = reportItems.map(
+      (item) => existing.find((entry) => entry.id === item.id) ?? item
+    );
+    const others = existing.filter((item) => !reportIds.has(item.id));
+    const next = [...orderedReports, ...others];
+    const currentIds = existing.map((item) => item.id);
+    const nextIds = next.map((item) => item.id);
+    if (
+      nextIds.length !== currentIds.length ||
+      nextIds.some((id, index) => id !== currentIds[index])
+    ) {
+      deps.queue.replaceAll(next);
+    }
+  }
+  let added = reportItems.filter((item) => !before.has(item.id)).length;
   try {
     const issues = await deps.sonar.listIssues();
     const items = issuesToItems(issues, deps.config);
-    const before = new Set(deps.queue.list().map((item) => item.id));
     addItems(deps.queue, items);
-    const added = items.filter((item) => !before.has(item.id)).length;
-    if (added > 0) {
-      logHandoff(deps, runId, "dispatcher", "investigator", undefined, undefined, { added });
-    }
-    return added;
+    added += items.filter((item) => !before.has(item.id)).length;
   } catch (error) {
     logHandoff(deps, runId, "dispatcher", "dispatcher", undefined, undefined, {
       error: errorMessage(error)
     });
-    return 0;
   }
+  if (added > 0) {
+    logHandoff(deps, runId, "dispatcher", "investigator", undefined, undefined, { added });
+  }
+  return added;
 }
 
 async function sleepWithStop(
@@ -1399,12 +2093,19 @@ export function createCrewTeam(): AgentWorkflow {
       "Run Tirion as a supervised CLI worker to fix the item in its worktree, then hand it to the gatekeeper.",
     handoffs: ["gatekeeper"]
   });
+  const reviewer = agent({
+    id: "reviewer",
+    name: "Reviewer",
+    instructions:
+      "Challenge each real fix before it is pushed: approve it or send it back once with concrete findings.",
+    handoffs: ["coder", "gatekeeper"]
+  });
   const gatekeeper = agent({
     id: "gatekeeper",
     name: "Gatekeeper",
     instructions:
       "Guard the diff, run tests, push, open a pull request, wait for the SonarQube gate on the head sha, and merge only when it is green.",
-    handoffs: ["dispatcher", "coder", "night-editor"]
+    handoffs: ["dispatcher", "coder", "reviewer", "night-editor"]
   });
   const nightEditor = agent({
     id: "night-editor",
@@ -1415,7 +2116,7 @@ export function createCrewTeam(): AgentWorkflow {
   return defineTeam({
     id: CREW_TEAM_ID,
     name: "Night-shift crew",
-    agents: [dispatcher, investigator, coder, gatekeeper, nightEditor],
+    agents: [dispatcher, investigator, coder, reviewer, gatekeeper, nightEditor],
     handoff: "previous"
   });
 }
@@ -1427,15 +2128,18 @@ function crewTeam(): AgentWorkflow {
   return cachedTeam;
 }
 
-function stepsForAttempt(attempt: number): StepName[] {
-  return attempt === 1 ? [...STEP_NAMES] : STEP_NAMES.filter((step) => step !== "investigate");
+function stepsForAttempt(ctx: StepContext): StepName[] {
+  const steps =
+    ctx.attempt === 1 ? [...STEP_NAMES] : STEP_NAMES.filter((step) => step !== "investigate");
+  if (ctx.deps.config.proof?.rules.includes(ctx.item.rule) === true) return steps;
+  return steps.filter((step) => step !== "review");
 }
 
 function buildItemWorkflow(
   ctx: StepContext,
   byStep: Map<StepName, ToolDefinition>
 ): AgentWorkflow {
-  const steps = stepsForAttempt(ctx.attempt);
+  const steps = stepsForAttempt(ctx);
   const workflowSteps: OmegaWorkflowStepLike[] = [inputStep("input")];
   for (const step of steps) {
     const definition = byStep.get(step);
@@ -1509,6 +2213,7 @@ function handleWorkflowEvent(
         step,
         data
       });
+      checkCreditAlert(ctx.deps, ctx.runId);
       if (data.ok === true && step === "investigate") {
         logHandoff(ctx.deps, ctx.runId, "investigator", "coder", ctx.item.id, ctx.attempt, {
           step
@@ -1516,6 +2221,11 @@ function handleWorkflowEvent(
       }
       if (data.ok === true && step === "code") {
         logHandoff(ctx.deps, ctx.runId, "coder", "gatekeeper", ctx.item.id, ctx.attempt, {
+          step
+        });
+      }
+      if (data.ok === true && step === "review") {
+        logHandoff(ctx.deps, ctx.runId, "reviewer", "gatekeeper", ctx.item.id, ctx.attempt, {
           step
         });
       }
@@ -1554,17 +2264,30 @@ function handleWorkflowEvent(
   }
 }
 
-function buildPrBody(item: Item, proof: ProofRecord | null): string {
-  const lines = [
-    `Night-shift item: \`${item.id}\``,
-    "",
-    `Rule: \`${item.rule}\``,
-    `File: \`${item.file}\``,
-    "",
-    "SonarQube findings:"
-  ];
-  for (const message of item.messages) {
-    lines.push(`- Line ${message.line}: ${message.message}`);
+function buildPrBody(
+  item: Item,
+  proof: ProofRecord | null,
+  report?: ReportConfig,
+  changedFiles: string[] = [],
+  rootCause?: string,
+  reviewLine?: string
+): string {
+  const lines = [`Night-shift item: \`${item.id}\``, ""];
+  if (report !== undefined) {
+    lines.push(
+      ...filesSection(changedFiles, item.file),
+      "",
+      `Reported by a user of ${report.project}, report number ${report.number}`
+    );
+  } else {
+    lines.push(`Rule: \`${item.rule}\``, ...filesSection(changedFiles, item.file), "", "SonarQube findings:");
+    for (const message of item.messages) {
+      lines.push(`- Line ${message.line}: ${message.message}`);
+    }
+  }
+  const cleanRootCause = rootCause === undefined ? "" : sanitizeRootCause(rootCause);
+  if (cleanRootCause !== "") {
+    lines.push("", "## Root cause", "", cleanRootCause);
   }
   if (proof !== null) {
     lines.push("", "## Proof", "");
@@ -1583,18 +2306,119 @@ function buildPrBody(item: Item, proof: ProofRecord | null): string {
       );
     }
   }
+  if (reviewLine !== undefined && reviewLine !== "") {
+    lines.push("", reviewLine);
+  }
   lines.push("", `Night-Shift-Item: ${item.id}`);
   return lines.join("\n");
 }
 
+async function runInvestigationWithFallback(
+  ctx: StepContext,
+  item: Item
+): Promise<{ service?: StepResult; outcome?: InvestigatorStepOutcome }> {
+  const { deps } = ctx;
+  while (true) {
+    const provider = agentsProviderFor(deps);
+    const outcome = await runInvestigatorStep(
+      deps.investigator!,
+      deps.workspace,
+      item,
+      fallbackEntries(deps).length > 0 || provider.backup === true ? provider : undefined
+    );
+    const current = currentProviderFor(deps, "agents");
+    const isBackup = current !== "main";
+    const reason = outcome.meta.reason ?? "model credits ran out";
+    const credit = outcome.creditProblem === true || isCreditRefusalText(reason);
+    const limit = outcome.backupLimit === true || (isBackup && isBackupLimitText(reason));
+    const serviceFailure = isBackup && outcome.meta.mode === "plain" && isBackupServiceFailure(reason);
+    if (fallbackEntries(deps).length > 0 && (credit || limit || serviceFailure)) {
+      const advance = await advanceProvider(deps, ctx.runId, "agents", reason, {
+        itemId: item.id,
+        attempt: ctx.attempt,
+        step: "investigate",
+        ...(outcome.retryAt !== undefined ? { retryAt: outcome.retryAt } : {}),
+        ...(outcome.usage !== undefined ? { usage: outcome.usage } : {})
+      });
+      if (advance.switched) continue;
+    }
+    if (credit || limit || serviceFailure) {
+      const extra: Record<string, unknown> = { creditProblem: true };
+      if (outcome.usage !== undefined) extra.usage = outcome.usage;
+      if (isBackup) extra.backup = current;
+      return { service: serviceResult("credits", reason, extra) };
+    }
+    return { outcome };
+  }
+}
+
+function triagePortWithFallback(deps: CrewDeps, runId: string): TriagePort {
+  const port = deps.triage!;
+  return {
+    listReports: () => port.listReports(),
+    async triageBatch(request) {
+      while (true) {
+        const provider = agentsProviderFor(deps);
+        const result = await port.triageBatch({
+          ...request,
+          ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {})
+        });
+        const current = currentProviderFor(deps, "agents");
+        const isBackup = current !== "main";
+        const reason = result.reason ?? "model credits ran out";
+        const credit = result.creditProblem === true || isCreditRefusalText(reason);
+        const limit = result.backupLimit === true || (isBackup && isBackupLimitText(reason));
+        const serviceFailure =
+          isBackup && result.serviceProblem === true && isBackupServiceFailure(reason);
+        if (fallbackEntries(deps).length > 0 && (credit || limit || serviceFailure)) {
+          const advance = await advanceProvider(deps, runId, "agents", reason, {
+            ...(result.retryAt !== undefined ? { retryAt: result.retryAt } : {}),
+            ...(result.usage !== undefined ? { usage: result.usage } : {})
+          });
+          if (advance.switched) continue;
+        }
+        return result;
+      }
+    }
+  };
+}
+
 async function investigateStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
-  if (item.file.trim() === "" || !deps.config.rules.allow.includes(item.rule)) {
+  const isReportedBug = item.rule === REPORTED_BUG_RULE;
+  if (item.file.trim() === "" || (!isReportedBug && !deps.config.rules.allow.includes(item.rule))) {
     return {
       ok: false,
       findings: ["item is not fixable: file or rule is not allowed"],
       reason: "not fixable"
     };
+  }
+  if (isReportedBug) {
+    const proof = deps.config.proof;
+    if (proof !== undefined) {
+      await deps.workspace.prepare(item);
+      if (await deps.workspace.proofFileExists(item, proofFileFor(proof, item.id))) {
+        return {
+          ok: false,
+          findings: ["already fixed on an earlier night"],
+          reason: "already fixed on an earlier night"
+        };
+      }
+    }
+    const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
+    const result: StepResult = { ok: true, issueKeys: [], lessons };
+    if (deps.investigator !== undefined) {
+      const investigation = await runInvestigationWithFallback(ctx, item);
+      if (investigation.service !== undefined) return investigation.service;
+      const outcome = investigation.outcome!;
+      if (outcome.brief !== undefined) result.brief = outcome.brief;
+      if (outcome.usage !== undefined) result.usage = outcome.usage;
+      if (outcome.agents !== undefined) {
+        logInvestigatorAgents(deps, ctx.runId, item, ctx.attempt, outcome.agents);
+      }
+      result.investigator = outcome.meta;
+    }
+    return result;
   }
   const openKeys: string[] = [];
   let lastError = "";
@@ -1621,9 +2445,14 @@ async function investigateStep(ctx: StepContext): Promise<StepResult> {
   const lessons = await recallLessons(deps, ctx.runId, ctx.lessons, item.rule);
   const result: StepResult = { ok: true, issueKeys: openKeys, lessons };
   if (deps.investigator !== undefined) {
-    const outcome = await runInvestigatorStep(deps.investigator, deps.workspace, item);
+    const investigation = await runInvestigationWithFallback(ctx, item);
+    if (investigation.service !== undefined) return investigation.service;
+    const outcome = investigation.outcome!;
     if (outcome.brief !== undefined) result.brief = outcome.brief;
     if (outcome.usage !== undefined) result.usage = outcome.usage;
+    if (outcome.agents !== undefined) {
+      logInvestigatorAgents(deps, ctx.runId, item, ctx.attempt, outcome.agents);
+    }
     result.investigator = outcome.meta;
   }
   return result;
@@ -1640,40 +2469,73 @@ async function codeStep(ctx: StepContext, input: JsonObject): Promise<StepResult
     throw error;
   }
   ctx.workspace = workspace;
+  if (needsCleanWorktree(deps, item.id, attempt)) {
+    await resetWorkspace(deps, item);
+  }
   const previous = contentOf(input);
   const lessons = stringArrayField(previous, "lessons");
   const investigate = finishedResult(deps.ledger, item.id, 1, "investigate");
   const brief = investigate === null ? undefined : validateBrief(investigate.brief);
-  const result = await deps.coder.fix({
-    item,
-    workspace,
-    findings,
-    attempt,
-    ...(lessons.length > 0 ? { lessons } : {}),
-    ...(brief !== undefined ? { brief } : {})
-  });
-  if (result.serviceProblem === true) {
-    const details = result as unknown as { clearOutage?: unknown; workedSeconds?: unknown };
-    const extra: Record<string, unknown> = {};
-    if (typeof details.clearOutage === "boolean") extra.clearOutage = details.clearOutage;
-    if (typeof details.workedSeconds === "number" && Number.isFinite(details.workedSeconds)) {
-      extra.workedSeconds = details.workedSeconds;
+  const allowedFiles = allowedFileEntries(deps, item);
+  while (true) {
+    const provider = coderProviderFor(deps);
+    const result = await deps.coder.fix({
+      item,
+      workspace,
+      findings,
+      attempt,
+      ...(lessons.length > 0 ? { lessons } : {}),
+      ...(brief !== undefined ? { brief } : {}),
+      allowedFiles,
+      ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {})
+    });
+    if (result.serviceProblem === true) {
+      const reason = result.reason ?? result.summary;
+      const current = currentProviderFor(deps, "coder");
+      const isBackup = current !== "main";
+      const credit = result.creditProblem === true;
+      const limit = result.backupLimit === true || (isBackup && isBackupLimitText(reason));
+      const retriesReached =
+        isBackup && backupServiceRetriesReached(deps, item.id, attempt, "code", current);
+      if (fallbackEntries(deps).length > 0 && (credit || limit || retriesReached)) {
+        const advance = await advanceProvider(deps, ctx.runId, "coder", reason, {
+          itemId: item.id,
+          attempt,
+          step: "code",
+          ...(result.retryAt !== undefined ? { retryAt: result.retryAt } : {}),
+          ...(result.usage !== undefined ? { usage: result.usage } : {})
+        });
+        if (advance.switched) {
+          await resetWorkspace(deps, item);
+          continue;
+        }
+      }
+      const details = result as unknown as { clearOutage?: unknown; workedSeconds?: unknown };
+      const extra: Record<string, unknown> = {};
+      if (typeof details.clearOutage === "boolean") extra.clearOutage = details.clearOutage;
+      if (typeof details.workedSeconds === "number" && Number.isFinite(details.workedSeconds)) {
+        extra.workedSeconds = details.workedSeconds;
+      }
+      if (result.creditProblem === true) extra.creditProblem = true;
+      if (result.usage !== undefined) extra.usage = result.usage;
+      if (isBackup) extra.backup = current;
+      if (result.backupLimit === true) extra.backupLimit = true;
+      if (result.retryAt !== undefined) extra.retryAt = result.retryAt;
+      return serviceResult(result.service ?? "tirion", reason, extra);
     }
-    if (result.usage !== undefined) extra.usage = result.usage;
-    return serviceResult(result.service ?? "tirion", result.reason ?? result.summary, extra);
+    const data: StepResult = {
+      ok: result.ok,
+      summary: result.summary,
+      changedFiles: result.changedFiles
+    };
+    if (result.note !== undefined) data.note = result.note;
+    if (result.usage !== undefined) data.usage = result.usage;
+    if (!result.ok) {
+      data.findings = [result.summary];
+      data.error = result.summary;
+    }
+    return data;
   }
-  const data: StepResult = {
-    ok: result.ok,
-    summary: result.summary,
-    changedFiles: result.changedFiles
-  };
-  if (result.note !== undefined) data.note = result.note;
-  if (result.usage !== undefined) data.usage = result.usage;
-  if (!result.ok) {
-    data.findings = [result.summary];
-    data.error = result.summary;
-  }
-  return data;
 }
 
 async function guardStep(ctx: StepContext): Promise<StepResult> {
@@ -1682,14 +2544,28 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
   ctx.workspace = workspace;
   const diff = await deps.workspace.diff(item);
   if (diff.trim() === "") {
+    if (isRequiredProof(deps.config, item)) {
+      const codeSummary = codeSummaryFor(deps.ledger, item.id, ctx.attempt);
+      if (parseNoProof(codeSummary ?? "") !== null) {
+        return { ok: true, noDiff: true, findings: [], changedLines: 0, files: [] };
+      }
+    }
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
-  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof);
+  const hash = diffHash(diff);
+  const earlier = earlierIdenticalTry(deps.ledger, item.id, ctx.attempt, hash);
+  if (earlier !== null) {
+    const finding = `this is the same change as try ${earlier.attempt}, which failed because: ${earlier.finding}; take a different approach`;
+    return { ok: false, findings: [finding], changedLines: 0, files: [], diffHash: hash };
+  }
+  const allowedFiles = allowedFilesFor(deps, item);
+  const result = checkDiff(diff, item, deps.config.limits, deps.config.proof, allowedFiles);
   return {
     ok: result.ok,
     findings: result.findings,
     changedLines: result.changedLines,
-    files: result.files
+    files: result.files,
+    diffHash: hash
   };
 }
 
@@ -1721,11 +2597,22 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
       if (proof !== undefined) data.proof = proof;
       return data;
     }
+    if (proof !== undefined && "noProof" in proof && isRequiredProof(deps.config, item)) {
+      const reason = `SonarQube looks wrong here: ${proof.noProof}`;
+      return {
+        ok: false,
+        falseAlarm: true,
+        reason,
+        findings: [reason],
+        proof,
+        commands
+      };
+    }
   }
   const coverageDir = coverageDirFor(deps.config, item.id);
   rmSync(coverageDir, { recursive: true, force: true });
   mkdirSync(coverageDir, { recursive: true });
-  const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
+  const commandsToRun = [deps.config.commands.lint, deps.config.commands.test].filter(
     (command) => command.trim() !== ""
   );
   let testPassed = false;
@@ -1771,10 +2658,225 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
   return data;
 }
 
+function unavailableReview(
+  reason: string,
+  meta?: { modelCalls?: number; toolCalls?: number; durationMs?: number; usage?: TokenUsage }
+): StepResult {
+  const clean = shortReason(reason);
+  const data: StepResult = {
+    ok: true,
+    verdict: "unavailable",
+    reason: `review not available: ${clean}`,
+    review: `review not available: ${clean}`,
+    reviewer: {
+      mode: "unavailable",
+      modelCalls: meta?.modelCalls ?? 0,
+      toolCalls: meta?.toolCalls ?? 0,
+      durationMs: meta?.durationMs ?? 0,
+      reason: clean
+    }
+  };
+  if (meta?.usage !== undefined) data.usage = meta.usage;
+  return data;
+}
+
+function readProofTest(workspace: Workspace, proofFile: string): string | null {
+  try {
+    const root = resolve(workspace.path);
+    const full = resolve(root, proofFile);
+    const rel = relative(root, full);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+    return readFileSync(full, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function hasPriorSendBack(ledger: Ledger, itemId: string): boolean {
+  return ledger.read().some(
+    (event) =>
+      event.kind === "step.finished" &&
+      event.itemId === itemId &&
+      event.step === "review" &&
+      isRecord(event.data) &&
+      event.data.verdict === "send-back" &&
+      event.data.recordedOnly !== true
+  );
+}
+
+async function runReviewWithFallback(
+  ctx: StepContext,
+  reviewer: ReviewerPort,
+  base: Omit<ReviewRequest, "provider">
+): Promise<{ service?: StepResult; result?: ReviewResult }> {
+  const { deps, item } = ctx;
+  while (true) {
+    const provider = agentsProviderFor(deps);
+    const request: ReviewRequest = {
+      ...base,
+      ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {})
+    };
+    let result: ReviewResult;
+    try {
+      result = await reviewer.review(request);
+    } catch (error) {
+      const message = errorMessage(error);
+      const current = currentProviderFor(deps, "agents");
+      const isBackup = current !== "main";
+      const credit = isCreditRefusalError(error) || isCreditRefusalText(message);
+      const limit = isBackup && isBackupLimitText(message);
+      if (fallbackEntries(deps).length > 0 && (credit || limit)) {
+        const advance = await advanceProvider(deps, ctx.runId, "agents", message, {
+          itemId: item.id,
+          attempt: ctx.attempt,
+          step: "review",
+          ...(limit ? { retryAt: parseRetryAt(message, new Date()) } : {})
+        });
+        if (advance.switched) continue;
+      }
+      if (credit || limit) {
+        const extra: Record<string, unknown> = { creditProblem: true };
+        if (isBackup) extra.backup = current;
+        return { service: serviceResult("credits", message, extra) };
+      }
+      return {
+        result: { ok: false, reason: message, modelCalls: 0, toolCalls: 0, durationMs: 0 }
+      };
+    }
+    const current = currentProviderFor(deps, "agents");
+    const isBackup = current !== "main";
+    const reason = result.reason ?? "model credits ran out";
+    const credit = result.creditProblem === true || isCreditRefusalText(reason);
+    const limit = result.backupLimit === true || (isBackup && isBackupLimitText(reason));
+    const serviceFailure = isBackup && !result.ok && isBackupServiceFailure(reason);
+    if (fallbackEntries(deps).length > 0 && (credit || limit || serviceFailure)) {
+      const advance = await advanceProvider(deps, ctx.runId, "agents", reason, {
+        itemId: item.id,
+        attempt: ctx.attempt,
+        step: "review",
+        ...(result.retryAt !== undefined ? { retryAt: result.retryAt } : {}),
+        ...(result.usage !== undefined ? { usage: result.usage } : {})
+      });
+      if (advance.switched) continue;
+    }
+    if (credit || limit || serviceFailure) {
+      const extra: Record<string, unknown> = { creditProblem: true };
+      if (result.usage !== undefined) extra.usage = result.usage;
+      if (isBackup) extra.backup = current;
+      return { service: serviceResult("credits", reason, extra) };
+    }
+    return { result };
+  }
+}
+
+async function reviewStep(ctx: StepContext): Promise<StepResult> {
+  const { deps, item } = ctx;
+  const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
+  if (proof === null || !("file" in proof) || !proof.failedOnOld || !proof.passedOnNew) {
+    return { ok: true, skipped: true };
+  }
+  const reviewer = deps.reviewer;
+  if (reviewer === undefined) {
+    return unavailableReview("reviewer is not configured");
+  }
+  let workspace: Workspace;
+  try {
+    workspace = ctx.workspace ?? (await deps.workspace.prepare(item));
+  } catch (error) {
+    return unavailableReview(`cannot prepare the worktree: ${errorMessage(error)}`);
+  }
+  ctx.workspace = workspace;
+  let diff: string;
+  try {
+    diff = await deps.workspace.diff(item);
+  } catch (error) {
+    return unavailableReview(`cannot read the diff: ${errorMessage(error)}`);
+  }
+  const proofTest = readProofTest(workspace, proof.file);
+  if (proofTest === null) {
+    return unavailableReview(`cannot read proof test ${proof.file}`);
+  }
+  const brief = briefForItem(deps.ledger, item.id);
+  const report = reportForItem(deps.config, item);
+  const request: Omit<ReviewRequest, "provider"> = {
+    item,
+    workspace,
+    diff,
+    proofFile: proof.file,
+    proofTest,
+    ...(brief !== undefined ? { rootCause: brief.rootCause } : {}),
+    ...(report !== undefined ? { report } : {})
+  };
+  const reviewed = await runReviewWithFallback(ctx, reviewer, request);
+  if (reviewed.service !== undefined) return reviewed.service;
+  const result = reviewed.result!;
+  const meta = {
+    modelCalls: result.modelCalls,
+    toolCalls: result.toolCalls,
+    durationMs: result.durationMs,
+    ...(result.usage !== undefined ? { usage: result.usage } : {})
+  };
+  if (!result.ok) {
+    return unavailableReview(result.reason ?? "review failed", meta);
+  }
+  const verdict = result.verdict;
+  if (verdict !== "approve" && verdict !== "send-back") {
+    return unavailableReview("invalid verdict", meta);
+  }
+  const reason = shortReason(result.reason ?? "");
+  const findings = (result.findings ?? [])
+    .map((finding) => sanitizeLesson(finding))
+    .filter((finding) => finding !== "")
+    .slice(0, 3);
+  const base: StepResult = {
+    ok: true,
+    verdict,
+    reason,
+    reviewer: {
+      mode: "agent",
+      modelCalls: result.modelCalls,
+      toolCalls: result.toolCalls,
+      durationMs: result.durationMs
+    }
+  };
+  if (result.usage !== undefined) base.usage = result.usage;
+  if (verdict === "approve") {
+    base.findings = [];
+    return base;
+  }
+  if (findings.length === 0) {
+    return unavailableReview("send-back without findings", meta);
+  }
+  if (hasPriorSendBack(deps.ledger, item.id)) {
+    return {
+      ...base,
+      ok: true,
+      verdict: "send-back",
+      recordedOnly: true,
+      sentBack: false,
+      findings,
+      reason: reason === "" ? findings[0] : reason
+    };
+  }
+  return {
+    ...base,
+    ok: false,
+    verdict: "send-back",
+    sentBack: true,
+    findings,
+    reason: reason === "" ? findings[0] : reason
+  };
+}
+
 async function pushStep(ctx: StepContext): Promise<StepResult> {
   const { deps, item } = ctx;
   try {
-    const commit = await deps.workspace.commit(item, `Fix ${item.rule} in ${item.file}`);
+    const report = reportForItem(deps.config, item);
+    const message =
+      report !== undefined
+        ? `Fix reported bug ${report.number}: ${report.title}`
+        : `Fix ${item.rule} in ${item.file}`;
+    const commit = await deps.workspace.commit(item, message);
     const result = await deps.workspace.push(item);
     return {
       ok: true,
@@ -1805,11 +2907,19 @@ async function prStep(ctx: StepContext, input: JsonObject): Promise<StepResult> 
   let pr: PullRequest | null = await deps.forge.findPullRequest(branch);
   if (pr === null) {
     const proof = proofFromLedger(deps.ledger.read(), item.id, ctx.attempt);
+    const report = reportForItem(deps.config, item);
+    const title =
+      report !== undefined
+        ? `Fix reported bug ${report.number}: ${report.title}`
+        : `Fix ${item.rule} in ${item.file}`;
+    const brief = briefForItem(deps.ledger, item.id);
+    const changedFiles = changedFilesFor(deps.ledger, item.id, ctx.attempt);
+    const reviewLine = reviewSummaryFor(deps.ledger.read(), item.id) ?? undefined;
     pr = await deps.forge.createPullRequest({
       branch,
       base,
-      title: `Fix ${item.rule} in ${item.file}`,
-      body: buildPrBody(item, proof)
+      title,
+      body: buildPrBody(item, proof, report, changedFiles, brief?.rootCause, reviewLine)
     });
   }
   const result: StepResult = {
@@ -2139,6 +3249,8 @@ async function runStep(step: StepName, ctx: StepContext, input: JsonObject): Pro
       return guardStep(ctx);
     case "test":
       return testStep(ctx);
+    case "review":
+      return reviewStep(ctx);
     case "push":
       return pushStep(ctx);
     case "pr":
@@ -2155,7 +3267,7 @@ function createStepTools(ctx: StepContext): {
   byStep: Map<StepName, ToolDefinition>;
 } {
   const byStep = new Map<StepName, ToolDefinition>();
-  for (const step of stepsForAttempt(ctx.attempt)) {
+  for (const step of stepsForAttempt(ctx)) {
     const definition = tool({
       name: `night_shift_${step}`,
       description: `Run the ${step} step for item ${ctx.item.id}.`,
@@ -2254,6 +3366,13 @@ async function markMerged(
   if (typeof content.headSha === "string") data.sha = content.headSha;
   data.issueKeys = [...item.issueKeys];
   data.messages = item.messages;
+  const files = changedFilesFor(deps.ledger, item.id, item.attempts);
+  if (files.length > 0) data.files = files;
+  const report = reportForItem(deps.config, item);
+  if (report !== undefined) {
+    data.reportLabel = reportLabelFor(report);
+    data.reportProject = report.project;
+  }
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2278,9 +3397,23 @@ async function markNeedsYou(
   runId: string,
   item: Item,
   reason: string,
-  agentName: AgentName = "gatekeeper"
+  agentName: AgentName = "gatekeeper",
+  extraData?: Record<string, unknown>
 ): Promise<ItemOutcome> {
   const now = nowOf(deps)();
+  const report = reportForItem(deps.config, item);
+  const data: Record<string, unknown> = {
+    reason,
+    repro: `node src/cli.ts resume ${runId}`,
+    messages: item.messages,
+    ...(extraData ?? {})
+  };
+  const files = changedFilesFor(deps.ledger, item.id, item.attempts);
+  if (files.length > 0) data.files = files;
+  if (report !== undefined) {
+    data.reportLabel = reportLabelFor(report);
+    data.reportProject = report.project;
+  }
   deps.ledger.append({
     ts: now.toISOString(),
     runId,
@@ -2288,7 +3421,7 @@ async function markNeedsYou(
     attempt: item.attempts,
     agent: agentName,
     kind: "item.needs-you",
-    data: { reason, repro: `node src/cli.ts resume ${runId}`, messages: item.messages }
+    data
   });
   updateItem(deps.queue, item.id, { status: "needs-you", reason });
   logHandoff(deps, runId, agentName, "dispatcher", item.id, item.attempts, {
@@ -2338,6 +3471,7 @@ type StepOutcome =
       clearOutage?: boolean;
       workedSeconds?: number;
       usage?: TokenUsage;
+      creditProblem?: boolean;
     };
 
 async function handleStepOutcome(
@@ -2348,6 +3482,18 @@ async function handleStepOutcome(
   content: Record<string, unknown>,
   lessons: LessonsPort
 ): Promise<StepOutcome> {
+  if (content.creditProblem === true) {
+    const reason = stringField(content, "reason") ?? firstFinding(content) ?? "model credits ran out";
+    const usage = isRecord(content.usage) ? (content.usage as unknown as TokenUsage) : undefined;
+    return {
+      kind: "service",
+      service: "credits",
+      reason,
+      step,
+      creditProblem: true,
+      ...(usage !== undefined ? { usage } : {})
+    };
+  }
   if (content.serviceProblem === true) {
     const recorded = finishedResult(deps.ledger, item.id, item.attempts, step);
     if (recorded !== null && recorded.ok === false) content = recorded;
@@ -2356,6 +3502,20 @@ async function handleStepOutcome(
     const service = stringField(content, "service") ?? "unknown";
     const reason = stringField(content, "reason") ?? firstFinding(content) ?? "service unavailable";
     const usage = isRecord(content.usage) ? (content.usage as unknown as TokenUsage) : undefined;
+    const creditProblem =
+      (service === "tirion" || service === "investigator" || service === "credits") &&
+      isCreditRefusalText(reason);
+    if (creditProblem) {
+      return {
+        kind: "service",
+        service: "credits",
+        reason,
+        step,
+        creditProblem: true,
+        ...(usage !== undefined ? { usage } : {})
+      };
+    }
+    closeCreditOutageIfOpen(deps, runId, step);
     if (content.missingCheck === true) {
       const prior = deps.ledger
         .read()
@@ -2413,6 +3573,7 @@ async function handleStepOutcome(
           step: "code",
           data: failedData
         });
+        checkCreditAlert(deps, runId);
       }
       content = {
         ...content,
@@ -2434,6 +3595,14 @@ async function handleStepOutcome(
       };
     }
   }
+  if (content.falseAlarm === true) {
+    const reason =
+      stringField(content, "reason") ?? firstFinding(content) ?? "SonarQube looks wrong here";
+    return {
+      kind: "done",
+      outcome: await markNeedsYou(deps, runId, item, reason, "gatekeeper", { falseAlarm: true })
+    };
+  }
   if (content.ok === true) {
     if (step === "merge") {
       return { kind: "done", outcome: await markMerged(deps, runId, item, content, lessons) };
@@ -2452,7 +3621,7 @@ async function handleStepOutcome(
     failureFindings.length > 0
       ? failureFindings.join("; ")
       : stringField(content, "error") ?? `${step} failed`;
-  if (step === "guard" || step === "test" || step === "gate") {
+  if (step === "guard" || step === "test" || step === "gate" || step === "review") {
     await recordFailureLesson(deps, runId, lessons, item, step, reason);
   }
   if (step === "guard" && content.noDiff === true) {
@@ -2460,7 +3629,11 @@ async function handleStepOutcome(
   }
   const retryable =
     content.retryable !== false &&
-    (step === "code" || step === "guard" || step === "test" || step === "gate");
+    (step === "code" ||
+      step === "guard" ||
+      step === "test" ||
+      step === "gate" ||
+      step === "review");
   if (retryable && item.attempts <= deps.config.limits.retries) {
     const nextAttempt = item.attempts + 1;
     const findings = failureFindings.length > 0 ? failureFindings : [reason];
@@ -2489,8 +3662,10 @@ async function handleStepOutcome(
     };
     return { kind: "retry", item: nextItem };
   }
-  const failureAgent: AgentName = step === "code" ? "coder" : "gatekeeper";
-  return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, failureAgent) };
+  const failureAgent: AgentName =
+    step === "code" ? "coder" : step === "review" ? "reviewer" : "gatekeeper";
+  const finalReason = stuckReasonFor(deps, item, reason);
+  return { kind: "done", outcome: await markNeedsYou(deps, runId, item, finalReason, failureAgent) };
 }
 
 async function processItem(
@@ -2505,10 +3680,18 @@ async function processItem(
   const terminal = await reconcileTerminalItem(deps, item);
   if (terminal !== null) return terminal;
   let current = activateItem(deps, item);
+  if (fallbackEntries(deps).length > 0) {
+    await maybeReturnToMain(deps, runId, "coder");
+    await maybeReturnToMain(deps, runId, "agents");
+  }
+  const report = reportForItem(deps.config, current);
   logHandoff(deps, runId, "dispatcher", "investigator", current.id, current.attempts, {
     rule: current.rule,
     file: current.file,
-    messages: current.messages
+    messages: current.messages,
+    ...(report !== undefined
+      ? { reportLabel: reportLabelFor(report), reportProject: report.project }
+      : {})
   });
   while (true) {
     const attempt = current.attempts;
@@ -2555,16 +3738,25 @@ async function processItem(
     if (outcome.kind === "done") return outcome.outcome;
     if (outcome.kind === "service") {
       rmSync(checkpointFileFor(deps.config, runId, current.id, attempt), { force: true });
-      const waitMs = serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
+      const waitMs =
+        outcome.creditProblem === true
+          ? CREDIT_WAIT_MS
+          : serviceWaitDelayMs(deps.ledger, current.id, attempt, outcome.step);
       const waitData: Record<string, unknown> = {
         service: outcome.service,
         reason: shortReason(outcome.reason),
         waitMs
       };
+      if (outcome.creditProblem === true) waitData.creditProblem = true;
       if (outcome.missingCheck === true) waitData.missingCheck = true;
       if (outcome.clearOutage !== undefined) waitData.clearOutage = outcome.clearOutage;
       if (outcome.workedSeconds !== undefined) waitData.workedSeconds = outcome.workedSeconds;
       if (outcome.usage !== undefined) waitData.usage = outcome.usage;
+      const role = roleForStep(outcome.step);
+      if (role !== undefined) {
+        const currentProvider = currentProviderFor(deps, role);
+        if (currentProvider !== "main") waitData.backup = currentProvider;
+      }
       deps.ledger.append({
         ts: nowOf(deps)().toISOString(),
         runId,
@@ -2683,6 +3875,7 @@ async function logCrewStart(
     sonarSources: deps.config.sonar.sources ?? "src"
   };
   if (deps.config.proof !== undefined) data.repo = deps.config.target.repo;
+  if (deps.credits !== undefined) data.credits = deps.credits;
   if (counts.allowed !== undefined) {
     data.sonarBefore = counts.allowed;
     data.sonarIssues = counts.allowed;
@@ -2840,6 +4033,7 @@ async function runNight(
   await prepareTargetWithRetry(deps, runId, options, nightEnd, nightNow, now);
   await scanBaseAtStartIfNeeded(deps, runId, options);
   await logCrewStart(deps, runId, team, shouldResume, now);
+  checkCreditAlert(deps, runId);
   for (const item of deps.queue.list()) {
     if (item.status === "queued" || item.status === "active") {
       await reconcileTerminalItem(deps, item);
@@ -2848,13 +4042,39 @@ async function runNight(
   await refreshQueueFromSonar(deps, runId);
   const lessons = lessonsFor(deps, runId);
   await reconcileLessons(deps, runId, lessons);
+  const triageController = new AbortController();
+  if (deps.config.triage !== undefined && deps.triage !== undefined) {
+    const triagePort = triagePortWithFallback(deps, runId);
+    void runTriage({
+      config: deps.config,
+      ledger: deps.ledger,
+      port: triagePort,
+      runId,
+      now,
+      signal: triageController.signal
+    }).catch((error) => {
+      if (triageController.signal.aborted) return;
+      deps.ledger.append({
+        ts: now().toISOString(),
+        runId,
+        agent: "triage",
+        kind: "triage.note",
+        data: {
+          repo: deps.config.triage?.repo ?? "",
+          reason: shortReason(errorMessage(error))
+        }
+      });
+    });
+  }
   let loop: LoopResult;
   try {
     loop = await runLoop(deps, runId, options, nightEnd, nightNow, lessons);
   } catch (error) {
+    triageController.abort();
     await logCrewError(deps, runId, error, now);
     throw error;
   }
+  triageController.abort();
   return finishRun(deps, runId, options, loop, now);
 }
 

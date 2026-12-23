@@ -10,6 +10,7 @@ export type StepName =
   | "code"
   | "guard"
   | "test"
+  | "review"
   | "push"
   | "pr"
   | "gate"
@@ -19,8 +20,10 @@ export type AgentName =
   | "dispatcher"
   | "investigator"
   | "coder"
+  | "reviewer"
   | "gatekeeper"
-  | "night-editor";
+  | "night-editor"
+  | "triage";
 
 export type LedgerKind =
   | "step.started"
@@ -35,8 +38,18 @@ export type LedgerKind =
   | "lesson.saved"
   | "service.waiting"
   | "service.recovered"
+  | "credits.low"
   | "scan.started"
-  | "scan.finished";
+  | "scan.finished"
+  | "agent.started"
+  | "agent.finished"
+  | "model.switch"
+  | "model.skip"
+  | "model.probe"
+  | "triage.started"
+  | "triage.batch"
+  | "triage.finished"
+  | "triage.note";
 
 export interface ItemMessage {
   line: number;
@@ -137,6 +150,7 @@ export interface TirionConfig {
 
 export interface ProofConfig {
   rules: string[];
+  required?: string[];
   file: string;
   command: string;
   hint: string;
@@ -156,6 +170,172 @@ export interface PathsConfig {
   targetDir: string;
 }
 
+export interface ReportConfig {
+  number: number;
+  project: string;
+  title: string;
+  file: string;
+  symptom: string;
+}
+
+export interface CreditsConfig {
+  balance: number;
+  readAt: string;
+  alertAt: number;
+  currency: "INR";
+}
+
+export interface TriageConfig {
+  repo: string;
+  label: string;
+  max: number;
+}
+
+export interface BugReport {
+  number: number;
+  title: string;
+  body: string;
+}
+
+export type TriageKind = "ready" | "duplicate" | "needs-info" | "not-a-bug";
+
+export type TriageSeverity = "wrong result" | "crash" | "other";
+
+export type TriageDisplayKind = TriageKind | "not sorted";
+
+export interface TriageAnswer {
+  number: number;
+  kind: TriageKind;
+  duplicateOf?: number;
+  file?: string;
+  severity: TriageSeverity;
+  why: string;
+}
+
+export interface TriageReportResult {
+  number: number;
+  title: string;
+  kind: TriageDisplayKind;
+  duplicateOf?: number;
+  file?: string;
+  severity?: TriageSeverity;
+  why?: string;
+  pickedByPerson?: boolean;
+  result?: string;
+}
+
+export interface TriageCounts {
+  ready: number;
+  duplicate: number;
+  "needs-info": number;
+  "not-a-bug": number;
+  "not sorted": number;
+}
+
+export interface TriageBatchRequest {
+  reports: BugReport[];
+  root: string;
+  provider?: AgentProviderSelection;
+  signal?: AbortSignal;
+}
+
+export interface TriageBatchResult {
+  ok: boolean;
+  answers?: unknown[];
+  reason?: string;
+  serviceProblem?: boolean;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  usage?: TokenUsage;
+}
+
+export interface TriageReaderPort {
+  /** Read open bug reports from the configured repo. GET only. */
+  listReports(): Promise<BugReport[]>;
+}
+
+export interface TriageAgentPort {
+  /** Run the triage agent on one small batch of reports. */
+  triageBatch(request: TriageBatchRequest): Promise<TriageBatchResult>;
+}
+
+export interface TriagePort extends TriageReaderPort, TriageAgentPort {}
+
+export interface FallbackCoderConfig {
+  configSet: string;
+  model: string;
+  pricing?: PricingConfig;
+}
+
+export interface FallbackClaudeCodeAgentsConfig {
+  kind: "claude-code";
+  model: string;
+}
+
+export interface FallbackChatAgentsConfig {
+  kind: "chat";
+  baseUrl: string;
+  model: string;
+  keyEnv: string;
+  pricing?: PricingConfig;
+}
+
+export type FallbackAgentsConfig = FallbackClaudeCodeAgentsConfig | FallbackChatAgentsConfig;
+
+export interface FallbackConfig {
+  name: string;
+  coder?: FallbackCoderConfig;
+  agents?: FallbackAgentsConfig;
+}
+
+export type ModelRole = "coder" | "agents";
+
+export interface ModelProbeResult {
+  ok: boolean;
+  reason?: string;
+  retryAt?: string;
+}
+
+export interface FallbackAvailability {
+  available: boolean;
+  reason?: string;
+}
+
+export interface FallbackPort {
+  available(backup: FallbackConfig): Promise<FallbackAvailability>;
+  probeMain(role: ModelRole): Promise<ModelProbeResult>;
+  probeBackup?(backup: FallbackConfig): Promise<ModelProbeResult>;
+}
+
+export interface CoderProviderConfig {
+  name: string;
+  provider: string;
+  model: string;
+  configSet?: string;
+  pricing?: PricingConfig;
+  planUsage?: boolean;
+  keyEnv?: string;
+  backup?: boolean;
+}
+
+export interface AgentProviderSelection {
+  name: string;
+  kind: "main" | "claude-code" | "chat";
+  provider: string;
+  model: string;
+  baseUrl?: string;
+  keyEnv?: string;
+  pricing?: PricingConfig;
+  backup?: boolean;
+}
+
 export interface Config {
   target: TargetConfig;
   github: GitHubConfig;
@@ -165,7 +345,10 @@ export interface Config {
   limits: LimitsConfig;
   tirion: TirionConfig;
   proof?: ProofConfig;
+  reports?: ReportConfig[];
   investigator?: InvestigatorConfig;
+  fallback?: FallbackConfig[];
+  triage?: TriageConfig;
   paths: PathsConfig;
 }
 
@@ -344,6 +527,8 @@ export interface WorkspacePort {
   cleanupProof(item: Item): Promise<void>;
   /** True when the file exists in the item's worktree. */
   proofFileExists(item: Item, relativePath: string): Promise<boolean>;
+  /** Reset the item's worktree to the base commit, discarding uncommitted work. */
+  reset?(item: Item): Promise<void>;
 }
 
 export interface TokenUsage {
@@ -351,6 +536,10 @@ export interface TokenUsage {
   cachedInputTokens: number;
   outputTokens: number;
   costInr?: number;
+  provider?: string;
+  model?: string;
+  backup?: string;
+  planUsage?: boolean;
 }
 
 export interface CoderRequest {
@@ -360,6 +549,9 @@ export interface CoderRequest {
   attempt: number;
   lessons?: string[];
   brief?: InvestigationBrief;
+  /** Every file the item may change, with the reason it is listed. */
+  allowedFiles?: BriefFile[];
+  provider?: CoderProviderConfig;
 }
 
 export interface CoderResult {
@@ -369,6 +561,12 @@ export interface CoderResult {
   usage?: TokenUsage;
   /** True when Tirion failed before doing any work because the model provider was unavailable. */
   serviceProblem?: boolean;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
   service?: string;
   reason?: string;
   /** Extra note for the ledger when the code step is accepted with a caveat. */
@@ -380,32 +578,91 @@ export interface CoderPort {
   fix(request: CoderRequest): Promise<CoderResult>;
 }
 
+export interface BriefFile {
+  path: string;
+  reason: string;
+}
+
 export interface InvestigationBrief {
   wrong: string;
   cause: string;
+  rootCause: string;
+  files: BriefFile[];
+  droppedFiles?: BriefFile[];
   mustNotChange: string[];
   tests: string[];
   risk: "low" | "medium" | "high";
   riskReason: string;
 }
 
+export interface InvestigatorAgentLog {
+  agent: string;
+  startedAt: string;
+  finishedAt: string;
+  ok: boolean;
+  answer?: string;
+  reason?: string;
+}
+
 export interface InvestigatorRequest {
   item: Item;
   workspace: Workspace;
+  provider?: AgentProviderSelection;
 }
 
 export interface InvestigatorResult {
   ok: boolean;
   brief?: InvestigationBrief;
   reason?: string;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
   modelCalls: number;
   toolCalls: number;
   durationMs: number;
   usage?: TokenUsage;
+  agents?: InvestigatorAgentLog[];
 }
 
 export interface InvestigatorPort {
   investigate(request: InvestigatorRequest): Promise<InvestigatorResult>;
+}
+
+export type ReviewVerdict = "approve" | "send-back";
+
+export interface ReviewRequest {
+  item: Item;
+  workspace: Workspace;
+  rootCause?: string;
+  diff: string;
+  proofFile: string;
+  proofTest: string;
+  report?: ReportConfig;
+  provider?: AgentProviderSelection;
+}
+
+export interface ReviewResult {
+  ok: boolean;
+  verdict?: ReviewVerdict;
+  reason?: string;
+  findings?: string[];
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  usage?: TokenUsage;
+  /** True when the provider refused for lack of model credits. */
+  creditProblem?: boolean;
+  /** True when a backup is at its plan or daily limit. */
+  backupLimit?: boolean;
+  /** When a limited backup may be tried again. */
+  retryAt?: string;
+}
+
+export interface ReviewerPort {
+  review(request: ReviewRequest): Promise<ReviewResult>;
 }
 
 export interface LessonRecord {
@@ -480,9 +737,18 @@ export interface CrewDeps {
   workspace: WorkspacePort;
   coder: CoderPort;
   investigator?: InvestigatorPort;
+  reviewer?: ReviewerPort;
   scan?: ScanPort;
   lessons?: LessonsPort;
   now?: () => Date;
+  /** Shift-level credits block, when shift.json sets one. */
+  credits?: CreditsConfig;
+  /** Read every ledger of the shift (all targets), including this run's. */
+  creditLedgers?: () => LedgerEvent[][];
+  /** Backup model availability and main provider probes. */
+  fallback?: FallbackPort;
+  /** Read and sort open bug reports beside the normal work. */
+  triage?: TriagePort;
 }
 
 export interface CrewResult {

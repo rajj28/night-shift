@@ -124,14 +124,22 @@ describe("story helpers", () => {
 describe("buildMorningReport", () => {
   it("writes a good night with three merges", () => {
     const markdown = buildMorningReport(goodNight(), "run-1");
-    expect(markdown).toContain("The crew worked on express and picked up 3 jobs and merged all 3. Nothing is waiting for you.");
     expect(markdown).toContain(
-      "- **A value that SonarQube flagged as possibly null or undefined is now checked before use.** (3 fixes)"
+      "The crew worked on express and picked up 3 jobs and merged all 3. It fixed no real bugs and made 3 tidy-ups. Nothing is waiting for you."
+    );
+    expect(markdown).toContain("## Tidy-ups");
+    expect(markdown).toContain("These keep the behaviour the same. They fix no bug.");
+    expect(markdown).toContain(
+      "- **A value that SonarQube flagged as possibly null or undefined is now checked before use.** (3 tidy-ups)"
     );
     expect(markdown).toContain(
-      "  - PR [#1](https://github.com/rajj28/express/pull/1) — `src/f1.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). SonarQube said: \"use Number\"."
+      "  - PR [#1](https://github.com/rajj28/express/pull/1) — express: `src/f1.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). SonarQube said: \"use Number\"."
     );
     expect(markdown).toContain("- Merged: 3");
+    expect(markdown).toContain("- Real bugs fixed: 0");
+    expect(markdown).toContain("- Reported by users: 0");
+    expect(markdown).toContain("- Tidy-ups: 3");
+    expect(markdown).toContain("- SonarQube looks wrong: 0");
     expect(markdown).toContain("- Needs you: 0");
     expect(markdown).not.toContain("None recorded.");
   });
@@ -215,9 +223,8 @@ describe("buildMorningReport", () => {
       event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
     ];
     const markdown = buildMorningReport(events, "run-1");
-    expect(markdown).toContain("## Bugs proven");
-    expect(markdown).toContain("1 proven: the test fails on the old code and passes on the fix.");
-    expect(markdown).toContain("proven but not merged");
+    expect(markdown).toContain("## Real bugs fixed");
+    expect(markdown).toContain("None tonight.");
     expect(markdown).not.toContain("Nothing is waiting for you");
     expect(markdown).toContain("1 fix is proven but not merged.");
   });
@@ -264,21 +271,26 @@ describe("merged grouping", () => {
       event({ agent: "dispatcher", kind: "crew.stopped" })
     ];
     const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("## Real bugs fixed");
     expect(markdown).toContain(
-      "- **Number helpers now come from Number (Number.parseInt, Number.isNaN) instead of the old globals.** (2 fixes)"
+      "- express: `src/a.js` — Prefer `Number.NaN` over `NaN`. (javascript:S7773) — PR [#4](https://github.com/rajj28/express/pull/4), [gate](https://sonarcloud.io/project/issues?id=rajj28_express)."
     );
     expect(markdown).toContain(
-      "  - PR [#4](https://github.com/rajj28/express/pull/4) — `src/a.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). SonarQube said: \"Prefer `Number.NaN` over `NaN`.\" Bug proven by a test."
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
+    );
+    expect(markdown).toContain("## Tidy-ups");
+    expect(markdown).toContain(
+      "- **Number helpers now come from Number (Number.parseInt, Number.isNaN) instead of the old globals.** (1 tidy-up)"
     );
     expect(markdown).toContain(
-      "  - PR [#5](https://github.com/rajj28/express/pull/5) — `src/b.js` (gate: not recorded). SonarQube said: \"use Number\". No proof of a real bug; see below."
+      "  - PR [#5](https://github.com/rajj28/express/pull/5) — express: `src/b.js` (gate: not recorded). SonarQube said: \"use Number\"."
     );
-    expect(markdown).toContain("- **Rule javascript:S1234** (1 fix)");
+    expect(markdown).toContain("- **Rule javascript:S1234** (1 tidy-up)");
     expect(markdown).toContain(
-      "  - PR [#6](https://github.com/rajj28/express/pull/6) — `src/c.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express)). No proof of a real bug; see below."
+      "  - PR [#6](https://github.com/rajj28/express/pull/6) — express: `src/c.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
     );
     expect(markdown).toContain(
-      "- PR [#7](https://github.com/rajj28/express/pull/7) — `src/d.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
+      "- PR [#7](https://github.com/rajj28/express/pull/7) — express: `src/d.js` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
     );
   });
 });
@@ -307,13 +319,14 @@ describe("bugs proven summary", () => {
       event({ agent: "dispatcher", kind: "crew.stopped" })
     ];
     const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("## Real bugs fixed");
     expect(markdown).toContain(
-      "1 proven: the test fails on the old code and passes on the fix. 1 without proof, and the reason why."
+      "- moment: `src/a.js` — use Number (javascript:S2259) — PR [#1](https://github.com/rajj28/moment/pull/1), gate: not recorded."
     );
     expect(markdown).toContain(
-      "- moment: `src/a.js` — use Number (javascript:S2259) — PR [#1](https://github.com/rajj28/moment/pull/1)"
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
     );
-    expect(markdown).toContain("- moment: `src/b.js` — no proof: cannot observe");
+    expect(markdown).not.toContain("no proof: cannot observe");
   });
 
   it("leaves out the without-proof part when every fix was proven", () => {
@@ -331,7 +344,10 @@ describe("bugs proven summary", () => {
       event({ agent: "dispatcher", kind: "crew.stopped" })
     ];
     const markdown = buildMorningReport(events, "run-1");
-    expect(markdown).toContain("1 proven: the test fails on the old code and passes on the fix.");
+    expect(markdown).toContain("## Real bugs fixed");
+    expect(markdown).toContain(
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
+    );
     expect(markdown).not.toContain("without proof");
   });
 
@@ -349,7 +365,8 @@ describe("bugs proven summary", () => {
       event({ agent: "dispatcher", kind: "crew.stopped" })
     ];
     const markdown = buildMorningReport(events, "run-1");
-    expect(markdown).toContain("Nothing was proven tonight. Each fix below has the reason why.");
+    expect(markdown).toContain("## Real bugs fixed");
+    expect(markdown).toContain("None tonight.");
     expect(markdown).not.toContain("0 proven");
   });
 });
@@ -496,7 +513,7 @@ describe("story", () => {
     expect(story).toContain(
       "The crew went down once and clocked back in once. The crew worked for 20 minutes in all, so \"night\" is a courtesy title."
     );
-    expect(story.split(/(?<=[.!?])\s+/).length).toBeLessThanOrEqual(4);
+    expect(story.split(/(?<=[.!?])\s+/).length).toBeLessThanOrEqual(5);
     const zeroMerge = [
       event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started", data: { repo: "express" } }),
       handoff("item-1", "javascript:S2259", "src/a.js"),
@@ -781,6 +798,161 @@ describe("story", () => {
     expect(markdown).toContain("- Open issues (all rules): before 8, after 7");
     expect(markdown).toContain("- Open issues (allowed rules only): before 5, after 4");
     expect(markdown).not.toContain("Open issues in not recorded");
+  });
+});
+
+describe("real fixes, tidy-ups and false alarms", () => {
+  it("reports one of each kind in order and counts them separately", () => {
+    const events: LedgerEvent[] = [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
+      event({
+        agent: "dispatcher",
+        kind: "handoff",
+        itemId: "reported-bug-3829",
+        attempt: 1,
+        to: "investigator",
+        data: {
+          rule: "night-shift:reported-bug",
+          file: "src/a.js",
+          reportLabel: "Reported bug 3829: isPrime calls some large composite numbers prime",
+          reportProject: "mathjs",
+          messages: [{ line: 0, message: "isPrime returns true for a composite." }]
+        }
+      }),
+      event({
+        itemId: "reported-bug-3829",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/reported-bug-3829.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        itemId: "reported-bug-3829",
+        kind: "item.merged",
+        data: {
+          prNumber: 1,
+          prUrl: "https://github.com/rajj28/moment/pull/1",
+          gateUrl: "https://sonarcloud.io/project/issues?id=rajj28_moment",
+          reportLabel: "Reported bug 3829: isPrime calls some large composite numbers prime",
+          reportProject: "mathjs"
+        }
+      }),
+      handoff("item-2", "javascript:S2259", "src/b.js", [{ line: 2, message: "use Number" }]),
+      event({
+        itemId: "item-2",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-2.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        itemId: "item-2",
+        kind: "item.merged",
+        data: {
+          prNumber: 2,
+          prUrl: "https://github.com/rajj28/moment/pull/2",
+          gateUrl: "https://sonarcloud.io/project/issues?id=rajj28_moment"
+        }
+      }),
+      handoff("item-3", "javascript:S7773", "src/c.js", [{ line: 3, message: "use Number" }]),
+      event({
+        itemId: "item-3",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: { ok: true, proof: { noProof: "cannot observe" } }
+      }),
+      event({
+        itemId: "item-3",
+        kind: "item.merged",
+        data: { prNumber: 3, prUrl: "https://github.com/rajj28/moment/pull/3" }
+      }),
+      handoff("item-4", "javascript:S8786", "src/d.js", [{ line: 4, message: "slow regex" }]),
+      event({
+        itemId: "item-4",
+        kind: "item.needs-you",
+        data: {
+          reason: "SonarQube looks wrong here: the old code is already fast",
+          falseAlarm: true,
+          messages: [{ line: 4, message: "slow regex" }]
+        }
+      }),
+      handoff("item-5", "javascript:S3923", "src/e.js"),
+      event({ itemId: "item-5", kind: "item.needs-you", data: { reason: "retries ran out" } }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ];
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain(
+      "fixed 2 real bugs, 1 of them reported by a user, and made 1 tidy-up"
+    );
+    expect(markdown).toContain("SonarQube looks wrong on 1 finding");
+    expect(markdown).toContain("1 job waits for you: retries ran out");
+    expect(markdown).toContain("## Real bugs fixed");
+    expect(markdown).toContain(
+      "- Reported bug 3829: isPrime calls some large composite numbers prime — moment — PR [#1](https://github.com/rajj28/moment/pull/1), [gate](https://sonarcloud.io/project/issues?id=rajj28_moment). Reported by a user of mathjs."
+    );
+    expect(markdown).toContain(
+      "  Proof: `test/proof/reported-bug-3829.test.js` fails on the old code and passes on the fix."
+    );
+    expect(markdown).toContain(
+      "- moment: `src/b.js` — use Number (javascript:S2259) — PR [#2](https://github.com/rajj28/moment/pull/2), [gate](https://sonarcloud.io/project/issues?id=rajj28_moment)."
+    );
+    expect(markdown).toContain(
+      "  Proof: `test/proof/item-2.test.js` fails on the old code and passes on the fix."
+    );
+    expect(markdown.indexOf("Reported bug 3829")).toBeLessThan(markdown.indexOf("src/b.js"));
+    expect(markdown).toContain("## Tidy-ups");
+    expect(markdown).toContain("These keep the behaviour the same. They fix no bug.");
+    expect(markdown).toContain(
+      "  - PR [#3](https://github.com/rajj28/moment/pull/3) — moment: `src/c.js` (gate: not recorded). SonarQube said: \"use Number\"."
+    );
+    expect(markdown).toContain("## SonarQube looks wrong here");
+    expect(markdown).toContain(
+      "The crew left this code alone. Mark each as a false positive if you agree."
+    );
+    expect(markdown).toContain(
+      "- moment: `src/d.js:4` — slow regex — SonarQube looks wrong here: the old code is already fast"
+    );
+    expect(markdown).toContain("## Needs you");
+    expect(markdown).toContain("- `src/e.js` — retries ran out.");
+    expect(markdown).not.toContain("- `src/d.js` — SonarQube looks wrong here");
+    expect(markdown).toContain("- Real bugs fixed: 2");
+    expect(markdown).toContain("- Reported by users: 1");
+    expect(markdown).toContain("- Tidy-ups: 1");
+    expect(markdown).toContain("- SonarQube looks wrong: 1");
+    expect(markdown).toContain("- Needs you: 1");
+  });
+
+  it("says none tonight and leaves out empty sections", () => {
+    const events = [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "moment" } }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ];
+    const markdown = buildMorningReport(events, "run-1");
+    expect(markdown).toContain("## Real bugs fixed\n\nNone tonight.");
+    expect(markdown).not.toContain("## Tidy-ups");
+    expect(markdown).not.toContain("## SonarQube looks wrong here");
+    expect(markdown).not.toContain("## Needs you");
+    expect(markdown).toContain("- Real bugs fixed: 0");
+    expect(markdown).toContain("- Reported by users: 0");
+    expect(markdown).toContain("- Tidy-ups: 0");
+    expect(markdown).toContain("- SonarQube looks wrong: 0");
   });
 });
 

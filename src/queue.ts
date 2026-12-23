@@ -1,6 +1,36 @@
 import { join } from "node:path";
 import { readJson, writeJsonAtomic } from "./store.ts";
-import type { Config, HeldFindingConfig, Item, Queue, RulesConfig, SonarIssue } from "./types.ts";
+import type { Config, HeldFindingConfig, Item, Queue, ReportConfig, RulesConfig, SonarIssue } from "./types.ts";
+
+export const REPORTED_BUG_RULE = "night-shift:reported-bug";
+
+export function reportLabelFor(report: ReportConfig): string {
+  return `Reported bug ${report.number}: ${report.title}`;
+}
+
+export function reportForItem(config: Config, item: Item): ReportConfig | undefined {
+  if (item.rule !== REPORTED_BUG_RULE) return undefined;
+  return config.reports?.find((report) => `reported-bug-${report.number}` === item.id);
+}
+
+export function reportLabelForItem(config: Config, item: Item): string | undefined {
+  const report = reportForItem(config, item);
+  return report === undefined ? undefined : reportLabelFor(report);
+}
+
+/** Convert configured user bug reports into queued items, in config order. */
+export function reportsToItems(config: Config): Item[] {
+  const reports = config.reports ?? [];
+  return reports.map((report) => ({
+    id: `reported-bug-${report.number}`,
+    rule: REPORTED_BUG_RULE,
+    file: normalizeFile(report.file),
+    issueKeys: [],
+    messages: [{ line: 0, message: `${report.title}. ${report.symptom}` }],
+    status: "queued",
+    attempts: 0
+  }));
+}
 
 /** Queue with the extra operations the crew needs beyond the shared Queue port. */
 export interface DurableQueue extends Queue {
@@ -175,6 +205,7 @@ export function openQueue(stateDir: string): DurableQueue {
       if (active !== undefined) return cloneItem(active);
       const proof = new Set(proofRules);
       const queued =
+        items.find((entry) => entry.status === "queued" && entry.rule === REPORTED_BUG_RULE) ??
         items.find((entry) => entry.status === "queued" && proof.has(entry.rule)) ??
         items.find((entry) => entry.status === "queued");
       if (queued === undefined) return null;

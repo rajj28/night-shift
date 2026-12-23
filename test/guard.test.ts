@@ -460,6 +460,24 @@ describe("checkDiff", () => {
     }
   });
 
+  it("allows every file in the allowed list and rejects a third file", () => {
+    const diff = `${diffFor("lib/foo.js", ["const x = 1;"], ["var x = 1;"])}${diffFor("lib/bar.js", ["const y = 2;"], ["var y = 2;"])}`;
+    const ok = checkDiff(diff, item(), limits(), ["lib/foo.js", "lib/bar.js"]);
+    expect(ok.ok).toBe(true);
+    expect(ok.files).toEqual(["lib/foo.js", "lib/bar.js"]);
+    const third = `${diff}${diffFor("lib/baz.js", ["const z = 3;"], ["var z = 3;"])}`;
+    const bad = checkDiff(third, item(), limits(), ["lib/foo.js", "lib/bar.js"]);
+    expect(bad.ok).toBe(false);
+    expect(
+      bad.findings.some(
+        (finding) =>
+          finding.includes("file outside item: lib/baz.js") &&
+          finding.includes("lib/foo.js") &&
+          finding.includes("lib/bar.js")
+      )
+    ).toBe(true);
+  });
+
   it("handles 50,000-character hostile inputs quickly", () => {
     const cases = [
       `const x = 1;${' '.repeat(50_000)}y`,

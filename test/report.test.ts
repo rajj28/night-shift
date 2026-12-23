@@ -114,10 +114,10 @@ describe("writeMorningReport", () => {
     const markdown = writeMorningReport(dir);
 
     expect(markdown).toContain(
-      "The crew picked up 2 jobs: 1 merged, 1 handed to you. 1 job waits for you: guard failed after 2 retries. The crew went down once and clocked back in once."
+      "The crew picked up 2 jobs: 1 merged, 1 handed to you. It fixed no real bugs and made 1 tidy-up. 1 job waits for you: guard failed after 2 retries. The crew went down once and clocked back in once."
     );
     expect(markdown).toContain(
-      "- PR [#42](https://github.com/rajj28/express/pull/42) — `item-1` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
+      "- PR [#42](https://github.com/rajj28/express/pull/42) — express: `item-1` ([gate](https://sonarcloud.io/project/issues?id=rajj28_express))."
     );
     expect(markdown).toContain("- `item-2` — guard failed after 2 retries.");
     expect(markdown).toContain(
@@ -196,8 +196,8 @@ describe("writeMorningReport", () => {
 
     const markdown = writeMorningReport(dir);
 
-    expect(markdown).toContain("- PR not recorded — `item-1` (gate: not recorded).");
-    expect(markdown).toContain("- PR #7 (link not recorded) — `item-2` (gate: not recorded).");
+    expect(markdown).toContain("- PR not recorded — not recorded: `item-1` (gate: not recorded).");
+    expect(markdown).toContain("- PR #7 (link not recorded) — not recorded: `item-2` (gate: not recorded).");
     expect(markdown).toContain("- `item-3` — not recorded.");
     expect(markdown).toContain("- `item-4` — test failed.");
     expect(markdown).toContain(
@@ -408,9 +408,9 @@ describe("writeMorningReport", () => {
     expect(lines[0]).toBe("# Morning report — shift-1");
     expect(lines[2]).toContain("The crew worked through 2 repos (moment, knex) and picked up 2 jobs: 1 merged, 1 handed to you.");
     expect(lines[2]).toContain("knex stopped with an error.");
-    expect(markdown).toContain("## Merged");
+    expect(markdown).toContain("## Tidy-ups");
     expect(markdown).toContain("PR [#42](https://github.com/rajj28/moment/pull/42) — moment: `item-1`");
-    expect(markdown).toContain("## Needs a human");
+    expect(markdown).toContain("## Needs you");
     expect(markdown).toContain("- moment: `item-2` — test failed.");
     expect(markdown).toContain(
       "### moment\n- Open issues in src (all rules): before 15, after 11\n- Open issues in src (allowed rules only): before 10, after 7\n- Issues closed by merged fixes: 3"
@@ -529,16 +529,20 @@ describe("writeMorningReport", () => {
 
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("- Merged: 1");
+    expect(markdown).toContain("- Real bugs fixed: 1");
+    expect(markdown).toContain("- Reported by users: 0");
+    expect(markdown).toContain("- Tidy-ups: 0");
+    expect(markdown).toContain("- SonarQube looks wrong: 0");
     expect(markdown).toContain("- Needs you: 0");
     expect(markdown).toContain("- What went wrong: nothing recorded");
-    expect(markdown).toContain("- Bugs proven: 2");
-    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
+    expect(markdown.indexOf("## Real bugs fixed")).toBeLessThan(markdown.indexOf("## The numbers"));
     expect(markdown).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42), gate: not recorded."
     );
     expect(markdown).toContain(
-      "- knex: `lib/b.js` — remove extra argument (javascript:S930) — proven but not merged"
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
     );
+    expect(markdown).not.toContain("— proven but not merged");
   });
 
   it("says in the shift log when Sonar counts did not settle", () => {
@@ -585,8 +589,11 @@ describe("writeMorningReport", () => {
     const markdown = writeShiftReport(shiftDir);
     expect(markdown).toContain("No work is recorded.");
     expect(markdown).toContain("- Merged: not recorded");
+    expect(markdown).toContain("- Real bugs fixed: not recorded");
+    expect(markdown).toContain("- Reported by users: not recorded");
+    expect(markdown).toContain("- Tidy-ups: not recorded");
+    expect(markdown).toContain("- SonarQube looks wrong: not recorded");
     expect(markdown).toContain("- Needs you: not recorded");
-    expect(markdown).toContain("- Bugs proven: not recorded");
     expect(markdown).toContain(
       "### moment\n- Open issues (all rules): before not recorded, after not recorded\n- Open issues (allowed rules only): before not recorded, after not recorded\n- Issues closed by merged fixes: not recorded"
     );
@@ -927,14 +934,17 @@ describe("writeMorningReport", () => {
     const markdown = writeMorningReport(dir);
     const lines = markdown.split("\n");
     expect(lines[2]).toBe(
-      "The crew worked on moment and picked up 2 jobs: 1 merged, 1 unfinished. 1 job is unfinished; the ledger does not show the shift ending, so this may not be the whole story."
+      "The crew worked on moment and picked up 2 jobs: 1 merged, 1 unfinished. It fixed 1 real bug. 1 job is unfinished; the ledger does not show the shift ending, so this may not be the whole story."
     );
-    expect(markdown.indexOf("## Merged")).toBeLessThan(markdown.indexOf("## Bugs proven"));
-    expect(markdown).toContain("## Bugs proven");
+    expect(markdown.indexOf("## Real bugs fixed")).toBeLessThan(markdown.indexOf("## The numbers"));
+    expect(markdown).toContain("## Real bugs fixed");
     expect(markdown).toContain(
-      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42)"
+      "- moment: `src/lib/a.js` — use Number (javascript:S2259) — PR [#42](https://github.com/rajj28/moment/pull/42), gate: not recorded."
     );
-    expect(markdown).toContain("- moment: `src/lib/b.js` — no proof: cannot observe from outside");
+    expect(markdown).toContain(
+      "  Proof: `test/proof/item-1.test.js` fails on the old code and passes on the fix."
+    );
+    expect(markdown).not.toContain("no proof: cannot observe from outside");
   });
 
   it("prints needs-you items with a PR and gate, or with the SonarQube finding when there is none", () => {
@@ -996,6 +1006,115 @@ describe("writeMorningReport", () => {
       event({ itemId: "item-1", attempt: 1, step: "test", kind: "step.finished", data: { ok: true } })
     ]);
     expect(writeMorningReport(dir)).not.toContain("## Bugs proven");
+  });
+
+  it("writes the Bug reports sorted section with counts, sorted rows, escaped titles and picked reports", () => {
+    const dir = join(tempDir(), "run-1");
+    const hostileTitle = "# Heading <script>alert(1)</script> [link](https://example.com) | pipe";
+    const reports = [
+      { number: 10, title: "not a bug" },
+      { number: 11, title: "ready other" },
+      { number: 12, title: "ready wrong" },
+      { number: 13, title: hostileTitle }
+    ];
+    writeLedger(dir, [
+      event({ agent: "dispatcher", kind: "crew.started" }),
+      event({
+        agent: "triage",
+        kind: "triage.started",
+        data: { repo: "josdejong/mathjs", label: "bug", max: 60, total: 4, reports, picked: [12] }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [10, 11, 12, 13],
+          reports,
+          answers: [
+            { number: 10, kind: "not-a-bug", severity: "other", why: "Expected." },
+            { number: 11, kind: "ready", file: "src/a.js", severity: "other", why: "Ready other." },
+            { number: 12, kind: "ready", file: "src/b.js", severity: "wrong result", why: "Ready wrong." },
+            { number: 13, kind: "needs-info", severity: "other", why: "No steps." }
+          ],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1,
+          usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+        }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 4, stopped: false }
+      }),
+      event({ itemId: "reported-bug-12", agent: "gatekeeper", kind: "item.merged", data: {} }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+    expect(markdown).toContain("## Bug reports sorted");
+    expect(markdown).toContain("ready: 2, duplicate: 0, needs-info: 1, not-a-bug: 1, not sorted: 0");
+    expect(markdown).toContain("| Number | Title | Kind | Likely file | Why |");
+    const rows = markdown.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(rows.map((line) => line.split("|")[1]?.trim())).toEqual(["12", "11", "13", "10"]);
+    expect(markdown).toContain("picked by a person");
+    expect(markdown).toContain("result: merged");
+    expect(markdown).not.toContain("<script>");
+    expect(markdown).not.toContain("[link](");
+    expect(markdown).toContain("&lt;script&gt;");
+    expect(markdown).toContain("\\[link\\]");
+    expect(markdown).toContain("\\|");
+    expect(markdown).not.toContain("#12");
+    expect(markdown).not.toContain("github.com/josdejong/mathjs/issues");
+    expect(markdown).toContain("- Input tokens: 100");
+  });
+
+  it("includes the Bug reports sorted section in a shift report", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-1");
+    const runDir = join(root, "run-1");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-12-22T03:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-1",
+        data: { targets: [{ repo: "mathjs", runId: "run-1", runDir }] }
+      })}\n`
+    );
+    writeLedger(runDir, [
+      event({ agent: "dispatcher", kind: "crew.started", data: { repo: "mathjs" } }),
+      event({
+        agent: "triage",
+        kind: "triage.started",
+        data: { repo: "josdejong/mathjs", reports: [{ number: 1, title: "one" }], picked: [] }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [1],
+          reports: [{ number: 1, title: "one" }],
+          answers: [{ number: 1, kind: "ready", file: "src/a.js", severity: "wrong result", why: "Wrong." }],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1
+        }
+      }),
+      event({
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 1, stopped: false }
+      }),
+      event({ agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+    expect(markdown).toContain("## Bug reports sorted");
+    expect(markdown).toContain("| 1 | one | ready | src/a.js | Wrong. |");
   });
 
   it("reports a SIGKILLed crew process and its automatic restart", () => {
