@@ -4,16 +4,23 @@ import { runTracked } from "./children.ts";
 import { createClaudeCodeProvider, resolveClaudeBinary } from "./claude-code.ts";
 import { readSecret } from "./config.ts";
 import { isCreditRefusalError } from "./credits.ts";
+import { KNOWN_TOKEN_PATTERNS } from "./lessons.ts";
 import { childEnv } from "./worktree.ts";
+import type { UsageMeta } from "./investigator.ts";
 import type {
+  AgentCallContext,
+  AgentName,
   AgentProviderSelection,
   CoderProviderConfig,
   Config,
   FallbackAvailability,
   FallbackConfig,
   FallbackPort,
+  LedgerEvent,
   ModelProbeResult,
-  ModelRole
+  ModelRole,
+  StepName,
+  TokenUsage
 } from "./types.ts";
 
 const MINUTE_MS = 60_000;
@@ -568,4 +575,281 @@ export function createFallbackPort(config: Config): FallbackPort {
       );
     }
   };
+}
+
+const DEFAULT_AGENT_RETRY_WAIT_MS = 2_000;
+const MAX_AGENT_RETRY_WAIT_MS = 30_000;
+const AGENT_RETRY_WAIT_CHUNK_MS = 100;
+const AGENT_RETRY_REASON_CHARS = 200;
+const PASSING_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const PASSING_FAILURE_PATTERNS: readonly RegExp[] = [
+  /model stream stalled/i,
+  /stalled/i,
+  /first[- ]byte/i,
+  /firstByteTimeoutMs/i,
+  /idle timeout/i,
+  /connection reset/i,
+  /ECONNRESET/i,
+  /socket hang up/i,
+  /HTTP\s+(?:429|500|502|503|504)\b/i,
+  /\b(?:status|code)\s*[:=]?\s*(?:429|500|502|503|504)\b/i,
+  /provider request failed[^\n]*\b(?:429|500|502|503|504)\b/i,
+  /model provider[^\n]*failed:\s*(?:429|500|502|503|504)\b/i,
+  /service unavailable/i,
+  /bad gateway/i,
+  /gateway timeout/i,
+  /too many requests/i,
+  /rate limit/i
+];
+
+function errorStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const record = error as { status?: unknown; statusCode?: unknown; cause?: unknown };
+  if (typeof record.status === "number") return record.status;
+  if (typeof record.statusCode === "number") return record.statusCode;
+  if (record.cause !== undefined) return errorStatus(record.cause);
+  return undefined;
+}
+
+/** True when an agent call failed in a way that is worth one more try. */
+export function isPassingFailure(error: unknown, selection: AgentProviderSelection): boolean {
+  const message = errorMessage(error);
+  if (isCreditRefusalError(error)) return false;
+  if (selection.backup === true && isBackupLimitText(message)) return false;
+  const status = errorStatus(error);
+  if (status !== undefined && PASSING_HTTP_STATUSES.has(status)) return true;
+  return PASSING_FAILURE_PATTERNS.some((pattern) => pattern.test(message));
+}
+
+function parseAgentRetryAfterSlice(slice: string): number | null {
+  let index = 0;
+  while (index < slice.length && /[\s:=]/.test(slice[index] ?? "")) index += 1;
+  const match = /^(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)?\b/i.exec(
+    slice.slice(index)
+  );
+  if (match?.[1] === undefined) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  const unit = (match[2] ?? "s").toLowerCase();
+  if (unit.startsWith("h")) return amount * 3_600_000;
+  if (unit.startsWith("m")) return amount * 60_000;
+  return amount * 1000;
+}
+
+function parseRetryAfterMs(text: string): number | null {
+  const lower = text.toLowerCase();
+  for (const keyword of ["retry-after", "retry after"]) {
+    let index = lower.indexOf(keyword);
+    while (index !== -1) {
+      const slice = text.slice(index + keyword.length, index + keyword.length + 64);
+      const value = parseAgentRetryAfterSlice(slice);
+      if (value !== null) return value;
+      index = lower.indexOf(keyword, index + keyword.length);
+    }
+  }
+  return null;
+}
+
+/** How long to wait before repeating a passing agent failure. */
+export function retryWaitMs(message: string): number {
+  const parsed = parseRetryAfterMs(message);
+  if (parsed === null) return DEFAULT_AGENT_RETRY_WAIT_MS;
+  return Math.min(Math.max(0, parsed), MAX_AGENT_RETRY_WAIT_MS);
+}
+
+function shortAgentReason(text: string, redact?: (text: string) => string): string {
+  let value = redact === undefined ? text : redact(text);
+  for (const pattern of KNOWN_TOKEN_PATTERNS) value = value.replace(pattern, "[redacted]");
+  const clean = value.replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
+  if (clean.length <= AGENT_RETRY_REASON_CHARS) return clean;
+  return `${clean.slice(0, AGENT_RETRY_REASON_CHARS - 3).trimEnd()}...`;
+}
+
+/** Usage metadata for one provider selection. */
+export function usageMetaFor(selection: AgentProviderSelection, includeProvider: boolean): UsageMeta {
+  return {
+    provider: selection.provider,
+    model: selection.model,
+    includeProvider,
+    ...(selection.backup === true ? { backup: selection.name } : {}),
+    ...(selection.kind === "claude-code" ? { planUsage: true } : {}),
+    ...(selection.pricing !== undefined ? { pricing: selection.pricing } : {})
+  };
+}
+
+/** Add two token usage records, keeping the provider details of the first. */
+export function addTokenUsage(
+  total: TokenUsage | undefined,
+  usage: TokenUsage | undefined
+): TokenUsage | undefined {
+  if (usage === undefined) return total;
+  if (total === undefined) return { ...usage };
+  const result: TokenUsage = {
+    inputTokens: total.inputTokens + usage.inputTokens,
+    cachedInputTokens: total.cachedInputTokens + usage.cachedInputTokens,
+    outputTokens: total.outputTokens + usage.outputTokens
+  };
+  const provider = total.provider ?? usage.provider;
+  if (provider !== undefined) result.provider = provider;
+  const model = total.model ?? usage.model;
+  if (model !== undefined) result.model = model;
+  const backup = total.backup ?? usage.backup;
+  if (backup !== undefined) result.backup = backup;
+  if (total.planUsage === true || usage.planUsage === true) result.planUsage = true;
+  if (total.costInr !== undefined || usage.costInr !== undefined) {
+    result.costInr = (total.costInr ?? 0) + (usage.costInr ?? 0);
+  }
+  return result;
+}
+
+export interface AgentRetryAttempt {
+  selection: AgentProviderSelection;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface AgentRetryOptions<T> {
+  agent: string;
+  crewAgent: AgentName;
+  config: Config;
+  provider: AgentProviderSelection;
+  context?: AgentCallContext;
+  totalTimeoutMs: number;
+  perTryTimeoutMs: number;
+  run: (attempt: AgentRetryAttempt) => Promise<T>;
+  redact?: (text: string) => string;
+}
+
+export type AgentRetryResult<T> =
+  | { ok: true; value: T; selection: AgentProviderSelection }
+  | { ok: false; error: unknown; selection: AgentProviderSelection; stopped: boolean };
+
+function defaultAgentSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isStopped(
+  signal: AbortSignal | undefined,
+  shouldStop: (() => boolean) | undefined
+): boolean {
+  if (signal?.aborted === true) return true;
+  return shouldStop?.() === true;
+}
+
+async function waitForRetry(
+  ms: number,
+  signal: AbortSignal | undefined,
+  shouldStop: (() => boolean) | undefined,
+  sleep: (ms: number) => Promise<void>
+): Promise<boolean> {
+  let remaining = ms;
+  while (remaining > 0) {
+    if (isStopped(signal, shouldStop)) return false;
+    const chunk = Math.min(AGENT_RETRY_WAIT_CHUNK_MS, remaining);
+    await sleep(chunk);
+    remaining -= chunk;
+  }
+  return !isStopped(signal, shouldStop);
+}
+
+async function findAvailableBackup(
+  config: Config,
+  fallbackPort: FallbackPort,
+  current: AgentProviderSelection
+): Promise<AgentProviderSelection | null> {
+  const entries = (config.fallback ?? []).filter((entry) => backupServesRole(entry, "agents"));
+  for (const entry of entries) {
+    if (entry.name === current.name) continue;
+    let availability;
+    try {
+      availability = await fallbackPort.available(entry);
+    } catch {
+      availability = { available: false };
+    }
+    if (!availability.available) continue;
+    const selection = backupAgentsProvider(entry);
+    if (selection !== null) return selection;
+  }
+  return null;
+}
+
+function logAgentRetry<T>(
+  options: AgentRetryOptions<T>,
+  context: AgentCallContext,
+  now: () => Date,
+  providerName: string,
+  reason: string
+): void {
+  const ledger = context.ledger;
+  if (ledger === undefined) return;
+  const data: Record<string, unknown> = {
+    agent: options.agent,
+    provider: providerName,
+    reason: shortAgentReason(reason, options.redact)
+  };
+  const event: LedgerEvent = {
+    ts: now().toISOString(),
+    runId: context.runId ?? "",
+    agent: options.crewAgent,
+    kind: "agent.retried",
+    data
+  };
+  if (context.itemId !== undefined) event.itemId = context.itemId;
+  if (context.attempt !== undefined) event.attempt = context.attempt;
+  if (context.step !== undefined) event.step = context.step;
+  ledger.append(event);
+}
+
+/** Run one Omega agent call, repeating a passing failure once and then trying a backup for that call only. */
+export async function runAgentWithRetry<T>(
+  options: AgentRetryOptions<T>
+): Promise<AgentRetryResult<T>> {
+  const context = options.context ?? {};
+  const now = context.now ?? (() => new Date());
+  const sleep = context.sleep ?? defaultAgentSleep;
+  const signal = context.signal;
+  const shouldStop = context.shouldStop;
+  const deadline = now().getTime() + options.totalTimeoutMs;
+  const fallbackPort = context.fallback ?? createFallbackPort(options.config);
+  const attempt = async (selection: AgentProviderSelection): Promise<AgentRetryResult<T>> => {
+    const remaining = deadline - now().getTime();
+    if (remaining <= 0) {
+      return { ok: false, error: new Error("agent time limit reached"), selection, stopped: false };
+    }
+    const timeoutMs = Math.min(options.perTryTimeoutMs, remaining);
+    try {
+      const value = await options.run({
+        selection,
+        timeoutMs,
+        ...(signal !== undefined ? { signal } : {})
+      });
+      return { ok: true, value, selection };
+    } catch (error) {
+      return { ok: false, error, selection, stopped: false };
+    }
+  };
+  const first = await attempt(options.provider);
+  if (first.ok) return first;
+  if (!isPassingFailure(first.error, first.selection)) return first;
+  if (isStopped(signal, shouldStop)) return { ...first, stopped: true };
+  const waited = await waitForRetry(
+    retryWaitMs(errorMessage(first.error)),
+    signal,
+    shouldStop,
+    sleep
+  );
+  if (!waited) return { ...first, stopped: true };
+  if (deadline - now().getTime() <= 0) return first;
+  logAgentRetry(options, context, now, first.selection.name, errorMessage(first.error));
+  const second = await attempt(first.selection);
+  if (second.ok) return second;
+  if (!isPassingFailure(second.error, second.selection)) return second;
+  if (isStopped(signal, shouldStop)) return { ...second, stopped: true };
+  if (deadline - now().getTime() <= 0) return second;
+  const backup = await findAvailableBackup(options.config, fallbackPort, first.selection);
+  if (backup === null) return second;
+  if (isStopped(signal, shouldStop)) return { ...second, stopped: true };
+  if (deadline - now().getTime() <= 0) return second;
+  logAgentRetry(options, context, now, backup.name, errorMessage(second.error));
+  return attempt(backup);
 }

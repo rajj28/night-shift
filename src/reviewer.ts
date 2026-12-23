@@ -10,7 +10,15 @@ import type { ModelProvider } from "@future-agi/omega-core";
 import { createClaudeCodeProvider } from "./claude-code.ts";
 import { readSecret } from "./config.ts";
 import { isCreditRefusalError } from "./credits.ts";
-import { isBackupLimitText, mainAgentsProvider, parseRetryAt } from "./fallback.ts";
+import {
+  addTokenUsage,
+  isBackupLimitText,
+  mainAgentsProvider,
+  parseRetryAt,
+  runAgentWithRetry,
+  usageMetaFor,
+  type AgentRetryAttempt
+} from "./fallback.ts";
 import {
   MAX_TOOL_CALLS,
   REPORTED_BUG_MAX_TOOL_CALLS,
@@ -26,11 +34,12 @@ import {
   readStringArray,
   redactExact,
   wrapProvider,
-  type CallState,
-  type UsageMeta
+  type CallState
 } from "./investigator.ts";
 import { REPORTED_BUG_RULE } from "./queue.ts";
 import type {
+  AgentCallContext,
+  AgentProviderSelection,
   Config,
   ReviewRequest,
   ReviewResult,
@@ -45,7 +54,9 @@ const MAX_REVIEW_REASON_CHARS = 300;
 
 export interface ReviewerOptions {
   provider?: ModelProvider;
+  providerFor?: (selection: AgentProviderSelection) => ModelProvider | undefined;
   apiKey?: string;
+  context?: AgentCallContext;
 }
 
 function reviewerInstructions(toolCallLimit: number): string {
@@ -188,6 +199,69 @@ function failedReview(
   };
 }
 
+const REVIEWER_TOTAL_TIMEOUT_MS = 5 * 60_000;
+
+interface ReviewAttemptOutcome {
+  parsed: ParsedReview;
+}
+
+function buildReviewProvider(
+  config: Config,
+  selection: AgentProviderSelection,
+  options: ReviewerOptions,
+  timeoutMs: number
+): { provider: ModelProvider; key?: string } {
+  const invConfig = config.investigator;
+  const profile = config.tirion.profiles[config.tirion.modelProfile];
+  if (invConfig === undefined || profile === undefined) {
+    throw new Error("reviewer is not configured");
+  }
+  if (options.providerFor !== undefined) {
+    const provider = options.providerFor(selection);
+    if (provider !== undefined) {
+      return { provider, ...(options.apiKey !== undefined ? { key: options.apiKey } : {}) };
+    }
+  }
+  if (options.provider !== undefined) {
+    return {
+      provider: options.provider,
+      ...(options.apiKey !== undefined ? { key: options.apiKey } : {})
+    };
+  }
+  if (selection.kind === "claude-code") {
+    return { provider: createClaudeCodeProvider({ model: selection.model, timeoutMs }) };
+  }
+  if (selection.kind === "chat") {
+    const keyEnv = selection.keyEnv;
+    if (keyEnv === undefined) throw new Error("backup key variable is not configured");
+    const envKey = process.env[keyEnv];
+    if (envKey === undefined || envKey.trim() === "") throw new Error(`${keyEnv} is not set`);
+    return {
+      provider: chatCompletionsModel({
+        id: selection.provider,
+        baseUrl: selection.baseUrl ?? invConfig.baseUrl,
+        model: selection.model,
+        apiKey: envKey,
+        timeoutMs,
+        retry: false
+      }),
+      key: envKey
+    };
+  }
+  const key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
+  return {
+    provider: chatCompletionsModel({
+      id: profile.provider,
+      baseUrl: invConfig.baseUrl,
+      model: profile.model,
+      apiKey: key,
+      timeoutMs,
+      retry: false
+    }),
+    key
+  };
+}
+
 async function review(
   config: Config,
   request: ReviewRequest,
@@ -218,124 +292,124 @@ async function review(
   const maxToolCalls = isReportedBug ? REPORTED_BUG_MAX_TOOL_CALLS : MAX_TOOL_CALLS;
   const maxModelCalls = isReportedBug ? invConfig.maxModelCalls * 2 : invConfig.maxModelCalls;
   const timeoutMs = isReportedBug ? invConfig.timeoutMs * 2 : invConfig.timeoutMs;
-  const state: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
   const selection = request.provider ?? mainAgentsProvider(config);
   const includeProvider = config.fallback !== undefined || request.provider !== undefined;
-  const meta: UsageMeta = {
-    provider: selection.provider,
-    model: selection.model,
-    includeProvider,
-    ...(selection.backup === true ? { backup: selection.name } : {}),
-    ...(selection.kind === "claude-code" ? { planUsage: true } : {}),
-    ...(selection.pricing !== undefined ? { pricing: selection.pricing } : {})
+  const context: AgentCallContext = {
+    ...(options.context ?? {}),
+    ...(request.context ?? {})
   };
-  let key: string | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const controller = new AbortController();
-  try {
-    let baseProvider: ModelProvider;
-    if (options.provider !== undefined) {
-      key = options.apiKey;
-      baseProvider = options.provider;
-    } else if (selection.kind === "claude-code") {
-      baseProvider = createClaudeCodeProvider({
-        model: selection.model,
-        timeoutMs
-      });
-    } else if (selection.kind === "chat") {
-      const keyEnv = selection.keyEnv;
-      if (keyEnv === undefined) {
-        return failedReview(started, "backup key variable is not configured", key, state, undefined);
-      }
-      const envKey = process.env[keyEnv];
-      if (envKey === undefined || envKey.trim() === "") {
-        return failedReview(started, `${keyEnv} is not set`, key, state, undefined);
-      }
-      key = envKey;
-      baseProvider = chatCompletionsModel({
-        id: selection.provider,
-        baseUrl: selection.baseUrl ?? invConfig.baseUrl,
-        model: selection.model,
-        apiKey: key,
-        timeoutMs,
-        retry: false
-      });
-    } else {
-      key = options.apiKey ?? readSecret("SARVAM_KEY_FILE");
-      baseProvider = chatCompletionsModel({
-        id: profile.provider,
-        baseUrl: invConfig.baseUrl,
-        model: profile.model,
-        apiKey: key,
-        timeoutMs,
-        retry: false
-      });
-    }
-    const rootReal = await fs.realpath(request.workspace.path);
-    const provider = wrapProvider(baseProvider, maxModelCalls, state);
-    const tools = new ToolRegistry();
-    for (const definition of createReadOnlyTools(rootReal, controller.signal, key, state)) {
-      tools.register(definition);
-    }
-    const providers = new ProviderRegistry();
-    providers.register(provider);
-    const spec = agent({
-      id: "reviewer",
-      name: "Reviewer",
-      model: provider.id,
-      tools: ["read_file", "search_text", "list_related_tests"],
-      instructions: reviewerInstructions(maxToolCalls)
-    });
-    const runtime = new OmegaRuntime({
-      tools,
-      providers,
-      maxTurns: Math.max(1, maxModelCalls - 1),
-      maxModelCalls,
-      modelRetry: false,
-      journal: false,
-      autoTracing: false,
-      streaming: "off"
-    });
-    const input = buildReviewInput(request, key);
-    const runPromise = runtime.run(spec.spec, { input, signal: controller.signal });
-    runPromise.catch(() => undefined);
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort(new Error("reviewer timed out"));
-        reject(new Error(`reviewer timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
-    });
-    const out = await Promise.race([runPromise, timeoutPromise]);
-    const parsed = parseReview(contentToString(out.content), key);
-    const usage = finalUsage(state.usage, undefined, meta);
-    if (!parsed.ok) {
-      const limit = selection.backup === true && isBackupLimitText(parsed.reason);
-      return failedReview(started, parsed.reason, key, state, usage, {
-        ...(limit ? { backupLimit: true, retryAt: parseRetryAt(parsed.reason, new Date()) } : {})
-      });
-    }
-    return {
-      ok: true,
-      verdict: parsed.verdict,
-      reason: parsed.reason,
-      findings: parsed.findings,
-      modelCalls: state.calls,
-      toolCalls: state.toolCalls,
-      durationMs: Date.now() - started,
-      ...(usage !== undefined ? { usage } : {})
+  const now = context.now ?? (() => new Date());
+  const deadline = now().getTime() + Math.max(timeoutMs, REVIEWER_TOTAL_TIMEOUT_MS);
+  const totalState: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
+  let totalUsage: TokenUsage | undefined;
+  let lastKey: string | undefined;
+  const runOnce = async (attempt: AgentRetryAttempt): Promise<ReviewAttemptOutcome> => {
+    const tryState: CallState = { calls: 0, toolCalls: 0, maxToolCalls };
+    const tryMeta = usageMetaFor(attempt.selection, includeProvider);
+    let recorded = false;
+    const record = (): void => {
+      if (recorded) return;
+      recorded = true;
+      totalState.calls += tryState.calls;
+      totalState.toolCalls += tryState.toolCalls;
+      totalUsage = addTokenUsage(totalUsage, finalUsage(tryState.usage, undefined, tryMeta));
     };
-  } catch (error) {
-    const message = errorMessage(error);
-    const usage = finalUsage(state.usage, undefined, meta);
-    const limit = selection.backup === true && isBackupLimitText(message);
-    return failedReview(started, message, key, state, usage, {
-      ...(isCreditRefusalError(error) ? { creditProblem: true } : {}),
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort(new Error("reviewer aborted"));
+    if (attempt.signal !== undefined) {
+      if (attempt.signal.aborted) onAbort();
+      else attempt.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const providerTimeoutMs = Math.min(timeoutMs, attempt.timeoutMs);
+      const built = buildReviewProvider(config, attempt.selection, options, providerTimeoutMs);
+      lastKey = built.key;
+      const rootReal = await fs.realpath(request.workspace.path);
+      const provider = wrapProvider(built.provider, maxModelCalls, tryState);
+      const tools = new ToolRegistry();
+      for (const definition of createReadOnlyTools(rootReal, controller.signal, built.key, tryState)) {
+        tools.register(definition);
+      }
+      const providers = new ProviderRegistry();
+      providers.register(provider);
+      const spec = agent({
+        id: "reviewer",
+        name: "Reviewer",
+        model: provider.id,
+        tools: ["read_file", "search_text", "list_related_tests"],
+        instructions: reviewerInstructions(maxToolCalls)
+      });
+      const runtime = new OmegaRuntime({
+        tools,
+        providers,
+        maxTurns: Math.max(1, maxModelCalls - 1),
+        maxModelCalls,
+        modelRetry: false,
+        journal: false,
+        autoTracing: false,
+        streaming: "off"
+      });
+      const input = buildReviewInput(request, built.key);
+      const runPromise = runtime.run(spec.spec, { input, signal: controller.signal });
+      runPromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort(new Error("reviewer timed out"));
+          reject(new Error(`reviewer timed out after ${attempt.timeoutMs} ms`));
+        }, attempt.timeoutMs);
+      });
+      const out = await Promise.race([runPromise, timeoutPromise]);
+      const parsed = parseReview(contentToString(out.content), built.key);
+      record();
+      return { parsed };
+    } catch (error) {
+      record();
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (attempt.signal !== undefined) attempt.signal.removeEventListener("abort", onAbort);
+      controller.abort();
+    }
+  };
+  const outcome = await runAgentWithRetry<ReviewAttemptOutcome>({
+    agent: "reviewer",
+    crewAgent: "reviewer",
+    config,
+    provider: selection,
+    context,
+    totalTimeoutMs: Math.max(0, deadline - now().getTime()),
+    perTryTimeoutMs: timeoutMs,
+    run: runOnce,
+    redact: (text) => redactExact(text, lastKey)
+  });
+  const usage = totalUsage;
+  if (!outcome.ok) {
+    const message = errorMessage(outcome.error);
+    const isBackup = outcome.selection.backup === true;
+    const limit = isBackup && isBackupLimitText(message);
+    return failedReview(started, message, lastKey, totalState, usage, {
+      ...(isCreditRefusalError(outcome.error) ? { creditProblem: true } : {}),
       ...(limit ? { backupLimit: true, retryAt: parseRetryAt(message, new Date()) } : {})
     });
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    controller.abort();
   }
+  const parsed = outcome.value.parsed;
+  if (!parsed.ok) {
+    const limit = outcome.selection.backup === true && isBackupLimitText(parsed.reason);
+    return failedReview(started, parsed.reason, lastKey, totalState, usage, {
+      ...(limit ? { backupLimit: true, retryAt: parseRetryAt(parsed.reason, new Date()) } : {})
+    });
+  }
+  return {
+    ok: true,
+    verdict: parsed.verdict,
+    reason: parsed.reason,
+    findings: parsed.findings,
+    modelCalls: totalState.calls,
+    toolCalls: totalState.toolCalls,
+    durationMs: Date.now() - started,
+    ...(usage !== undefined ? { usage } : {})
+  };
 }
 
 /** Create the read-only Reviewer port backed by Omega and the configured model. */

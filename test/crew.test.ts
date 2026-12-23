@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { functionModel } from "@future-agi/omega-core/testing";
 import { createCrew, createCrewTeam, CREW_AGENT_IDS } from "../src/crew.ts";
+import { createOmegaReviewer } from "../src/reviewer.ts";
 import { itemBranch, nightTag } from "../src/night-tag.ts";
 import { RefusedError } from "../src/worktree.ts";
 import { createLessons } from "../src/lessons.ts";
@@ -4444,6 +4446,112 @@ describe("reviewer", () => {
     const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
     expect(report).toContain("claude-code / claude-haiku-5-5 (backup claude-code)");
     expect(report).toContain("plan usage (unknown)");
+  });
+
+  it("repeats a stalled review on the backup for one call without switching the night", async () => {
+    const h = setupReviewHarness();
+    h.config.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 6, timeoutMs: 60000 };
+    h.config.fallback = [
+      { name: "claude-code", agents: { kind: "claude-code", model: "claude-haiku-5-5" } }
+    ];
+    h.deps.fallback = new FakeFallback();
+    const mainModel = functionModel({
+      respond: () => {
+        throw new Error("Model stream stalled: firstByteTimeoutMs");
+      }
+    });
+    const backupModel = functionModel({
+      respond: () => ({
+        content: JSON.stringify({ verdict: "approve", reason: "The fix is complete.", findings: [] }),
+        usage: { inputTokens: 10, cacheReadInputTokens: 0, outputTokens: 5, totalTokens: 15 }
+      })
+    });
+    h.deps.reviewer = createOmegaReviewer(h.config, {
+      providerFor: (selection) => (selection.name === "main" ? mainModel : backupModel)
+    });
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(mainModel.calls).toBe(2);
+    expect(backupModel.calls).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "model.switch")).toBe(false);
+    const retried = h.ledger.read().filter((event) => event.kind === "agent.retried");
+    expect(retried.map((event) => event.data?.provider)).toEqual(["main", "claude-code"]);
+    const reviewFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "review");
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "approve",
+      reviewer: { mode: "agent", modelCalls: 3 }
+    });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("- Agent calls repeated: 2");
+    expect(report).toContain("- Fixes merged without a review: 0");
+  });
+
+  it("stops the review wait at once when STOP appears", async () => {
+    const h = setupReviewHarness();
+    h.config.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 6, timeoutMs: 60000 };
+    const mainModel = functionModel({
+      respond: () => {
+        throw new Error("Model stream stalled: firstByteTimeoutMs");
+      }
+    });
+    h.deps.reviewer = createOmegaReviewer(h.config, { provider: mainModel });
+    let stopWritten = false;
+    const sleep = async (ms: number): Promise<void> => {
+      await h.sleep(ms);
+      if (!stopWritten) {
+        stopWritten = true;
+        mkdirSync(join(h.root, "state"), { recursive: true });
+        writeFileSync(join(h.root, "state", "STOP"), "stop\n");
+      }
+    };
+
+    const result = await createCrew(h.deps, { ...crewOptions(h, 1), sleep }).run(h.runId);
+
+    expect(result.stopped).toBe(true);
+    expect(result.merged).toEqual([]);
+    expect(mainModel.calls).toBe(1);
+    expect(h.ledger.read().some((event) => event.kind === "agent.retried")).toBe(false);
+    const reviewFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "review");
+    expect(reviewFinished?.data).toMatchObject({ ok: true, verdict: "unavailable" });
+  });
+
+  it("records review not available after the retry fails and counts the unreviewed fix", async () => {
+    const h = setupReviewHarness();
+    h.config.investigator = { baseUrl: "https://api.example.com", maxModelCalls: 6, timeoutMs: 60000 };
+    const mainModel = functionModel({
+      respond: () => {
+        throw new Error("Model stream stalled: firstByteTimeoutMs");
+      }
+    });
+    h.deps.reviewer = createOmegaReviewer(h.config, { provider: mainModel });
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.merged).toEqual([itemId]);
+    expect(mainModel.calls).toBe(2);
+    const reviewFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "review");
+    expect(reviewFinished?.data).toMatchObject({
+      ok: true,
+      verdict: "unavailable",
+      reviewer: { mode: "unavailable", modelCalls: 2 }
+    });
+    const retried = h.ledger.read().filter((event) => event.kind === "agent.retried");
+    expect(retried).toHaveLength(1);
+    expect(retried[0]?.data).toMatchObject({ agent: "reviewer", provider: "main" });
+    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
+    expect(report).toContain("- Agent calls repeated: 1");
+    expect(report).toContain("- Fixes merged without a review: 1");
   });
 
   it("gives a backup Coder the same allowed files, brief and Reviewer feedback", async () => {

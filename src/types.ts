@@ -43,6 +43,7 @@ export type LedgerKind =
   | "scan.finished"
   | "agent.started"
   | "agent.finished"
+  | "agent.retried"
   | "model.switch"
   | "model.skip"
   | "model.probe"
@@ -237,6 +238,7 @@ export interface TriageBatchRequest {
   root: string;
   provider?: AgentProviderSelection;
   signal?: AbortSignal;
+  context?: AgentCallContext;
 }
 
 export interface TriageBatchResult {
@@ -602,12 +604,15 @@ export interface InvestigatorAgentLog {
   ok: boolean;
   answer?: string;
   reason?: string;
+  modelCalls?: number;
+  toolCalls?: number;
 }
 
 export interface InvestigatorRequest {
   item: Item;
   workspace: Workspace;
   provider?: AgentProviderSelection;
+  context?: AgentCallContext;
 }
 
 export interface InvestigatorResult {
@@ -642,6 +647,7 @@ export interface ReviewRequest {
   proofTest: string;
   report?: ReportConfig;
   provider?: AgentProviderSelection;
+  context?: AgentCallContext;
 }
 
 export interface ReviewResult {
@@ -708,6 +714,20 @@ export interface Ledger {
   read(): LedgerEvent[];
   /** True when step.finished exists for the item, attempt and step. */
   hasFinished(itemId: string, attempt: number, step: StepName): boolean;
+}
+
+/** Per-call context shared by the Omega agent retry helper. */
+export interface AgentCallContext {
+  ledger?: Ledger;
+  fallback?: FallbackPort;
+  runId?: string;
+  itemId?: string;
+  attempt?: number;
+  step?: StepName;
+  signal?: AbortSignal;
+  shouldStop?: () => boolean;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
 }
 
 export interface Queue {

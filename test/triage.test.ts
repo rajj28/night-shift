@@ -281,6 +281,31 @@ describe("createOmegaTriage", () => {
     expect(requestText).toContain(hostile);
     expect(requestText).not.toContain("x".repeat(3001));
   });
+
+  it("repeats a stalled triage call once with the same provider", async () => {
+    const root = setupWorktree();
+    let calls = 0;
+    const model = functionModel({
+      respond: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("Model stream stalled: firstByteTimeoutMs");
+        return JSON.stringify({
+          answers: [
+            { number: 1, kind: "ready", file: "src/foo.js", severity: "wrong result", why: "Wrong." }
+          ]
+        });
+      }
+    });
+    const result = await createOmegaTriage(makeConfig(root), {
+      provider: model,
+      context: { sleep: async () => {} }
+    }).triageBatch({ reports: reports(1), root });
+
+    expect(result.ok).toBe(true);
+    expect(result.answers).toHaveLength(1);
+    expect(result.modelCalls).toBe(2);
+    expect(model.calls).toBe(2);
+  });
 });
 
 describe("runTriage", () => {

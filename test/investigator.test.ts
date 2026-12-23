@@ -793,6 +793,27 @@ describe("briefSection and validateBrief", () => {
     delete missing.cause;
     expect(validateBrief(missing)).toBeUndefined();
   });
+
+  it("repeats a stalled agent call once with the same provider", async () => {
+    const root = setupSource();
+    let calls = 0;
+    const model = functionModel({
+      respond: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("Model stream stalled: firstByteTimeoutMs");
+        return JSON.stringify(BRIEF);
+      }
+    });
+    const result = await createOmegaInvestigator(makeConfig(root), {
+      provider: model,
+      context: { sleep: async () => {} }
+    }).investigate({ item: makeItem(), workspace: makeWorkspace(root) });
+
+    expect(result.ok).toBe(true);
+    expect(result.brief).toEqual(BRIEF);
+    expect(result.modelCalls).toBe(2);
+    expect(model.calls).toBe(2);
+  });
 });
 
 describe("code fence parsing", () => {
