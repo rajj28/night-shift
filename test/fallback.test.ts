@@ -65,4 +65,83 @@ describe("fallback helpers", () => {
     expect(isBackupLimitText("daily limit reached")).toBe(true);
     expect(isBackupLimitText("HTTP 401 Unauthorized")).toBe(false);
   });
+
+  it("recognises Claude Code plan-limit messages with straight or curly apostrophes and inside JSON", () => {
+    const messages = [
+      "You've hit your limit · resets 3pm (Asia/Kolkata)",
+      "You’ve hit your session limit · resets 7:30am (Asia/Kolkata)",
+      "You've hit your weekly limit · resets Dec 26, 9am (Asia/Kolkata)",
+      "Claude AI usage limit reached|1787000000"
+    ];
+    for (const message of messages) {
+      expect(isBackupLimitText(message)).toBe(true);
+      expect(isBackupLimitText(JSON.stringify({ error: message }))).toBe(true);
+    }
+    expect(
+      isBackupLimitText('{"error":"You\\u2019ve hit your limit \\u00b7 resets 3pm (Asia/Kolkata)"}')
+    ).toBe(true);
+  });
+
+  it("reads the reset time from Claude Code plan-limit messages", () => {
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    expect(parseRetryAt("You've hit your limit · resets 3pm (Asia/Kolkata)", now)).toBe(
+      "2026-01-01T09:30:00.000Z"
+    );
+    expect(parseRetryAt("You’ve hit your session limit · resets 7:30am (Asia/Kolkata)", now)).toBe(
+      "2026-01-01T02:00:00.000Z"
+    );
+    expect(
+      parseRetryAt("You've hit your weekly limit · resets Dec 26, 9am (Asia/Kolkata)", now)
+    ).toBe("2026-12-26T03:30:00.000Z");
+    expect(parseRetryAt("Claude AI usage limit reached|1787000000", now)).toBe(
+      "2026-08-17T20:53:20.000Z"
+    );
+    expect(
+      parseRetryAt(
+        JSON.stringify({ error: "You've hit your limit · resets 3pm (Asia/Kolkata)" }),
+        now
+      )
+    ).toBe("2026-01-01T09:30:00.000Z");
+  });
+
+  it("uses the next occurrence of a clock time and the machine zone when none is named", () => {
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    expect(
+      parseRetryAt("You've hit your limit · resets 3pm (Asia/Kolkata)", new Date("2026-01-01T10:00:00.000Z"))
+    ).toBe("2026-01-02T09:30:00.000Z");
+    expect(
+      parseRetryAt(
+        "You've hit your weekly limit · resets Dec 26, 9am (Asia/Kolkata)",
+        new Date("2026-12-26T04:00:00.000Z")
+      )
+    ).toBe("2027-12-26T03:30:00.000Z");
+    const local = new Date(parseRetryAt("You've hit your limit · resets 3pm", now));
+    const hour = new Intl.DateTimeFormat("en-US", { hour: "2-digit", hourCycle: "h23" }).format(local);
+    expect(hour).toBe("15");
+    expect(local.getTime()).toBeGreaterThan(now.getTime());
+    expect(local.getTime() - now.getTime()).toBeLessThanOrEqual(24 * 3_600_000);
+    expect(parseRetryAt("You've hit your limit · resets 3pm (Not/AZone)", now)).toBe(
+      "2026-01-01T00:30:00.000Z"
+    );
+  });
+
+  it("treats a backup HTTP 429 or too many requests as a limit, not a bare 429 in test text", () => {
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    expect(isBackupLimitText("HTTP 429 Too Many Requests")).toBe(true);
+    expect(isBackupLimitText("too many requests")).toBe(true);
+    expect(isBackupLimitText("provider request failed: 429")).toBe(true);
+    expect(isBackupLimitText("Model provider nvidia failed: 429")).toBe(true);
+    expect(
+      isBackupLimitText(
+        "test/unit-tests/function/combinatorics/catalan.test.js: assert.deepStrictEqual(catalan(math.bignumber(7)), math.bignumber(429))"
+      )
+    ).toBe(false);
+    expect(parseRetryAt("HTTP 429 Too Many Requests; retry-after: 120", now)).toBe(
+      "2026-01-01T00:02:00.000Z"
+    );
+    expect(parseRetryAt("HTTP 429 Too Many Requests; retry-after: 2 minutes", now)).toBe(
+      "2026-01-01T00:02:00.000Z"
+    );
+    expect(parseRetryAt("HTTP 429 Too Many Requests", now)).toBe("2026-01-01T00:30:00.000Z");
+  });
 });

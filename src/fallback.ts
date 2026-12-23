@@ -25,11 +25,41 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function normalizeLimitText(text: string): string {
+  let value = text;
+  for (let index = 0; index < 3; index += 1) {
+    const next = value
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+        String.fromCharCode(parseInt(hex, 16))
+      )
+      .replace(/\\(['’"])/g, "$1");
+    if (next === value) break;
+    value = next;
+  }
+  return value;
+}
+
+const CLAUDE_LIMIT_PATTERN =
+  /you(?:['’]ve|\s+have)\s+hit\s+your\s+(?:(?:session|weekly|daily|5-hour|five-hour)\s+)?limit/i;
+const RATE_LIMIT_PATTERN =
+  /\bHTTP\s+429\b|\btoo\s+many\s+requests\b|\bprovider request failed\b[^\n]*\b429\b|\bmodel provider\b[^\n]*\bfailed:\s*429\b/i;
+
+function isRateLimitText(text: string): boolean {
+  return RATE_LIMIT_PATTERN.test(text);
+}
+
 /** True when the text says a backup is at its plan or daily limit. */
 export function isBackupLimitText(text: string): boolean {
-  return /usage limit|plan limit|daily limit|limit reached|quota exceeded|out of credits|insufficient credits?|payment required|resets?\s+(?:at|in)|try again\s+(?:at|in)|retry[- ]after/i.test(
-    text
-  );
+  const normalized = normalizeLimitText(text);
+  if (
+    /usage limit|plan limit|daily limit|limit reached|quota exceeded|out of credits|insufficient credits?|payment required|resets?\s+(?:at|in)|try again\s+(?:at|in)|retry[- ]after/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+  if (CLAUDE_LIMIT_PATTERN.test(normalized)) return true;
+  return isRateLimitText(normalized);
 }
 
 function relativeMs(amount: number, unit: string): number {
@@ -39,17 +69,200 @@ function relativeMs(amount: number, unit: string): number {
   return amount * 1000;
 }
 
+function machineTimeZone(): string {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return zone === undefined || zone === "" ? "UTC" : zone;
+}
+
+function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ZoneParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function zoneParts(date: Date, timeZone: string): ZoneParts {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  const parts = formatter.formatToParts(date);
+  const get = (type: string): number => {
+    const part = parts.find((entry) => entry.type === type);
+    return part === undefined ? 0 : Number(part.value);
+  };
+  return {
+    year: get("year"),
+    month: get("month"),
+    day: get("day"),
+    hour: get("hour"),
+    minute: get("minute"),
+    second: get("second")
+  };
+}
+
+function zoneOffsetMs(date: Date, timeZone: string): number {
+  const parts = zoneParts(date, timeZone);
+  const asUtc = Date.UTC(
+    parts.year,
+    parts.month - 1,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second
+  );
+  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+}
+
+function zonedTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date {
+  const target = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guess = target;
+  for (let index = 0; index < 3; index += 1) {
+    const offset = zoneOffsetMs(new Date(guess), timeZone);
+    const next = target - offset;
+    if (next === guess) break;
+    guess = next;
+  }
+  return new Date(guess);
+}
+
+function nextClockTime(
+  now: Date,
+  timeZone: string,
+  hour: number,
+  minute: number,
+  month?: number,
+  day?: number
+): Date {
+  const nowParts = zoneParts(now, timeZone);
+  if (month !== undefined && day !== undefined) {
+    let year = nowParts.year;
+    let candidate = zonedTimeToUtc(year, month, day, hour, minute, timeZone);
+    if (candidate.getTime() <= now.getTime()) {
+      year += 1;
+      candidate = zonedTimeToUtc(year, month, day, hour, minute, timeZone);
+    }
+    return candidate;
+  }
+  let year = nowParts.year;
+  let currentMonth = nowParts.month;
+  let currentDay = nowParts.day;
+  let candidate = zonedTimeToUtc(year, currentMonth, currentDay, hour, minute, timeZone);
+  if (candidate.getTime() <= now.getTime()) {
+    const nextDay = new Date(Date.UTC(year, currentMonth - 1, currentDay + 1));
+    year = nextDay.getUTCFullYear();
+    currentMonth = nextDay.getUTCMonth() + 1;
+    currentDay = nextDay.getUTCDate();
+    candidate = zonedTimeToUtc(year, currentMonth, currentDay, hour, minute, timeZone);
+  }
+  return candidate;
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12
+};
+
+const CLOCK_RESET_PATTERN =
+  /resets?\s+(?:at\s+|on\s+)?(?:(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^()]+)\))?/i;
+
+function parseClockReset(text: string, now: Date): string | null {
+  const match = CLOCK_RESET_PATTERN.exec(text);
+  if (match === null) return null;
+  const monthName = match[1];
+  const dayText = match[2];
+  const hourText = match[3];
+  const minuteText = match[4];
+  const meridiem = match[5];
+  const zoneText = match[6];
+  if (hourText === undefined || meridiem === undefined) return null;
+  const hour12 = Number(hourText);
+  if (!Number.isInteger(hour12) || hour12 < 1 || hour12 > 12) return null;
+  const minute = minuteText === undefined ? 0 : Number(minuteText);
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) return null;
+  const hour = (hour12 % 12) + (meridiem.toLowerCase() === "pm" ? 12 : 0);
+  let month: number | undefined;
+  let day: number | undefined;
+  if (monthName !== undefined && dayText !== undefined) {
+    month = MONTHS[monthName.toLowerCase()];
+    day = Number(dayText);
+    if (month === undefined || !Number.isInteger(day) || day < 1 || day > 31) return null;
+  }
+  const timeZone = zoneText === undefined ? machineTimeZone() : zoneText.trim();
+  if (!isValidTimeZone(timeZone)) return null;
+  return nextClockTime(now, timeZone, hour, minute, month, day).toISOString();
+}
+
+const EPOCH_RESET_PATTERN = /(?:usage\s+)?limit\s+reached\s*\|\s*(\d{9,12})\b/i;
+
+function parseEpochReset(text: string): string | null {
+  const match = EPOCH_RESET_PATTERN.exec(text);
+  if (match?.[1] === undefined) return null;
+  const seconds = Number(match[1]);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
 /** Read the reset time from a limit message, or 30 minutes from now when it gives none. */
 export function parseRetryAt(text: string, now: Date): string {
-  const iso = /(?:resets?|reset|try again|available|retry)\s+(?:at|on|after|until)?\s*:?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(
-    text
+  const normalized = normalizeLimitText(text);
+  const iso = /(?:resets?|reset|try again|available|retry(?:[- ]after)?)\s*(?:at|on|after|until)?\s*:?\s*["']?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)["']?/i.exec(
+    normalized
   );
   if (iso?.[1] !== undefined) {
     const ms = Date.parse(iso[1]);
     if (Number.isFinite(ms)) return new Date(ms).toISOString();
   }
   const relative = /(?:resets?|reset|try again|retry|available)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i.exec(
-    text
+    normalized
   );
   if (relative?.[1] !== undefined && relative[2] !== undefined) {
     const amount = Number(relative[1]);
@@ -57,15 +270,28 @@ export function parseRetryAt(text: string, now: Date): string {
       return new Date(now.getTime() + relativeMs(amount, relative[2])).toISOString();
     }
   }
-  const retryAfter = /retry[- ]after\s*:?\s*(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i.exec(
-    text
+  const retryAfter = /retry[- ]after\s*:?\s*["']?(\d+(?:\.\d+)?)["']?\s*([A-Za-z]+)?/i.exec(
+    normalized
   );
-  if (retryAfter?.[1] !== undefined && retryAfter[2] !== undefined) {
+  if (retryAfter?.[1] !== undefined) {
     const amount = Number(retryAfter[1]);
+    const unit = retryAfter[2];
     if (Number.isFinite(amount) && amount >= 0) {
-      return new Date(now.getTime() + relativeMs(amount, retryAfter[2])).toISOString();
+      if (unit === undefined || /^(?:seconds?|secs?|s)$/i.test(unit)) {
+        return new Date(now.getTime() + amount * 1000).toISOString();
+      }
+      if (/^(?:minutes?|mins?|m)$/i.test(unit)) {
+        return new Date(now.getTime() + amount * MINUTE_MS).toISOString();
+      }
+      if (/^(?:hours?|hrs?|h)$/i.test(unit)) {
+        return new Date(now.getTime() + amount * 3_600_000).toISOString();
+      }
     }
   }
+  const epoch = parseEpochReset(normalized);
+  if (epoch !== null) return epoch;
+  const clock = parseClockReset(normalized, now);
+  if (clock !== null) return clock;
   return new Date(now.getTime() + DEFAULT_RETRY_MS).toISOString();
 }
 
@@ -159,9 +385,12 @@ function tinyRequest(model: string): ModelRequest {
   };
 }
 
-function probeFailure(error: unknown, now: Date): ModelProbeResult {
+function probeFailure(error: unknown, now: Date, backup: boolean): ModelProbeResult {
   const reason = errorMessage(error);
-  const retryAt = isCreditRefusalError(error) || isBackupLimitText(reason) ? parseRetryAt(reason, now) : new Date(now.getTime() + DEFAULT_RETRY_MS).toISOString();
+  const limit = backup
+    ? isBackupLimitText(reason)
+    : isBackupLimitText(reason) && !isRateLimitText(normalizeLimitText(reason));
+  const retryAt = isCreditRefusalError(error) || limit ? parseRetryAt(reason, now) : new Date(now.getTime() + DEFAULT_RETRY_MS).toISOString();
   return { ok: false, reason, retryAt };
 }
 
@@ -171,7 +400,8 @@ async function probeChat(
   model: string,
   apiKey: string,
   timeoutMs: number,
-  now: Date
+  now: Date,
+  backup: boolean
 ): Promise<ModelProbeResult> {
   try {
     const provider = chatCompletionsModel({ id, baseUrl, model, apiKey, timeoutMs, retry: false });
@@ -180,7 +410,7 @@ async function probeChat(
     if (content.trim() === "") return { ok: false, reason: "empty response", retryAt: new Date(now.getTime() + DEFAULT_RETRY_MS).toISOString() };
     return { ok: true };
   } catch (error) {
-    return probeFailure(error, now);
+    return probeFailure(error, now, backup);
   }
 }
 
@@ -228,7 +458,7 @@ export function createFallbackPort(config: Config): FallbackPort {
       } catch (error) {
         return { ok: false, reason: errorMessage(error), retryAt: new Date(now.getTime() + DEFAULT_RETRY_MS).toISOString() };
       }
-      return probeChat(profile.provider, baseUrl, profile.model, key, PROBE_TIMEOUT_MS, now);
+      return probeChat(profile.provider, baseUrl, profile.model, key, PROBE_TIMEOUT_MS, now, false);
     },
     async probeBackup(backup: FallbackConfig): Promise<ModelProbeResult> {
       const now = new Date();
@@ -246,7 +476,7 @@ export function createFallbackPort(config: Config): FallbackPort {
           if (content.trim() === "") return { ok: false, reason: "empty response" };
           return { ok: true };
         } catch (error) {
-          return probeFailure(error, now);
+          return probeFailure(error, now, true);
         }
       }
       const key = process.env[backup.agents.keyEnv];
@@ -259,7 +489,8 @@ export function createFallbackPort(config: Config): FallbackPort {
         backup.agents.model,
         key,
         PROBE_TIMEOUT_MS,
-        now
+        now,
+        true
       );
     }
   };
