@@ -185,6 +185,171 @@ describe("writeMorningReport", () => {
     expect(markdown).not.toContain("Work repeated");
   });
 
+  it("counts repeated agent calls and fixes merged without a review", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started" }),
+      event({
+        ts: "2026-01-01T22:01:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        ts: "2026-01-01T22:02:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "review",
+        agent: "reviewer",
+        kind: "step.finished",
+        data: { ok: true, verdict: "unavailable", reason: "review not available: stalled" }
+      }),
+      event({
+        ts: "2026-01-01T22:03:00.000Z",
+        itemId: "item-1",
+        agent: "reviewer",
+        kind: "agent.retried",
+        data: { agent: "reviewer", provider: "main", reason: "stalled" }
+      }),
+      event({
+        ts: "2026-01-01T22:04:00.000Z",
+        itemId: "item-1",
+        agent: "reviewer",
+        kind: "agent.retried",
+        data: { agent: "reviewer", provider: "claude-code", reason: "stalled" }
+      }),
+      event({
+        ts: "2026-01-01T22:05:00.000Z",
+        itemId: "item-1",
+        kind: "item.merged",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/express/pull/42" }
+      }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- Agent calls repeated: 2");
+    expect(markdown).toContain("- Fixes merged without a review: 1");
+  });
+
+  it("says zero repeated calls and zero unreviewed fixes when all were reviewed", () => {
+    const dir = join(tempDir(), "run-1");
+    writeLedger(dir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started" }),
+      event({
+        ts: "2026-01-01T22:01:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        ts: "2026-01-01T22:02:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "review",
+        agent: "reviewer",
+        kind: "step.finished",
+        data: { ok: true, verdict: "approve", reason: "The fix is complete.", findings: [] }
+      }),
+      event({
+        ts: "2026-01-01T22:03:00.000Z",
+        itemId: "item-1",
+        kind: "item.merged",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/express/pull/42" }
+      }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeMorningReport(dir);
+
+    expect(markdown).toContain("- Agent calls repeated: 0");
+    expect(markdown).toContain("- Fixes merged without a review: 0");
+  });
+
+  it("shows repeated agent calls and unreviewed fixes in the shift report", () => {
+    const root = tempDir();
+    const shiftDir = join(root, "shift-1");
+    const momentDir = join(root, "shift-1-moment");
+    mkdirSync(shiftDir, { recursive: true });
+    writeFileSync(
+      join(shiftDir, "shift.jsonl"),
+      `${JSON.stringify({
+        ts: "2026-01-01T22:00:00.000Z",
+        kind: "shift.started",
+        shiftId: "shift-1",
+        data: { targets: [{ repo: "moment", runId: "shift-1-moment", runDir: momentDir }] }
+      })}\n`
+    );
+    writeLedger(momentDir, [
+      event({ ts: "2026-01-01T22:00:00.000Z", agent: "dispatcher", kind: "crew.started" }),
+      event({
+        ts: "2026-01-01T22:01:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "test",
+        kind: "step.finished",
+        data: {
+          ok: true,
+          proof: {
+            file: "test/proof/item-1.test.js",
+            failedOnOld: true,
+            passedOnNew: true,
+            oldOutput: "old failed"
+          }
+        }
+      }),
+      event({
+        ts: "2026-01-01T22:02:00.000Z",
+        itemId: "item-1",
+        attempt: 1,
+        step: "review",
+        agent: "reviewer",
+        kind: "step.finished",
+        data: { ok: true, verdict: "unavailable", reason: "review not available: stalled" }
+      }),
+      event({
+        ts: "2026-01-01T22:03:00.000Z",
+        itemId: "item-1",
+        agent: "reviewer",
+        kind: "agent.retried",
+        data: { agent: "reviewer", provider: "main", reason: "stalled" }
+      }),
+      event({
+        ts: "2026-01-01T22:04:00.000Z",
+        itemId: "item-1",
+        kind: "item.merged",
+        data: { prNumber: 42, prUrl: "https://github.com/rajj28/moment/pull/42" }
+      }),
+      event({ ts: "2026-01-01T23:00:00.000Z", agent: "dispatcher", kind: "crew.stopped" })
+    ]);
+
+    const markdown = writeShiftReport(shiftDir);
+
+    expect(markdown).toContain("- Agent calls repeated: 1");
+    expect(markdown).toContain("- Fixes merged without a review: 1");
+  });
+
   it("marks missing PR and gate links and ignores repro commands", () => {
     const dir = join(tempDir(), "run-1");
     writeLedger(dir, [

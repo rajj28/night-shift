@@ -163,6 +163,11 @@ export function countReviewerSendBacks(events: LedgerEvent[]): number {
   return ids.size;
 }
 
+/** Count agent calls that had to be repeated. */
+export function countAgentRetries(events: LedgerEvent[]): number {
+  return events.filter((event) => event.kind === "agent.retried").length;
+}
+
 export function extractNeedsYou(events: LedgerEvent[]): NeedsYouItem[] {
   const needsYou = new Map<string, NeedsYouItem>();
   for (const event of events) {
@@ -904,6 +909,7 @@ interface MergedReportEntry {
   proof: ProofRecord | null;
   proven: boolean;
   review: string | null;
+  events: LedgerEvent[];
 }
 
 function itemField(events: LedgerEvent[], itemId: string, keys: string[]): string | null {
@@ -994,7 +1000,8 @@ function mergedReportEntry(source: MergedSource, item: MergedItem): MergedReport
     messages: messagesFromData(data),
     proof,
     proven,
-    review: reviewSummaryFor(source.events, item.itemId)
+    review: reviewSummaryFor(source.events, item.itemId),
+    events: source.events
   };
 }
 
@@ -1006,6 +1013,26 @@ function mergedReportEntries(sources: MergedSource[]): MergedReportEntry[] {
     }
   }
   return entries;
+}
+
+function hasApprovedReview(events: LedgerEvent[], itemId: string): boolean {
+  return events.some((event) => {
+    if (event.kind !== "step.finished" || event.step !== "review" || event.itemId !== itemId) {
+      return false;
+    }
+    const data = eventData(event);
+    return data.skipped !== true && data.verdict === "approve";
+  });
+}
+
+/** Count proven fixes that were merged without an approving review. */
+export function countMergedWithoutReview(sources: MergedSource[]): number {
+  let count = 0;
+  for (const entry of mergedReportEntries(sources)) {
+    if (!entry.proven) continue;
+    if (!hasApprovedReview(entry.events, entry.item.itemId)) count += 1;
+  }
+  return count;
 }
 
 function issueText(entry: MergedReportEntry): string {
@@ -1409,6 +1436,8 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
   const counts = hasEvents ? mergedReportCounts(events) : null;
   const falseAlarms = hasEvents ? extractFalseAlarms(events).length : null;
   const sentBack = hasEvents ? countReviewerSendBacks(events) : null;
+  const retried = hasEvents ? countAgentRetries(events) : null;
+  const mergedWithoutReview = hasEvents ? countMergedWithoutReview([{ events }]) : null;
   const needsYouCount = hasEvents ? extractNeedsYou(events).length : null;
   const crashes = countCrashes(events);
   const cleanResumes = countCleanResumes(events);
@@ -1424,6 +1453,8 @@ export function renderNumberLines(events: LedgerEvent[]): string[] {
     `- Reported by users: ${formatCount(counts?.reported ?? null)}`,
     `- Tidy-ups: ${formatCount(counts?.tidy ?? null)}`,
     `- Sent back by the Reviewer: ${formatCount(sentBack)}`,
+    `- Agent calls repeated: ${formatCount(retried)}`,
+    `- Fixes merged without a review: ${formatCount(mergedWithoutReview)}`,
     `- SonarQube looks wrong: ${formatCount(falseAlarms)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     ...sonarLines(sonar, { omitMissingSources: true }),

@@ -13,7 +13,9 @@ import {
   combineStoryContexts,
   computeHours,
   computeRunningHours,
+  countAgentRetries,
   countCrashes,
+  countMergedWithoutReview,
   countReviewerSendBacks,
   creditNumberLines,
   eventData,
@@ -473,6 +475,7 @@ function buildShiftMorningReport(
   const crashes = combined.crashes;
   const allEvents = data.flatMap((entry) => entry.events);
   const sentBackCount = hasEvents ? countReviewerSendBacks(allEvents) : null;
+  const retriedCount = hasEvents ? countAgentRetries(allEvents) : null;
   const credits = creditsFromShiftEvents(shiftEvents) ?? creditsFromEvents(allEvents);
   const usage = sumUsage(allEvents);
   const runningValues = data
@@ -499,6 +502,7 @@ function buildShiftMorningReport(
     [failurePart, restartPart].filter((part) => part !== "").join(", ") || "nothing recorded";
   const parts: string[] = [`# Morning report — ${shiftId}`, "", story, ""];
   const sources = data.map((entry) => ({ events: entry.events, repo: entry.repo }));
+  const mergedWithoutReviewCount = hasEvents ? countMergedWithoutReview(sources) : null;
   const realBugs = renderRealBugsFixed(sources);
   parts.push("## Real bugs fixed", "", ...(realBugs.length > 0 ? realBugs : ["None tonight."]), "");
   const tidyUps = renderTidyUps(sources);
@@ -541,6 +545,8 @@ function buildShiftMorningReport(
     `- Reported by users: ${formatCount(reportedBugsFixedCount)}`,
     `- Tidy-ups: ${formatCount(tidyUpsCount)}`,
     `- Sent back by the Reviewer: ${formatCount(sentBackCount)}`,
+    `- Agent calls repeated: ${formatCount(retriedCount)}`,
+    `- Fixes merged without a review: ${formatCount(mergedWithoutReviewCount)}`,
     `- SonarQube looks wrong: ${formatCount(falseAlarmCount)}`,
     `- Needs you: ${formatCount(needsYouCount)}`,
     `- What went wrong: ${whatWentWrong}`,
@@ -668,6 +674,12 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const reason = firstString(data, ["reason"]);
       const status = data.ok === false ? `failed${reason === null ? "" : `: ${reason}`}` : "finished";
       return `${status} ${role} for ${item}${attempt}${answer === null ? "" : `: ${answer}`}`;
+    }
+    case "agent.retried": {
+      const role = firstString(data, ["agent", "role"]) ?? "agent";
+      const provider = firstString(data, ["provider"]) ?? "main";
+      const reason = firstString(data, ["reason"]);
+      return `repeated ${role} on ${provider}${reason === null ? "" : `: ${reason}`}`;
     }
     case "scan.finished": {
       const kind = firstString(data, ["scanKind"]) ?? "SonarQube";

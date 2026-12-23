@@ -76,6 +76,7 @@ import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
 import { runTriage } from "./triage.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
 import type {
+  AgentCallContext,
   AgentName,
   AgentProviderSelection,
   BriefFile,
@@ -1610,6 +1611,8 @@ function logInvestigatorAgents(
     const data: Record<string, unknown> = { agent: log.agent, role: log.agent, ok: log.ok };
     if (log.answer !== undefined && log.answer !== "") data.answer = log.answer;
     if (log.reason !== undefined && log.reason !== "") data.reason = log.reason;
+    if (log.modelCalls !== undefined) data.modelCalls = log.modelCalls;
+    if (log.toolCalls !== undefined) data.toolCalls = log.toolCalls;
     deps.ledger.append({
       ts: log.finishedAt,
       runId,
@@ -2318,13 +2321,25 @@ async function runInvestigationWithFallback(
   item: Item
 ): Promise<{ service?: StepResult; outcome?: InvestigatorStepOutcome }> {
   const { deps } = ctx;
+  const context: AgentCallContext = {
+    ledger: deps.ledger,
+    fallback: fallbackPortFor(deps),
+    runId: ctx.runId,
+    itemId: item.id,
+    attempt: ctx.attempt,
+    step: "investigate",
+    shouldStop: () => stopFileExists(deps.config),
+    ...(ctx.options.sleep !== undefined ? { sleep: ctx.options.sleep } : {}),
+    now: ctx.now
+  };
   while (true) {
     const provider = agentsProviderFor(deps);
     const outcome = await runInvestigatorStep(
       deps.investigator!,
       deps.workspace,
       item,
-      fallbackEntries(deps).length > 0 || provider.backup === true ? provider : undefined
+      fallbackEntries(deps).length > 0 || provider.backup === true ? provider : undefined,
+      context
     );
     const current = currentProviderFor(deps, "agents");
     const isBackup = current !== "main";
@@ -2352,8 +2367,21 @@ async function runInvestigationWithFallback(
   }
 }
 
-function triagePortWithFallback(deps: CrewDeps, runId: string): TriagePort {
+function triagePortWithFallback(
+  deps: CrewDeps,
+  runId: string,
+  options: CrewOptions,
+  now: () => Date
+): TriagePort {
   const port = deps.triage!;
+  const context: AgentCallContext = {
+    ledger: deps.ledger,
+    fallback: fallbackPortFor(deps),
+    runId,
+    shouldStop: () => stopFileExists(deps.config),
+    ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+    now
+  };
   return {
     listReports: () => port.listReports(),
     async triageBatch(request) {
@@ -2361,7 +2389,8 @@ function triagePortWithFallback(deps: CrewDeps, runId: string): TriagePort {
         const provider = agentsProviderFor(deps);
         const result = await port.triageBatch({
           ...request,
-          ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {})
+          ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {}),
+          context: { ...(request.context ?? {}), ...context }
         });
         const current = currentProviderFor(deps, "agents");
         const isBackup = current !== "main";
@@ -2710,11 +2739,23 @@ async function runReviewWithFallback(
   base: Omit<ReviewRequest, "provider">
 ): Promise<{ service?: StepResult; result?: ReviewResult }> {
   const { deps, item } = ctx;
+  const context: AgentCallContext = {
+    ledger: deps.ledger,
+    fallback: fallbackPortFor(deps),
+    runId: ctx.runId,
+    itemId: item.id,
+    attempt: ctx.attempt,
+    step: "review",
+    shouldStop: () => stopFileExists(deps.config),
+    ...(ctx.options.sleep !== undefined ? { sleep: ctx.options.sleep } : {}),
+    now: ctx.now
+  };
   while (true) {
     const provider = agentsProviderFor(deps);
     const request: ReviewRequest = {
       ...base,
-      ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {})
+      ...(fallbackEntries(deps).length > 0 || provider.backup === true ? { provider } : {}),
+      context
     };
     let result: ReviewResult;
     try {
@@ -4044,7 +4085,7 @@ async function runNight(
   await reconcileLessons(deps, runId, lessons);
   const triageController = new AbortController();
   if (deps.config.triage !== undefined && deps.triage !== undefined) {
-    const triagePort = triagePortWithFallback(deps, runId);
+    const triagePort = triagePortWithFallback(deps, runId, options, now);
     void runTriage({
       config: deps.config,
       ledger: deps.ledger,

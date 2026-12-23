@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { functionModel, toolOutputs } from "@future-agi/omega-core/testing";
 import { estimateCredits } from "../src/credits.ts";
+import { openLedger } from "../src/ledger.ts";
 import { createOmegaReviewer } from "../src/reviewer.ts";
 import { REPORTED_BUG_RULE } from "../src/queue.ts";
 import type { Config, InvestigatorConfig, Item, ReviewRequest, Workspace } from "../src/types.ts";
@@ -541,5 +542,108 @@ describe("createOmegaReviewer", () => {
 
     expect(result.ok).toBe(false);
     expect(result.creditProblem).toBe(true);
+  });
+
+  it("repeats a stalled review once with the same provider", async () => {
+    const root = setupSource();
+    const ledger = openLedger(join(root, "runs", "run-1"));
+    let calls = 0;
+    const model = functionModel({
+      respond: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("Model stream stalled: firstByteTimeoutMs");
+        return JSON.stringify(APPROVE);
+      }
+    });
+    const result = await createOmegaReviewer(makeConfig(root), {
+      provider: model,
+      context: {
+        ledger,
+        runId: "run-1",
+        itemId: "rule-file",
+        attempt: 1,
+        step: "review",
+        sleep: async () => {}
+      }
+    }).review(makeRequest(root));
+
+    expect(result.ok).toBe(true);
+    expect(result.verdict).toBe("approve");
+    expect(result.modelCalls).toBe(2);
+    expect(model.calls).toBe(2);
+    const retried = ledger.read().filter((event) => event.kind === "agent.retried");
+    expect(retried).toHaveLength(1);
+    expect(retried[0]?.data).toMatchObject({ agent: "reviewer", provider: "main" });
+  });
+
+  it("runs one review on an available backup after two stalls without switching the night", async () => {
+    const root = setupSource();
+    const ledger = openLedger(join(root, "runs", "run-1"));
+    const config = makeConfig(root);
+    config.fallback = [
+      { name: "claude-code", agents: { kind: "claude-code", model: "claude-haiku-5-5" } }
+    ];
+    const mainModel = functionModel({
+      respond: () => {
+        throw new Error("HTTP 503");
+      }
+    });
+    const backupModel = functionModel({
+      respond: () => ({
+        content: JSON.stringify(APPROVE),
+        usage: { inputTokens: 10, cacheReadInputTokens: 0, outputTokens: 5, totalTokens: 15 }
+      })
+    });
+    const result = await createOmegaReviewer(config, {
+      providerFor: (selection) => (selection.name === "main" ? mainModel : backupModel),
+      context: {
+        ledger,
+        runId: "run-1",
+        itemId: "rule-file",
+        attempt: 1,
+        step: "review",
+        fallback: {
+          available: async () => ({ available: true }),
+          probeMain: async () => ({ ok: true })
+        },
+        sleep: async () => {}
+      }
+    }).review(makeRequest(root));
+
+    expect(result.ok).toBe(true);
+    expect(result.verdict).toBe("approve");
+    expect(result.modelCalls).toBe(3);
+    expect(mainModel.calls).toBe(2);
+    expect(backupModel.calls).toBe(1);
+    expect(result.usage).toMatchObject({
+      provider: "claude-code",
+      model: "claude-haiku-5-5",
+      backup: "claude-code",
+      planUsage: true
+    });
+    const retried = ledger.read().filter((event) => event.kind === "agent.retried");
+    expect(retried.map((event) => event.data?.provider)).toEqual(["main", "claude-code"]);
+    expect(ledger.read().some((event) => event.kind === "model.switch")).toBe(false);
+  });
+
+  it("does not repeat a credit refusal", async () => {
+    const root = setupSource();
+    const ledger = openLedger(join(root, "runs", "run-1"));
+    const failing = functionModel({
+      respond: () => {
+        throw Object.assign(new Error("HTTP 402 Payment Required: Insufficient credits"), {
+          status: 402
+        });
+      }
+    });
+    const result = await createOmegaReviewer(makeConfig(root), {
+      provider: failing,
+      context: { ledger, runId: "run-1", sleep: async () => {} }
+    }).review(makeRequest(root));
+
+    expect(result.ok).toBe(false);
+    expect(result.creditProblem).toBe(true);
+    expect(failing.calls).toBe(1);
+    expect(ledger.read().some((event) => event.kind === "agent.retried")).toBe(false);
   });
 });

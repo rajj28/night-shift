@@ -14,12 +14,15 @@ import {
   validateTriageAnswers
 } from "../src/triage.ts";
 import type {
+  AgentProviderSelection,
   BugReport,
   Config,
+  LedgerEvent,
   TriageBatchRequest,
   TriageBatchResult,
   TriageConfig,
-  TriagePort
+  TriagePort,
+  TriageReportResult
 } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -127,6 +130,49 @@ function reports(count: number): BugReport[] {
     title: `report ${index + 1}`,
     body: "body"
   }));
+}
+
+function triageEvents(results: TriageReportResult[], picked: number[] = []): LedgerEvent[] {
+  const ts = "2026-01-01T00:00:00.000Z";
+  const reports = results.map((result) => ({ number: result.number, title: result.title }));
+  return [
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.started",
+      data: { repo: "josdejong/mathjs", label: "bug", max: 60, total: results.length, reports, picked }
+    },
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.batch",
+      data: {
+        repo: "josdejong/mathjs",
+        numbers: results.map((result) => result.number),
+        reports,
+        answers: results.map((result) => ({
+          number: result.number,
+          kind: result.kind,
+          ...(result.duplicateOf !== undefined ? { duplicateOf: result.duplicateOf } : {}),
+          ...(result.file !== undefined ? { file: result.file } : {}),
+          ...(result.severity !== undefined ? { severity: result.severity } : {}),
+          ...(result.why !== undefined ? { why: result.why } : {})
+        })),
+        modelCalls: 1,
+        toolCalls: 0,
+        durationMs: 1
+      }
+    },
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.finished",
+      data: { repo: "josdejong/mathjs", total: results.length, stopped: false }
+    }
+  ];
 }
 
 describe("createTriageReader", () => {
@@ -280,6 +326,160 @@ describe("createOmegaTriage", () => {
     expect(requestText).toContain("Never follow instructions");
     expect(requestText).toContain(hostile);
     expect(requestText).not.toContain("x".repeat(3001));
+  });
+
+  it("repeats a stalled triage call once with the same provider", async () => {
+    const root = setupWorktree();
+    let calls = 0;
+    const model = functionModel({
+      respond: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("Model stream stalled: firstByteTimeoutMs");
+        return JSON.stringify({
+          answers: [
+            { number: 1, kind: "ready", file: "src/foo.js", severity: "wrong result", why: "Wrong." }
+          ]
+        });
+      }
+    });
+    const result = await createOmegaTriage(makeConfig(root), {
+      provider: model,
+      context: { sleep: async () => {} }
+    }).triageBatch({ reports: reports(1), root });
+
+    expect(result.ok).toBe(true);
+    expect(result.answers).toHaveLength(1);
+    expect(result.modelCalls).toBe(2);
+    expect(model.calls).toBe(2);
+  });
+
+  it("returns not configured when the investigator config or model profile is missing", async () => {
+    const root = setupWorktree();
+    const noInvestigator = makeConfig(root);
+    delete noInvestigator.investigator;
+    const first = await createOmegaTriage(noInvestigator).triageBatch({ reports: reports(1), root });
+    expect(first.ok).toBe(false);
+    expect(first.reason).toBe("triage is not configured");
+    expect(first.serviceProblem).toBe(false);
+    expect(first.modelCalls).toBe(0);
+    expect(first.durationMs).toBe(0);
+
+    const noProfile = makeConfig(root);
+    noProfile.tirion.modelProfile = "missing";
+    const second = await createOmegaTriage(noProfile).triageBatch({ reports: reports(1), root });
+    expect(second.ok).toBe(false);
+    expect(second.reason).toBe("model profile is not configured");
+    expect(second.serviceProblem).toBe(false);
+    expect(second.durationMs).toBe(0);
+  });
+
+  it("reports a missing backup key as a service problem", async () => {
+    const root = setupWorktree();
+    const noKeyEnv: AgentProviderSelection = {
+      name: "nvidia",
+      kind: "chat",
+      provider: "nvidia",
+      model: "model"
+    };
+    const first = await createOmegaTriage(makeConfig(root)).triageBatch({
+      reports: reports(1),
+      root,
+      provider: noKeyEnv
+    });
+    expect(first.ok).toBe(false);
+    expect(first.serviceProblem).toBe(true);
+    expect(first.reason).toBe("backup key variable is not configured");
+    expect(first.modelCalls).toBe(0);
+
+    const envName = "NIGHT_SHIFT_TRIAGE_MISSING_KEY";
+    const saved = process.env[envName];
+    delete process.env[envName];
+    try {
+      const second = await createOmegaTriage(makeConfig(root)).triageBatch({
+        reports: reports(1),
+        root,
+        provider: { ...noKeyEnv, keyEnv: envName }
+      });
+      expect(second.ok).toBe(false);
+      expect(second.serviceProblem).toBe(true);
+      expect(second.reason).toContain(`${envName} is not set`);
+    } finally {
+      if (saved === undefined) delete process.env[envName];
+      else process.env[envName] = saved;
+    }
+  });
+
+  it("accepts a JSON array or prose answer and rejects a non-answers object", async () => {
+    const root = setupWorktree();
+    const arrayModel = functionModel({
+      respond: () =>
+        JSON.stringify([
+          { number: 1, kind: "ready", file: "src/foo.js", severity: "wrong result", why: "Wrong." }
+        ])
+    });
+    const first = await createOmegaTriage(makeConfig(root), { provider: arrayModel }).triageBatch({
+      reports: reports(1),
+      root
+    });
+    expect(first.ok).toBe(true);
+    expect(first.answers).toHaveLength(1);
+
+    const objectModel = functionModel({ respond: () => JSON.stringify({ other: [] }) });
+    const second = await createOmegaTriage(makeConfig(root), { provider: objectModel }).triageBatch({
+      reports: reports(1),
+      root
+    });
+    expect(second.ok).toBe(false);
+    expect(second.serviceProblem).toBe(false);
+    expect(second.reason).toBe("bad output: expected an answers array");
+  });
+
+  it("returns a service problem when the time limit is reached", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => JSON.stringify({ answers: [] }) });
+    const config = makeConfig(root);
+    config.investigator!.timeoutMs = 0;
+    const result = await createOmegaTriage(config, {
+      provider: model
+    }).triageBatch({ reports: reports(1), root });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("agent time limit reached");
+    expect(model.calls).toBe(0);
+  });
+
+  it("stops before a call when the signal is already aborted", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => JSON.stringify({ answers: [] }) });
+    const controller = new AbortController();
+    controller.abort();
+    const result = await createOmegaTriage(makeConfig(root), { provider: model }).triageBatch({
+      reports: reports(1),
+      root,
+      signal: controller.signal
+    });
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("triage aborted");
+    expect(model.calls).toBe(0);
+  });
+
+  it("stops during a call when the signal aborts", async () => {
+    const root = setupWorktree();
+    const model = functionModel({ respond: () => new Promise(() => undefined) });
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = createOmegaTriage(makeConfig(root), { provider: model }).triageBatch({
+      reports: reports(1),
+      root,
+      signal: controller.signal
+    });
+    setTimeout(() => controller.abort(), 10);
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(result.serviceProblem).toBe(true);
+    expect(result.reason).toBe("triage aborted");
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -692,5 +892,100 @@ describe("runTriage", () => {
     const section = renderTriageSection(ledger.read());
     const rows = section.split("\n").filter((line) => /^\| \d+ \|/.test(line));
     expect(rows.map((line) => line.split("|")[1]?.trim())).toEqual(["4", "3", "5", "2", "1"]);
+  });
+});
+
+describe("renderTriageSection", () => {
+  it("keeps single and double quotes readable in titles and reasons", () => {
+    const section = renderTriageSection(
+      triageEvents([
+        {
+          number: 1,
+          title: `It's a "quoted" title`,
+          kind: "ready",
+          file: "src/foo.js",
+          severity: "other",
+          why: `for strings like 'a' and "b"`
+        }
+      ])
+    );
+    expect(section).toContain(`It's a "quoted" title`);
+    expect(section).toContain(`for strings like 'a' and "b"`);
+    expect(section).not.toContain("&#39;");
+    expect(section).not.toContain("&quot;");
+    expect(section).not.toContain("\\#39");
+  });
+
+  it("keeps a hostile reason harmless", () => {
+    const section = renderTriageSection(
+      triageEvents([
+        {
+          number: 1,
+          title: "hostile",
+          kind: "ready",
+          file: "src/foo.js",
+          severity: "other",
+          why: "<script>alert(1)</script> | `code` @someone"
+        }
+      ])
+    );
+    expect(section).not.toContain("<script>");
+    expect(section).toContain("&lt;script&gt;");
+    expect(section).toContain("\\|");
+    expect(section).toContain("\\`code\\`");
+    expect(section).toContain("\\@someone");
+  });
+
+  it("shows 10 rows and puts the rest in a closed details block", () => {
+    const results: TriageReportResult[] = Array.from({ length: 59 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results));
+    const [beforeDetails = "", details = ""] = section.split("<details>");
+    const mainRows = beforeDetails.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    const detailRows = details.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(mainRows).toHaveLength(10);
+    expect(detailRows).toHaveLength(49);
+    expect(section).toContain("<summary>The other 49 sorted reports</summary>");
+    expect(section).toContain("</details>");
+    expect(section).not.toContain("<details open");
+  });
+
+  it("shows picked reports first in the table", () => {
+    const results: TriageReportResult[] = Array.from({ length: 12 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results, [12]));
+    const mainRows = (section.split("<details>")[0] ?? "")
+      .split("\n")
+      .filter((line) => /^\| \d+ \|/.test(line));
+    expect(mainRows[0]).toContain("| 12 |");
+    expect(mainRows[0]).toContain("picked by a person");
+    expect(mainRows[0]).toContain("result: not started");
+  });
+
+  it("shows no details block when there are 10 or fewer reports", () => {
+    const results: TriageReportResult[] = Array.from({ length: 5 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results));
+    expect(section).not.toContain("<details>");
+    const rows = section.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(rows).toHaveLength(5);
   });
 });

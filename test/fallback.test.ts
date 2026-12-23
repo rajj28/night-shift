@@ -4,9 +4,19 @@ import {
   backupCoderProvider,
   backupServesRole,
   isBackupLimitText,
-  parseRetryAt
+  isPassingFailure,
+  parseRetryAt,
+  retryWaitMs,
+  runAgentWithRetry
 } from "../src/fallback.ts";
-import type { FallbackConfig } from "../src/types.ts";
+import type {
+  AgentProviderSelection,
+  Config,
+  FallbackConfig,
+  FallbackPort,
+  Ledger,
+  LedgerEvent
+} from "../src/types.ts";
 
 const claude: FallbackConfig = {
   name: "claude-code",
@@ -163,5 +173,258 @@ describe("fallback helpers", () => {
       expect(parseRetryAt(text, now)).toBe("2026-01-01T00:30:00.000Z");
       expect(performance.now() - started).toBeLessThan(1000);
     }
+  });
+});
+
+function memoryLedger(): Ledger & { events: LedgerEvent[] } {
+  const events: LedgerEvent[] = [];
+  return {
+    events,
+    append: (event) => {
+      events.push(event);
+    },
+    read: () => [...events],
+    hasFinished: () => false
+  };
+}
+
+function configWith(fallback: FallbackConfig[] = []): Config {
+  return { fallback } as Config;
+}
+
+function fallbackPort(available: boolean): FallbackPort {
+  return {
+    available: async () => ({ available }),
+    probeMain: async () => ({ ok: true })
+  };
+}
+
+const MAIN: AgentProviderSelection = {
+  name: "main",
+  kind: "main",
+  provider: "sarvam",
+  model: "deepseekv4.1-flash-1214"
+};
+
+const BACKUP: FallbackConfig = {
+  name: "claude-code",
+  agents: { kind: "claude-code", model: "claude-haiku-5-5" }
+};
+
+describe("agent retry helper", () => {
+  it("recognises passing agent failures and leaves credit refusals and backup limits alone", () => {
+    const backup: AgentProviderSelection = { ...MAIN, name: "claude-code", backup: true };
+    const messages = [
+      "Model stream stalled: sent no first byte of its streamed answer within 60 s (firstByteTimeoutMs)",
+      "first-byte timeout",
+      "idle timeout",
+      "connection reset by peer",
+      "HTTP 429 Too Many Requests",
+      "HTTP 500",
+      "HTTP 502",
+      "HTTP 503",
+      "HTTP 504",
+      "status: 503",
+      "code=429"
+    ];
+    for (const message of messages) {
+      expect(isPassingFailure(new Error(message), MAIN)).toBe(true);
+    }
+    expect(
+      isPassingFailure(
+        Object.assign(new Error("HTTP 402 Payment Required: Insufficient credits"), { status: 402 }),
+        MAIN
+      )
+    ).toBe(false);
+    expect(isPassingFailure(new Error("HTTP 429 Too Many Requests"), backup)).toBe(false);
+    expect(isPassingFailure(new Error("You've hit your limit · resets 3pm"), backup)).toBe(false);
+  });
+
+  it("waits a few seconds or honours retry-after up to 30 s", () => {
+    expect(retryWaitMs("HTTP 503")).toBe(2000);
+    expect(retryWaitMs("HTTP 429; retry-after: 5")).toBe(5000);
+    expect(retryWaitMs("HTTP 429; retry-after: 120")).toBe(30000);
+    expect(retryWaitMs("HTTP 429; retry-after: 2 minutes")).toBe(30000);
+    expect(retryWaitMs("HTTP 429; retry-after: 1 second")).toBe(1000);
+  });
+
+  it("repeats a stalled agent call once with the same provider", async () => {
+    const ledger = memoryLedger();
+    let calls = 0;
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith(),
+      provider: MAIN,
+      context: {
+        ledger,
+        runId: "run-1",
+        itemId: "item-1",
+        attempt: 1,
+        step: "review",
+        fallback: fallbackPort(true),
+        sleep: async () => {}
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("Model stream stalled: firstByteTimeoutMs");
+        return "approved";
+      }
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected success");
+    expect(result.value).toBe("approved");
+    expect(calls).toBe(2);
+    expect(ledger.events).toHaveLength(1);
+    expect(ledger.events[0]).toMatchObject({
+      kind: "agent.retried",
+      agent: "reviewer",
+      itemId: "item-1",
+      attempt: 1,
+      step: "review",
+      data: { agent: "reviewer", provider: "main" }
+    });
+  });
+
+  it("runs one call on an available backup after two stalls without switching the night", async () => {
+    const ledger = memoryLedger();
+    const seen: string[] = [];
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith([BACKUP]),
+      provider: MAIN,
+      context: {
+        ledger,
+        runId: "run-1",
+        fallback: fallbackPort(true),
+        sleep: async () => {}
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async (attempt) => {
+        seen.push(attempt.selection.name);
+        if (attempt.selection.name === "main") throw new Error("HTTP 503");
+        return "backup answer";
+      }
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected success");
+    expect(result.value).toBe("backup answer");
+    expect(result.selection.name).toBe("claude-code");
+    expect(seen).toEqual(["main", "main", "claude-code"]);
+    expect(ledger.events.map((event) => event.data?.provider)).toEqual(["main", "claude-code"]);
+    expect(ledger.events.some((event) => event.kind === "model.switch")).toBe(false);
+  });
+
+  it("returns the failure when the retry and every backup fail", async () => {
+    const ledger = memoryLedger();
+    let calls = 0;
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith([BACKUP]),
+      provider: MAIN,
+      context: {
+        ledger,
+        runId: "run-1",
+        fallback: fallbackPort(false),
+        sleep: async () => {}
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async () => {
+        calls += 1;
+        throw new Error("HTTP 503");
+      }
+    });
+    expect(result.ok).toBe(false);
+    expect(calls).toBe(2);
+    expect(ledger.events).toHaveLength(1);
+  });
+
+  it("does not repeat a credit refusal", async () => {
+    const ledger = memoryLedger();
+    let calls = 0;
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith([BACKUP]),
+      provider: MAIN,
+      context: {
+        ledger,
+        runId: "run-1",
+        fallback: fallbackPort(true),
+        sleep: async () => {}
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async () => {
+        calls += 1;
+        throw Object.assign(new Error("HTTP 402 Payment Required: Insufficient credits"), {
+          status: 402
+        });
+      }
+    });
+    expect(result.ok).toBe(false);
+    expect(calls).toBe(1);
+    expect(ledger.events).toHaveLength(0);
+  });
+
+  it("ends the wait at once when the night stops", async () => {
+    const ledger = memoryLedger();
+    let calls = 0;
+    let stopped = false;
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith(),
+      provider: MAIN,
+      context: {
+        ledger,
+        runId: "run-1",
+        fallback: fallbackPort(true),
+        shouldStop: () => stopped,
+        sleep: async () => {
+          stopped = true;
+        }
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async () => {
+        calls += 1;
+        throw new Error("HTTP 503");
+      }
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.stopped).toBe(true);
+    expect(calls).toBe(1);
+    expect(ledger.events).toHaveLength(0);
+  });
+
+  it("honours retry-after when waiting to repeat a call", async () => {
+    const waits: number[] = [];
+    const result = await runAgentWithRetry({
+      agent: "reviewer",
+      crewAgent: "reviewer",
+      config: configWith(),
+      provider: MAIN,
+      context: {
+        fallback: fallbackPort(true),
+        sleep: async (ms) => {
+          waits.push(ms);
+        }
+      },
+      totalTimeoutMs: 60_000,
+      perTryTimeoutMs: 60_000,
+      run: async () => {
+        throw new Error("HTTP 429 Too Many Requests; retry-after: 1");
+      }
+    });
+    expect(result.ok).toBe(false);
+    expect(waits.reduce((total, ms) => total + ms, 0)).toBe(1000);
   });
 });
