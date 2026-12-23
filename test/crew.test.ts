@@ -4064,7 +4064,7 @@ describe("reviewer", () => {
     expect(report).toContain("- Sent back by the Reviewer: 1");
   });
 
-  it("records a second send-back without sending the fix back again", async () => {
+  it("stops the job when the Reviewer objects to the fix twice", async () => {
     const h = setupReviewHarness({ retries: 2 });
     h.reviewer.result = {
       ok: true,
@@ -4079,9 +4079,12 @@ describe("reviewer", () => {
     const result = await crew.run(h.runId);
     const itemId = "javascript-s7773-src-lib-a-js";
 
-    expect(result.merged).toEqual([itemId]);
+    expect(result.merged).toEqual([]);
+    expect(result.needsYou).toEqual([itemId]);
     expect(h.coder.calls).toHaveLength(2);
     expect(h.reviewer.calls).toHaveLength(2);
+    expect(h.workspace.pushCalls).toEqual([]);
+    expect(h.forge.mergeCalls).toHaveLength(0);
     const reviews = h.ledger
       .read()
       .filter(
@@ -4091,17 +4094,37 @@ describe("reviewer", () => {
     expect(reviews).toHaveLength(2);
     expect(reviews[0]?.data).toMatchObject({ ok: false, verdict: "send-back", sentBack: true });
     expect(reviews[1]?.data).toMatchObject({
-      ok: true,
+      ok: false,
       verdict: "send-back",
-      recordedOnly: true,
+      objectedTwice: true,
       sentBack: false,
       findings: ["Second finding at src/lib/a.js:1"]
     });
-    const body = h.forge.createCalls[0]?.body ?? "";
-    expect(body).toContain("Reviewer sent it back once: Second finding at src/lib/a.js:1");
-    const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
-    expect(report).toContain("  Reviewer sent it back once: Second finding at src/lib/a.js:1");
-    expect(report).toContain("- Sent back by the Reviewer: 1");
+    expect(h.queue.get(itemId)?.status).toBe("needs-you");
+  });
+
+  it("keeps the second verdict, findings and reason in the ledger for the report", async () => {
+    const h = setupReviewHarness({ retries: 2 });
+    h.reviewer.result = {
+      ok: true,
+      verdict: "send-back",
+      reason: "Still wrong.",
+      findings: ["Second finding at src/lib/a.js:1"],
+      modelCalls: 1,
+      toolCalls: 0,
+      durationMs: 3
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const needsYou = h.ledger
+      .read()
+      .find((event) => event.kind === "item.needs-you" && event.itemId === itemId);
+    expect(needsYou?.data).toMatchObject({
+      reason: "the Reviewer objected twice: Still wrong.",
+      verdict: "send-back",
+      findings: ["Second finding at src/lib/a.js:1"]
+    });
   });
 
   it("records review not available and continues when the reviewer fails", async () => {
