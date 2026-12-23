@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { sanitizeLesson } from "./lessons.ts";
-import { REPORTED_BUG_RULE } from "./queue.ts";
+import { REPORTED_BUG_RULE, reportForItem } from "./queue.ts";
 import type {
   CommandResult,
   Config,
@@ -60,6 +60,12 @@ export function isProofItem(config: Config, item: Item): boolean {
 export function isRequiredProof(config: Config, item: Item): boolean {
   if (item.rule === REPORTED_BUG_RULE) return false;
   return config.proof?.required?.includes(item.rule) === true;
+}
+
+function reportedBugProofFinding(config: Config, item: Item): string {
+  const report = reportForItem(config, item);
+  if (report === undefined) return "proof test passed on the old code";
+  return `proof test passed on the old code: the test must assert the correct value on the exact input in the report. The report names the wrong and correct values: ${report.title}. ${report.symptom}`;
 }
 
 /** Extract the reason from a NO-PROOF line in Tirion's final message. */
@@ -204,7 +210,7 @@ function oldCodeFailed(
   result: CommandResult,
   rule: string,
   file: string
-): { failed: boolean; reason?: string } {
+): { failed: boolean; reason?: string; passedOnOld?: boolean } {
   if (result.timedOut) {
     if (isS8786(rule)) return { failed: true };
     return { failed: false, reason: "proof test timed out on the old code" };
@@ -214,7 +220,7 @@ function oldCodeFailed(
     if (foundNoTests(output, file)) {
       return { failed: false, reason: "proof test ran no tests on the old code" };
     }
-    return { failed: false, reason: "proof test passed on the old code" };
+    return { failed: false, reason: "proof test passed on the old code", passedOnOld: true };
   }
   const crash = crashReason(output);
   if (crash !== null) {
@@ -270,7 +276,10 @@ export async function checkProof(input: CheckProofInput): Promise<ProofCheckResu
     const oldOutput = lastLines(outputOf(oldResult));
     const oldCheck = oldCodeFailed(oldResult, item.rule, file);
     if (!oldCheck.failed) {
-      const reason = oldCheck.reason ?? "proof test did not fail on the old code";
+      const reason =
+        item.rule === REPORTED_BUG_RULE && oldCheck.passedOnOld === true
+          ? reportedBugProofFinding(config, item)
+          : oldCheck.reason ?? "proof test did not fail on the old code";
       return {
         ok: false,
         findings: [reason],

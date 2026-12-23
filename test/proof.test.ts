@@ -344,6 +344,50 @@ describe("checkProof", () => {
     expect(workspace.calls).toContain("cleanupProof");
   });
 
+  it("tells the coder what a reported-bug proof test must show when it passes on the old code", async () => {
+    const config = makeConfig([REPORTED_BUG_RULE]);
+    config.reports = [
+      {
+        number: 3854,
+        project: "mathjs",
+        title: "mode gives the wrong answer for words like constructor",
+        file: "src/lib/a.js",
+        symptom:
+          "math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']."
+      }
+    ];
+    const item = makeItem({
+      id: "reported-bug-3854",
+      rule: REPORTED_BUG_RULE,
+      issueKeys: [],
+      messages: [
+        {
+          line: 0,
+          message:
+            "mode gives the wrong answer for words like constructor. math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']."
+        }
+      ]
+    });
+    const workspace = new FakeProofWorkspace();
+    workspace.oldResult = { exitCode: 0, stdout: "passed", stderr: "", timedOut: false };
+
+    const result = await checkProof({ config, item, workspace, timeoutMs: 5000 });
+
+    expect(result.ok).toBe(false);
+    expect(result.findings[0]).toContain("proof test passed on the old code");
+    expect(result.findings[0]).toContain(
+      "assert the correct value on the exact input in the report"
+    );
+    expect(result.findings[0]).toContain("['x']");
+    expect(result.findings[0]).toContain("['constructor']");
+    expect(result.proof).toEqual({
+      file: "test/proof/reported-bug-3854.test.js",
+      failedOnOld: false,
+      passedOnNew: false,
+      oldOutput: "passed"
+    });
+  });
+
   it("fails when the test fails on the new code", async () => {
     const config = makeConfig();
     const item = makeItem();

@@ -210,14 +210,14 @@ function shiftFixtureConfig(repoName: string): Config {
   };
 }
 
-function diffFor(file: string): string {
+function diffFor(file: string, attempt = 1): string {
   return [
     `diff --git a/${file} b/${file}`,
     `--- a/${file}`,
     `+++ b/${file}`,
     "@@ -1,1 +1,1 @@",
     "-const value = 1;",
-    "+const value = 2;"
+    `+const value = ${attempt + 1};`
   ].join("\n") + "\n";
 }
 
@@ -362,7 +362,7 @@ function createFakeWorkspace(workdir: string): WorkspacePort {
     },
     async diff(item: Item): Promise<string> {
       await delay(STEP_DELAY_MS);
-      return diffFor(item.file);
+      return diffFor(item.file, item.attempts);
     },
     async run(item: Item, command: string, _timeoutMs: number): Promise<CommandResult> {
       await delay(STEP_DELAY_MS);
@@ -586,7 +586,7 @@ function createShiftFakeWorkspace(workdir: string, config: Config): WorkspacePor
     },
     async diff(item: Item): Promise<string> {
       await delay(STEP_DELAY_MS);
-      return diffFor(item.file);
+      return diffFor(item.file, item.attempts);
     },
     async run(item: Item, command: string, _timeoutMs: number): Promise<CommandResult> {
       await delay(STEP_DELAY_MS);

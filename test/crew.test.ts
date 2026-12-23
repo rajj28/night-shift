@@ -91,14 +91,14 @@ function defaultIssues(): SonarIssue[] {
   ];
 }
 
-function validDiff(file: string): string {
+function validDiff(file: string, value = 2): string {
   return [
     `diff --git a/${file} b/${file}`,
     `--- a/${file}`,
     `+++ b/${file}`,
     "@@ -1,1 +1,1 @@",
     "-const value = 1;",
-    "+const value = 2;"
+    `+const value = ${value};`
   ].join("\n") + "\n";
 }
 
@@ -249,7 +249,8 @@ class FakeForge implements ForgePort {
 class FakeWorkspace implements WorkspacePort {
   repo: string;
   shared: Shared;
-  diffText: (item: Item) => string = (item) => validDiff(item.file);
+  diffText: (item: Item) => string = (item) =>
+    validDiff(item.file, Math.max(1, item.attempts) + 1);
   runResult: CommandResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
   prepareCalls: string[] = [];
   diffCalls: string[] = [];
@@ -1312,8 +1313,11 @@ describe("createCrew", () => {
 
   it("fails the test step when commands.test fails and records no coverage report", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
-    h.workspace.runResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
     h.workspace.onRun = (_item, command, env) => {
+      h.workspace.runResult =
+        command === "npm test"
+          ? { exitCode: 1, stdout: "", stderr: "boom", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
       if (command === "npm test" && env?.NIGHT_SHIFT_COVERAGE_DIR !== undefined) {
         writeFileSync(join(env.NIGHT_SHIFT_COVERAGE_DIR, "lcov.info"), "SF:src/lib/a.js\nend_of_record\n");
       }
@@ -1322,11 +1326,37 @@ describe("createCrew", () => {
     const result = await crew.run(h.runId);
 
     expect(result.needsYou).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual([
+      "npm run lint",
+      "npm test"
+    ]);
     const testFinished = h.ledger
       .read()
       .find((event) => event.kind === "step.finished" && event.step === "test");
     expect(testFinished?.data?.ok).toBe(false);
+    expect(testFinished?.data?.findings).toEqual(["npm test failed (exit 1): boom"]);
     expect(testFinished?.data?.coverageReport).toBeUndefined();
+  });
+
+  it("runs lint before the full tests and stops at a lint failure without running the tests", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
+    h.workspace.onRun = (_item, command) => {
+      h.workspace.runResult =
+        command === "npm run lint"
+          ? { exitCode: 1, stdout: "", stderr: "lint boom", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual(["npm run lint"]);
+    const testFinished = h.ledger
+      .read()
+      .find((event) => event.kind === "step.finished" && event.step === "test");
+    expect(testFinished?.data?.ok).toBe(false);
+    expect(testFinished?.data?.findings).toEqual(["npm run lint failed (exit 1): lint boom"]);
   });
 
   it("puts the receipt status from workspace.run in the ledger", async () => {
@@ -2400,7 +2430,12 @@ describe("createCrew", () => {
   it("stops a && command chain when the first command fails", async () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 0 });
     h.config.commands.test = "first && second";
-    h.workspace.runResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+    h.workspace.onRun = (_item, command) => {
+      h.workspace.runResult =
+        command === "npm run lint"
+          ? { exitCode: 0, stdout: "ok", stderr: "", timedOut: false }
+          : { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+    };
     const crew = createCrew(h.deps, crewOptions(h, 1));
     await crew.run(h.runId);
 
@@ -2445,8 +2480,8 @@ describe("createCrew", () => {
     ]);
     expect(h.workspace.runCalls).toEqual([
       { itemId, command: `node --test ${proofFile}` },
-      { itemId, command: "npm test" },
-      { itemId, command: "npm run lint" }
+      { itemId, command: "npm run lint" },
+      { itemId, command: "npm test" }
     ]);
     expect(h.workspace.callOrder).toEqual([
       "prepareProof",
@@ -2455,8 +2490,8 @@ describe("createCrew", () => {
       `run:node --test ${proofFile}`,
       `runProof:node --test ${proofFile}`,
       "cleanupProof",
-      "run:npm test",
-      "run:npm run lint"
+      "run:npm run lint",
+      "run:npm test"
     ]);
     const body = h.forge.createCalls[0]?.body ?? "";
     expect(body).toContain("## Proof");
@@ -2529,7 +2564,7 @@ describe("createCrew", () => {
       .read()
       .find((event) => event.kind === "step.finished" && event.step === "test" && event.itemId === itemId);
     expect(testFinished?.data?.proof).toEqual({ noProof: "cannot observe from outside" });
-    expect(h.workspace.runCalls.map((call) => call.command)).toEqual(["npm test", "npm run lint"]);
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual(["npm run lint", "npm test"]);
     const body = h.forge.createCalls[0]?.body ?? "";
     expect(body).toContain("NO-PROOF: cannot observe from outside");
     const report = readFileSync(join(h.runDir, "MORNING.md"), "utf8");
@@ -2655,6 +2690,168 @@ describe("createCrew", () => {
             event.kind === "lesson.saved" && event.data?.reason === "proof test passed on the old code"
         )
     ).toBe(true);
+  });
+
+  it("sends the coder back without running tests when a try repeats an earlier diff", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 2 });
+    h.workspace.diffText = (item) => validDiff(item.file);
+    h.workspace.onRun = (_item, command) => {
+      h.workspace.runResult =
+        command === "npm test"
+          ? { exitCode: 1, stdout: "", stderr: "test boom", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    const stuck =
+      "this is the same change as try 1, which failed because: npm test failed (exit 1): test boom; take a different approach";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(3);
+    expect(h.coder.calls[1]?.findings).toEqual(["npm test failed (exit 1): test boom"]);
+    expect(h.coder.calls[2]?.findings).toEqual([stuck]);
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual([
+      "npm run lint",
+      "npm test"
+    ]);
+    const needsYou = h.ledger.read().find((event) => event.kind === "item.needs-you");
+    expect(needsYou?.data?.reason).toBe(`the crew was stuck on: ${stuck}`);
+  });
+
+  it("detects a repeated diff after a restart between tries", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.diffText = (item) => validDiff(item.file);
+    h.workspace.onRun = (_item, command) => {
+      h.workspace.runResult =
+        command === "npm test"
+          ? { exitCode: 1, stdout: "", stderr: "test boom", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    };
+    const originalUpdate = h.queue.update.bind(h.queue);
+    let killed = false;
+    h.queue.update = (id, patch) => {
+      if (!killed && patch.attempts === 2) {
+        killed = true;
+        throw new Error("killed before attempt bump");
+      }
+      return originalUpdate(id, patch);
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    await expect(crew.run(h.runId)).rejects.toThrow(/killed before attempt bump/);
+    const itemId = "javascript-s7773-src-lib-a-js";
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.queue.get(itemId)?.attempts).toBe(1);
+    h.queue.update = originalUpdate;
+
+    const resumed = await createCrew(h.deps, crewOptions(h, 1)).resume(h.runId);
+    const stuck =
+      "this is the same change as try 1, which failed because: npm test failed (exit 1): test boom; take a different approach";
+    expect(resumed.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.coder.calls[1]?.findings).toEqual(["npm test failed (exit 1): test boom"]);
+    expect(h.workspace.runCalls.map((call) => call.command)).toEqual([
+      "npm run lint",
+      "npm test"
+    ]);
+    const guardFinished = h.ledger
+      .read()
+      .find(
+        (event) =>
+          event.kind === "step.finished" &&
+          event.step === "guard" &&
+          event.itemId === itemId &&
+          event.attempt === 2
+      );
+    expect(guardFinished?.data?.ok).toBe(false);
+    expect(guardFinished?.data?.findings).toEqual([stuck]);
+    const needsYou = h.ledger.read().find((event) => event.kind === "item.needs-you");
+    expect(needsYou?.data?.reason).toBe(stuck);
+  });
+
+  it("says the crew was stuck when the final try fails for the same reason as the one before", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    h.workspace.onRun = (_item, command) => {
+      h.workspace.runResult =
+        command === "npm test"
+          ? { exitCode: 1, stdout: "", stderr: "same failure", timedOut: false }
+          : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    expect(h.queue.get(itemId)?.reason).toBe(
+      "the crew was stuck on: npm test failed (exit 1): same failure"
+    );
+  });
+
+  it("does not say the crew was stuck when the final try fails for a different reason", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!], retries: 1 });
+    let testRuns = 0;
+    h.workspace.onRun = (_item, command) => {
+      if (command === "npm test") {
+        testRuns += 1;
+        h.workspace.runResult = {
+          exitCode: 1,
+          stdout: "",
+          stderr: testRuns === 1 ? "first failure" : "second failure",
+          timedOut: false
+        };
+      } else {
+        h.workspace.runResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+      }
+    };
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "javascript-s7773-src-lib-a-js";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.queue.get(itemId)?.reason).toBe("npm test failed (exit 1): second failure");
+  });
+
+  it("tells the coder what a reported-bug proof test must show when it passes on the old code", async () => {
+    const h = setupHarness({ issues: defaultIssues(), retries: 1 });
+    h.config.proof = {
+      rules: [REPORTED_BUG_RULE],
+      file: "test/proof/{id}.test.js",
+      command: "node --test {file}",
+      hint: "Use node:test."
+    };
+    h.config.reports = [
+      {
+        number: 3854,
+        project: "mathjs",
+        title: "mode gives the wrong answer for words like constructor",
+        file: "src/lib/a.js",
+        symptom:
+          "math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']."
+      }
+    ];
+    const proofReady = new Set<string>();
+    h.workspace.proofExists = (item) => proofReady.has(item.id);
+    h.coder.onFix = (request) => {
+      proofReady.add(request.item.id);
+    };
+    h.workspace.proofRunResult = () => ({
+      exitCode: 0,
+      stdout: "old passed",
+      stderr: "",
+      timedOut: false
+    });
+    const crew = createCrew(h.deps, crewOptions(h, 1));
+    const result = await crew.run(h.runId);
+    const itemId = "reported-bug-3854";
+
+    expect(result.needsYou).toEqual([itemId]);
+    expect(h.coder.calls).toHaveLength(2);
+    const finding = h.coder.calls[1]?.findings.join(" ") ?? "";
+    expect(finding).toContain("proof test passed on the old code");
+    expect(finding).toContain("assert the correct value on the exact input in the report");
+    expect(finding).toContain("['x']");
+    expect(finding).toContain("['constructor']");
   });
 
   it("takes proof items first from an old queue file, then keeps the stored order", async () => {
@@ -2784,8 +2981,8 @@ describe("createCrew", () => {
     ]);
     expect(h.workspace.runCalls).toEqual([
       { itemId, command: proofCommand },
-      { itemId, command: "npm test" },
-      { itemId, command: "npm run lint" }
+      { itemId, command: "npm run lint" },
+      { itemId, command: "npm test" }
     ]);
     expect(h.workspace.cleanupProofCalls).toEqual([itemId, itemId]);
     const testFinished = h.ledger
@@ -3277,6 +3474,8 @@ describe("createCrew", () => {
           testRuns === 1
             ? { exitCode: 1, stdout: "", stderr: "test failed", timedOut: false }
             : { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+      } else {
+        h.workspace.runResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
       }
       return originalRun(item, command, timeoutMs, env);
     };
