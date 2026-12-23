@@ -571,18 +571,18 @@ describe("loadShiftConfig", () => {
 
   it("loads the repository shift.json with the four targets in order", () => {
     const loaded = loadShiftConfig(join(process.cwd(), "shift.json"));
-    expect(loaded.config.nightHours).toBe(8);
+    expect(loaded.config.nightHours).toBe(6.5);
     expect(loaded.config.targets).toEqual([
       "night-shift.mathjs.json",
+      "night-shift.knex.json",
       "night-shift.nodemailer.json",
-      "night-shift.config.json",
-      "night-shift.knex.json"
+      "night-shift.config.json"
     ]);
     expect(loaded.targets.map((target) => target.config.target.repo)).toEqual([
       "mathjs",
+      "knex",
       "nodemailer",
-      "moment",
-      "knex"
+      "moment"
     ]);
   });
 

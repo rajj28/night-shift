@@ -1,9 +1,9 @@
 {
-  "nightHours": 8,
+  "nightHours": 6.5,
   "targets": [
     "night-shift.mathjs.json",
+    "night-shift.knex.json",
     "night-shift.nodemailer.json",
-    "night-shift.config.json",
-    "night-shift.knex.json"
+    "night-shift.config.json"
   ]
 }

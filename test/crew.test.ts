@@ -4598,7 +4598,10 @@ describe("credit guard", () => {
     const h = setupHarness({ issues: [defaultIssues()[0]!] });
     let testRuns = 0;
     h.workspace.onRun = (_item, command) => {
-      if (command !== "npm test") return;
+      if (command !== "npm test") {
+        h.workspace.runResult = { exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+        return;
+      }
       testRuns += 1;
       h.workspace.runResult =
         testRuns === 1
