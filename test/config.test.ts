@@ -323,15 +323,15 @@ describe("loadConfig", () => {
       expect(mathjs.rules.allow).toContain(rule);
     }
     expect(mathjs.reports?.map((report) => report.number)).toEqual([
-      3829, 3854, 3765, 3777, 3888, 3813, 3787,
+      2518, 2967, 3839, 3726, 3813, 3787,
       3883, 3729, 3754, 3862, 3849, 3890, 1724, 3820, 3766
     ]);
     expect(mathjs.reports?.[0]).toEqual({
-      number: 3829,
+      number: 2518,
       project: "mathjs",
-      title: "isPrime calls some large composite numbers prime",
-      file: "src/function/utils/isPrime.js",
-      symptom: expect.stringContaining("math.isPrime")
+      title: "temperatures in different units never compare as equal",
+      file: "src/function/relational/compareUnits.js",
+      symptom: expect.stringContaining("math.equal")
     });
     expect(mathjs.triage).toEqual({
       repo: "josdejong/mathjs",

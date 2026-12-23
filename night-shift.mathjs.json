@@ -64,39 +64,32 @@
   },
   "reports": [
     {
-      "number": 3829,
+      "number": 2518,
       "project": "mathjs",
-      "title": "isPrime calls some large composite numbers prime",
-      "file": "src/function/utils/isPrime.js",
-      "symptom": "math.isPrime(math.bignumber('83663917427990661188781511')) returns true, but that number is 6467763037867 * 12935526075733. It happens for BigNumbers from about 3.3e24. Known primes such as 2^89 - 1 must stay true."
+      "title": "temperatures in different units never compare as equal",
+      "file": "src/function/relational/compareUnits.js",
+      "symptom": "math.equal(math.unit('0 degC'), math.unit('273.15 K')) returns false and should be true. 100 degC and 212 degF are the same temperature, but math.equal says false and math.compare returns -1 instead of 0. math.larger(math.unit('20 degC'), math.unit('280 K')) returns false although 20 degC is 293.15 K. Comparing units without an offset (metres, inches, seconds) and two temperatures in the same unit must keep working."
     },
     {
-      "number": 3854,
+      "number": 2967,
       "project": "mathjs",
-      "title": "mode gives the wrong answer for words like constructor",
-      "file": "src/function/statistics/mode.js",
-      "symptom": "math.mode(['constructor', 'constructor', 'x']) returns ['x'] instead of ['constructor']. The same happens for 'toString', 'valueOf', 'hasOwnProperty' and '__proto__'. Ordinary strings, numbers and mixed values must keep working."
+      "title": "tanh and coth return NaN for large complex numbers",
+      "file": "src/function/trigonometry/tanh.js",
+      "symptom": "math.tanh(math.complex(1000, 1)) returns NaN. For a large positive real part it should be 1, and for a large negative real part -1. math.coth(math.complex(1000, 1)) has the same problem and the same limits. Smaller values such as math.tanh(math.complex(2, 1)) and math.tanh(math.complex(300, 1)) are right today and must stay the same."
     },
     {
-      "number": 3765,
+      "number": 3839,
       "project": "mathjs",
-      "title": "combinations returns Infinity or NaN for results that fit in a number",
-      "file": "src/plain/number/combinations.js",
-      "symptom": "math.combinations(280, 139) returns Infinity (correct: about 9.189269586344626e82), math.combinations(300, 150) returns Infinity (about 9.375970277282745e88), math.combinations(1000, 500) returns NaN (about 2.7028824094543655e299). Compare large results with a relative tolerance of 1e-10. Small results that are exact today must stay exact."
+      "title": "shape mismatch error names the wrong dimension",
+      "file": "src/utils/array.js",
+      "symptom": "math.add([[1, 2], [3, 4]], [[1, 2], [3, 4], [5, 6]]) throws, which is right, but the message says \"not possible to broadcast dimension 2 with size 2 to size 3\". Shapes (2,2) and (3,2) differ in the first dimension, so it should name dimension 1. The message always names the last dimension, whichever one is wrong."
     },
     {
-      "number": 3777,
+      "number": 3726,
       "project": "mathjs",
-      "title": "gamma and factorial return Infinity for a BigNumber that is not a number",
-      "file": "src/function/probability/gamma.js",
-      "symptom": "math.gamma(math.bignumber(NaN)) and math.factorial(math.bignumber(NaN)) return Infinity; both must be NaN, as they are for plain numbers. Infinity must stay Infinity and -Infinity must stay NaN."
-    },
-    {
-      "number": 3888,
-      "project": "mathjs",
-      "title": "3 nm becomes 0 m when the value is a Fraction",
-      "file": "src/type/unit/Unit.js",
-      "symptom": "math.unit(math.fraction(3), 'nm').toNumeric('m') returns Fraction 0 (correct: 3/1000000000); math.unit(math.fraction(3), 'm').toNumeric('nm') throws 'Division by Zero' (correct: 3000000000); 1 nm equals 2 nm. Larger prefixes such as 'um' work, and number and BigNumber values work."
+      "title": "and, bitAnd and nullish crash in the parser when an argument is missing",
+      "file": "src/expression/transform/and.transform.js",
+      "symptom": "math.evaluate('and(true)'), math.evaluate('and()'), math.evaluate('bitAnd(1)'), math.evaluate('bitOr(1)') and math.evaluate('nullish()') throw \"Cannot read properties of undefined (reading 'compile')\". They should throw the normal \"Too few arguments\" error that math.and(true) gives in JavaScript. Calls with enough arguments must keep working, and must keep skipping the arguments they don't need."
     },
     {
       "number": 3813,
