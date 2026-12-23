@@ -67,7 +67,7 @@ const INVESTIGATOR_INSTRUCTIONS = [
   "- Reply with only the JSON object, no prose."
 ].join("\n");
 
-interface CallState {
+export interface CallState {
   calls: number;
   toolCalls: number;
   usage?: TokenUsage;
@@ -113,15 +113,15 @@ interface ParsedBriefError {
 
 type ParsedBrief = ParsedBriefOk | ParsedBriefError;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function toNumber(value: number | undefined): number {
+export function toNumber(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
@@ -135,7 +135,7 @@ function numberField(record: JsonObject, key: string): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function readString(value: unknown): string | undefined {
+export function readString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
@@ -145,12 +145,12 @@ function readStringArray(value: unknown): string[] | undefined {
   return value as string[];
 }
 
-function redactExact(text: string, key: string | undefined): string {
+export function redactExact(text: string, key: string | undefined): string {
   if (key === undefined || key === "") return text;
   return text.split(key).join("[redacted]");
 }
 
-function redactKnown(text: string): string {
+export function redactKnown(text: string): string {
   let value = text;
   for (const pattern of KNOWN_TOKEN_PATTERNS) value = value.replace(pattern, "[redacted]");
   return value;
@@ -164,7 +164,7 @@ function truncateAtWord(text: string, maxChars: number): string {
   return `${base.trimEnd()}...`;
 }
 
-function cleanLine(text: string, key: string | undefined, maxChars: number): string {
+export function cleanLine(text: string, key: string | undefined, maxChars: number): string {
   const clean = redactKnown(redactExact(text, key))
     .replace(/[\u0000-\u001f\u007f\s]+/g, " ")
     .trim();
@@ -200,6 +200,14 @@ function isAbsoluteInput(inputPath: string): boolean {
     inputPath.startsWith("\\") ||
     /^[A-Za-z]:/.test(inputPath)
   );
+}
+
+export async function resolveWorktreeFile(
+  rootReal: string,
+  inputPath: string
+): Promise<string | undefined> {
+  const resolved = await resolveWorktreePath(rootReal, inputPath);
+  return resolved.ok && resolved.isFile ? resolved.relativePath : undefined;
 }
 
 async function resolveWorktreePath(rootReal: string, inputPath: string): Promise<PathResult> {
@@ -530,11 +538,24 @@ function listRelatedTestsToolDefinition(
   });
 }
 
+export function createReadOnlyTools(
+  rootReal: string,
+  signal: AbortSignal,
+  key: string | undefined,
+  state: CallState
+): ToolDefinition[] {
+  return [
+    readFileToolDefinition(rootReal, signal, key, state),
+    searchTextToolDefinition(rootReal, signal, key, state),
+    listRelatedTestsToolDefinition(rootReal, signal, key, state)
+  ];
+}
+
 function hasUsageNumbers(usage: ModelUsage): boolean {
   return [usage.inputTokens, usage.outputTokens, usage.reasoningTokens, usage.totalTokens, usage.cacheReadInputTokens, usage.cacheWriteInputTokens].some((value) => typeof value === "number" && Number.isFinite(value));
 }
 
-function addUsage(
+export function addUsage(
   total: TokenUsage | undefined,
   usage: ModelUsage | undefined
 ): TokenUsage | undefined {
@@ -553,7 +574,7 @@ function addUsage(
   };
 }
 
-interface UsageMeta {
+export interface UsageMeta {
   provider: string;
   model: string;
   backup?: string;
@@ -586,7 +607,7 @@ function withCost(usage: TokenUsage, meta: UsageMeta): TokenUsage {
   return result;
 }
 
-function finalUsage(
+export function finalUsage(
   accumulated: TokenUsage | undefined,
   outUsage: ModelUsage | undefined,
   meta: UsageMeta
@@ -602,7 +623,7 @@ function finalUsage(
   return withCost(usage, meta);
 }
 
-function wrapProvider(inner: ModelProvider, limit: number, state: CallState): ModelProvider {
+export function wrapProvider(inner: ModelProvider, limit: number, state: CallState): ModelProvider {
   return {
     id: inner.id,
     supports: inner.supports,
@@ -633,7 +654,7 @@ function extractFence(text: string): string | null {
   return text.slice(pos, end);
 }
 
-function extractJson(content: string): string | null {
+export function extractJson(content: string): string | null {
   const trimmed = content.trim();
   if (trimmed === "") return null;
   const fenced = extractFence(trimmed);
@@ -641,7 +662,7 @@ function extractJson(content: string): string | null {
   return trimmed;
 }
 
-function contentToString(content: string | ContentPart[]): string {
+export function contentToString(content: string | ContentPart[]): string {
   if (typeof content === "string") return content;
   return content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
@@ -996,9 +1017,9 @@ async function investigate(
     const rootReal = await fs.realpath(request.workspace.path);
     const provider = wrapProvider(baseProvider, invConfig.maxModelCalls, state);
     const tools = new ToolRegistry();
-    tools.register(readFileToolDefinition(rootReal, controller.signal, key, state));
-    tools.register(searchTextToolDefinition(rootReal, controller.signal, key, state));
-    tools.register(listRelatedTestsToolDefinition(rootReal, controller.signal, key, state));
+    for (const definition of createReadOnlyTools(rootReal, controller.signal, key, state)) {
+      tools.register(definition);
+    }
     const providers = new ProviderRegistry();
     providers.register(provider);
     const investigatorAgent = agent({

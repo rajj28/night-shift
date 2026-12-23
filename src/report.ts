@@ -5,6 +5,7 @@ import { openLedger } from "./ledger.ts";
 import { compareStrings } from "./queue.ts";
 import { describeNightEvent, formatDuration, readNightEvents, type NightEvent } from "./night-log.ts";
 import { collectBugsProven } from "./proof.ts";
+import { renderTriageSection } from "./triage.ts";
 import {
   NOT_RECORDED,
   buildMorningReport,
@@ -506,6 +507,8 @@ function buildShiftMorningReport(
   if (modelSection !== "") parts.push(modelSection, "");
   const proofSection = renderBugsProvenSection({ lines: bugsLines, provenCount, hasResults: hasProofResults });
   if (proofSection !== "") parts.push(proofSection, "");
+  const triageSection = renderTriageSection(allEvents);
+  if (triageSection !== "") parts.push(triageSection, "");
   const wrongLines = [
     ...data.flatMap((entry) => renderFailureEntries(entry.events, entry.repo)),
     ...renderTargetFailureEntries(shiftEvents, targets),
@@ -680,6 +683,29 @@ function describeLedgerEvent(event: LedgerEvent): string {
       const reason = firstString(data, ["reason"]);
       if (data.ok === true) return `main provider works for ${role}`;
       return `main provider still failing for ${role}${reason === null ? "" : `: ${reason}`}`;
+    }
+    case "triage.started": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const total = firstNumber(data, ["total"]);
+      return `triage started for ${repo}${total === null ? "" : `: ${total} open bug reports`}`;
+    }
+    case "triage.batch": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const numbers = Array.isArray(data.numbers) ? data.numbers.length : 0;
+      return `triage sorted ${numbers} bug report${numbers === 1 ? "" : "s"} for ${repo}`;
+    }
+    case "triage.finished": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const reason = firstString(data, ["reason"]);
+      if (data.stopped === true) {
+        return `triage stopped for ${repo}${reason === null ? "" : `: ${reason}`}`;
+      }
+      return `triage finished for ${repo}`;
+    }
+    case "triage.note": {
+      const repo = firstString(data, ["repo"]) ?? "the repo";
+      const reason = firstString(data, ["reason"]);
+      return `triage note for ${repo}${reason === null ? "" : `: ${reason}`}`;
     }
     default:
       return event.kind;

@@ -20,7 +20,8 @@ import type {
   SonarScanMode,
   TargetConfig,
   TirionConfig,
-  TirionProfile
+  TirionProfile,
+  TriageConfig
 } from "./types.ts";
 
 declare module "./types.ts" {
@@ -281,6 +282,21 @@ function parseInvestigator(value: unknown): InvestigatorConfig {
   return { baseUrl, maxModelCalls, timeoutMs };
 }
 
+function parseTriage(value: unknown): TriageConfig {
+  const raw = requireRecord(value, "triage");
+  const repo = requireString(raw.repo, "triage.repo");
+  const parts = repo.split("/");
+  if (parts.length !== 2 || parts.some((part) => part.trim() === "" || /\s/.test(part))) {
+    fail("triage.repo must be owner/name");
+  }
+  const label = requireString(raw.label, "triage.label");
+  const max = requireNumber(raw.max, "triage.max", 1);
+  if (!Number.isInteger(max) || max > 100) {
+    fail("triage.max must be an integer between 1 and 100");
+  }
+  return { repo, label, max };
+}
+
 function parseProof(value: unknown, rules: RulesConfig): ProofConfig {
   const raw = requireRecord(value, "proof");
   const proofRules = requireStringArray(raw.rules, "proof.rules");
@@ -452,6 +468,7 @@ export function loadConfig(path: string): Config {
   const investigator =
     raw.investigator === undefined ? undefined : parseInvestigator(raw.investigator);
   const fallback = raw.fallback === undefined ? undefined : parseFallback(raw.fallback);
+  const triage = raw.triage === undefined ? undefined : parseTriage(raw.triage);
   return {
     target: parseTarget(raw.target),
     github: parseGithub(raw.github),
@@ -464,6 +481,7 @@ export function loadConfig(path: string): Config {
     ...(reports !== undefined ? { reports } : {}),
     ...(investigator !== undefined ? { investigator } : {}),
     ...(fallback !== undefined ? { fallback } : {}),
+    ...(triage !== undefined ? { triage } : {}),
     paths: parsePaths(raw.paths)
   };
 }

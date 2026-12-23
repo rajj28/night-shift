@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { eventData, extractRepeated, extractSonar, firstNumber, firstString, isRecord } from "./story.ts";
+import { triageCountsFromEvents } from "./triage.ts";
 import type { LedgerEvent } from "./types.ts";
 import type {
   CreditAlertView,
@@ -883,6 +884,7 @@ export function buildView(raw: RawNight, until?: string): NightView | null {
     restarts: buildRestarts(raw, shiftEvents, runs),
     credits: extractCredits(runs),
     switches: extractSwitches(runs),
+    triage: triageCountsFromEvents(runs.flatMap((run) => run.events)),
     repeatedSteps: repeatedSteps(raw, runs),
     unreadableLines: raw.unreadable
   };

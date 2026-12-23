@@ -266,6 +266,64 @@ describe("runDesk", () => {
     expect(readdirSync(join(f.nightDir, "desk")).sort(compareStrings)).toEqual(["outbox.jsonl"]);
   });
 
+  it("shows one line with the triage counts in the finished note", async () => {
+    const f = await setup();
+    const ledgerPath = join(f.nightDir, "ledger.jsonl");
+    const existing = readFileSync(ledgerPath, "utf8");
+    const triageEvents = [
+      {
+        ts: "2026-01-01T22:11:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.started",
+        data: {
+          repo: "josdejong/mathjs",
+          reports: [
+            { number: 1, title: "one" },
+            { number: 2, title: "two" }
+          ],
+          picked: []
+        }
+      },
+      {
+        ts: "2026-01-01T22:12:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.batch",
+        data: {
+          repo: "josdejong/mathjs",
+          numbers: [1, 2],
+          reports: [
+            { number: 1, title: "one" },
+            { number: 2, title: "two" }
+          ],
+          answers: [
+            { number: 1, kind: "ready", file: "src/a.js", severity: "wrong result", why: "Wrong." },
+            { number: 2, kind: "not-a-bug", severity: "other", why: "Expected." }
+          ],
+          modelCalls: 1,
+          toolCalls: 0,
+          durationMs: 1
+        }
+      },
+      {
+        ts: "2026-01-01T22:13:00.000Z",
+        runId: "night-1",
+        agent: "triage",
+        kind: "triage.finished",
+        data: { repo: "josdejong/mathjs", total: 2, stopped: false }
+      }
+    ];
+    writeFileSync(ledgerPath, `${existing}${triageEvents.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    const c = clock();
+    const logs: string[] = [];
+    expect(await runDesk(deskOptions(f, c, logs, { once: true }))).toBe(0);
+    const end = f.slackState.posts.find((post) => post.text.includes("Night shift finished"));
+    expect(end?.text).toContain(
+      "Bug reports sorted: ready 1, duplicate 0, needs-info 0, not-a-bug 1, not sorted 0"
+    );
+  });
+
   it("retries Slack 429 with Retry-After and 500 later without ending", async () => {
     const f = await setup({ slackFailNext: [429, 500] });
     const c = clock();

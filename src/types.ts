@@ -20,7 +20,8 @@ export type AgentName =
   | "investigator"
   | "coder"
   | "gatekeeper"
-  | "night-editor";
+  | "night-editor"
+  | "triage";
 
 export type LedgerKind =
   | "step.started"
@@ -40,7 +41,11 @@ export type LedgerKind =
   | "scan.finished"
   | "model.switch"
   | "model.skip"
-  | "model.probe";
+  | "model.probe"
+  | "triage.started"
+  | "triage.batch"
+  | "triage.finished"
+  | "triage.note";
 
 export interface ItemMessage {
   line: number;
@@ -175,6 +180,83 @@ export interface CreditsConfig {
   currency: "INR";
 }
 
+export interface TriageConfig {
+  repo: string;
+  label: string;
+  max: number;
+}
+
+export interface BugReport {
+  number: number;
+  title: string;
+  body: string;
+}
+
+export type TriageKind = "ready" | "duplicate" | "needs-info" | "not-a-bug";
+
+export type TriageSeverity = "wrong result" | "crash" | "other";
+
+export type TriageDisplayKind = TriageKind | "not sorted";
+
+export interface TriageAnswer {
+  number: number;
+  kind: TriageKind;
+  duplicateOf?: number;
+  file?: string;
+  severity: TriageSeverity;
+  why: string;
+}
+
+export interface TriageReportResult {
+  number: number;
+  title: string;
+  kind: TriageDisplayKind;
+  duplicateOf?: number;
+  file?: string;
+  severity?: TriageSeverity;
+  why?: string;
+  pickedByPerson?: boolean;
+  result?: string;
+}
+
+export interface TriageCounts {
+  ready: number;
+  duplicate: number;
+  "needs-info": number;
+  "not-a-bug": number;
+  "not sorted": number;
+}
+
+export interface TriageBatchRequest {
+  reports: BugReport[];
+  root: string;
+  provider?: AgentProviderSelection;
+  signal?: AbortSignal;
+}
+
+export interface TriageBatchResult {
+  ok: boolean;
+  answers?: unknown[];
+  reason?: string;
+  serviceProblem?: boolean;
+  modelCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  usage?: TokenUsage;
+}
+
+export interface TriageReaderPort {
+  /** Read open bug reports from the configured repo. GET only. */
+  listReports(): Promise<BugReport[]>;
+}
+
+export interface TriageAgentPort {
+  /** Run the triage agent on one small batch of reports. */
+  triageBatch(request: TriageBatchRequest): Promise<TriageBatchResult>;
+}
+
+export interface TriagePort extends TriageReaderPort, TriageAgentPort {}
+
 export interface FallbackCoderConfig {
   configSet: string;
   model: string;
@@ -255,6 +337,7 @@ export interface Config {
   reports?: ReportConfig[];
   investigator?: InvestigatorConfig;
   fallback?: FallbackConfig[];
+  triage?: TriageConfig;
   paths: PathsConfig;
 }
 
@@ -598,6 +681,8 @@ export interface CrewDeps {
   creditLedgers?: () => LedgerEvent[][];
   /** Backup model availability and main provider probes. */
   fallback?: FallbackPort;
+  /** Read and sort open bug reports beside the normal work. */
+  triage?: TriagePort;
 }
 
 export interface CrewResult {

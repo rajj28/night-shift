@@ -58,6 +58,7 @@ import {
 } from "./queue.ts";
 import { writeMorningReport } from "./report.ts";
 import { appendLine, readJson, writeJsonAtomic } from "./store.ts";
+import { runTriage } from "./triage.ts";
 import { childEnv, RefusedError } from "./worktree.ts";
 import type {
   AgentName,
@@ -3461,13 +3462,40 @@ async function runNight(
   await refreshQueueFromSonar(deps, runId);
   const lessons = lessonsFor(deps, runId);
   await reconcileLessons(deps, runId, lessons);
+  const triageController = new AbortController();
+  if (deps.config.triage !== undefined && deps.triage !== undefined) {
+    const triagePort = deps.triage;
+    void runTriage({
+      config: deps.config,
+      ledger: deps.ledger,
+      port: triagePort,
+      runId,
+      now,
+      provider: agentsProviderFor(deps),
+      signal: triageController.signal
+    }).catch((error) => {
+      if (triageController.signal.aborted) return;
+      deps.ledger.append({
+        ts: now().toISOString(),
+        runId,
+        agent: "triage",
+        kind: "triage.note",
+        data: {
+          repo: deps.config.triage?.repo ?? "",
+          reason: shortReason(errorMessage(error))
+        }
+      });
+    });
+  }
   let loop: LoopResult;
   try {
     loop = await runLoop(deps, runId, options, nightEnd, nightNow, lessons);
   } catch (error) {
+    triageController.abort();
     await logCrewError(deps, runId, error, now);
     throw error;
   }
+  triageController.abort();
   return finishRun(deps, runId, options, loop, now);
 }
 

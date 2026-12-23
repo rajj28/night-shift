@@ -171,6 +171,11 @@ function endNote(view: NightView, options: NoteOptions): Note {
   if (options.headline !== undefined && options.headline !== null && options.headline !== "") {
     lines.push(slackText(options.headline, 300));
   }
+  if (view.triage !== null) {
+    lines.push(
+      `Bug reports sorted: ready ${view.triage.ready}, duplicate ${view.triage.duplicate}, needs-info ${view.triage["needs-info"]}, not-a-bug ${view.triage["not-a-bug"]}, not sorted ${view.triage["not sorted"]}`
+    );
+  }
   if (options.reportUrl !== undefined && options.reportUrl !== "") {
     const url = options.reportUrl.replaceAll("{night}", encodeURIComponent(view.id));
     const host = hostOf(url);

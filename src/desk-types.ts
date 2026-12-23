@@ -87,6 +87,8 @@ export interface ModelSwitchView {
   reason: string;
 }
 
+import type { TriageCounts } from "./types.ts";
+
 export interface NightView {
   id: string;
   dir: string;
@@ -105,6 +107,7 @@ export interface NightView {
     outages: CreditOutageView[];
   };
   switches: ModelSwitchView[];
+  triage: TriageCounts | null;
   /** Finished steps or merges that happened again; null when the log can't prove it either way. */
   repeatedSteps: number | null;
   unreadableLines: number;

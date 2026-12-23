@@ -39,6 +39,9 @@ import type {
   ScanResult,
   SonarIssue,
   SonarPort,
+  TriageBatchRequest,
+  TriageBatchResult,
+  TriagePort,
   Workspace,
   WorkspacePort
 } from "../src/types.ts";
@@ -377,6 +380,34 @@ class FakeScan implements ScanPort {
     this.onBranchScan?.(input);
     const custom = this.branchResultFor?.(input);
     return { ...(custom ?? this.branchResult), sha: input.sha };
+  }
+}
+
+class FakeTriage implements TriagePort {
+  reports = [{ number: 9999, title: "ready report", body: "body" }];
+  listError?: unknown;
+  batchResult: TriageBatchResult = {
+    ok: true,
+    answers: [
+      { number: 9999, kind: "ready", file: "src/lib/a.js", severity: "wrong result", why: "Wrong." }
+    ],
+    modelCalls: 1,
+    toolCalls: 0,
+    durationMs: 1,
+    usage: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costInr: 0.01 }
+  };
+  batchCalls: TriageBatchRequest[] = [];
+  hang = false;
+
+  async listReports() {
+    if (this.listError !== undefined) throw this.listError;
+    return this.reports.map((report) => ({ ...report }));
+  }
+
+  async triageBatch(request: TriageBatchRequest): Promise<TriageBatchResult> {
+    this.batchCalls.push(request);
+    if (this.hang) return new Promise<TriageBatchResult>(() => undefined);
+    return { ...this.batchResult };
   }
 }
 
@@ -2800,6 +2831,68 @@ describe("createCrew", () => {
       .find((event) => event.kind === "step.finished" && event.step === "guard");
     expect(guardFinished?.data?.ok).toBe(false);
     expect((guardFinished?.data?.findings as string[]).join(" ")).toContain("file outside item");
+  });
+
+  it("finishes the night normally while triage hangs", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+    const triage = new FakeTriage();
+    triage.hang = true;
+    h.deps.triage = triage;
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(triage.batchCalls).toHaveLength(1);
+    expect(existsSync(join(h.runDir, "MORNING.md"))).toBe(true);
+  });
+
+  it("never starts a fix for a ready triage report", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+    const triage = new FakeTriage();
+    h.deps.triage = triage;
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(h.queue.list().some((item) => item.id === "reported-bug-9999")).toBe(false);
+    expect(h.coder.calls).toHaveLength(1);
+    expect(h.ledger.read().some((event) => event.kind === "triage.finished")).toBe(true);
+  });
+
+  it("logs a note and carries on when triage reports cannot be read", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+    const triage = new FakeTriage();
+    triage.listError = new Error("HTTP 503");
+    h.deps.triage = triage;
+
+    const result = await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+
+    expect(result.merged).toEqual(["javascript-s7773-src-lib-a-js"]);
+    expect(
+      h.ledger
+        .read()
+        .some(
+          (event) =>
+            event.kind === "triage.note" && String(event.data?.reason).includes("could not read bug reports")
+        )
+    ).toBe(true);
+  });
+
+  it("counts triage usage in the morning report totals", async () => {
+    const h = setupHarness({ issues: [defaultIssues()[0]!] });
+    h.config.triage = { repo: "josdejong/mathjs", label: "bug", max: 60 };
+    h.deps.triage = new FakeTriage();
+
+    await createCrew(h.deps, crewOptions(h, 1)).run(h.runId);
+
+    const markdown = writeMorningReport(h.runDir);
+    expect(markdown).toContain("- Input tokens: 110");
+    expect(markdown).toContain("- Cached input tokens: 11");
+    expect(markdown).toContain("- Output tokens: 22");
+    expect(markdown).toContain("- Cost: 0.02 INR");
   });
 
   it("counts the investigate usage in the morning report totals", async () => {

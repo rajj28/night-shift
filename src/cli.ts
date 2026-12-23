@@ -16,6 +16,7 @@ import { createScan } from "./scan.ts";
 import { createSonar } from "./sonar.ts";
 import { readJson, writeJsonAtomic } from "./store.ts";
 import { createTirionCoder } from "./coder.ts";
+import { createTriage } from "./triage.ts";
 import { createWorkspace, runBaselineCheck, type BaselineCommandResult } from "./worktree.ts";
 import {
   checkShift,
@@ -43,6 +44,7 @@ import type {
   LedgerEvent,
   ScanPort,
   SonarPort,
+  TriagePort,
   WorkspacePort
 } from "./types.ts";
 
@@ -54,6 +56,7 @@ export interface CliPorts {
   investigator?: InvestigatorPort;
   scan?: ScanPort;
   fallback?: FallbackPort;
+  triage?: TriagePort;
 }
 
 export interface CliRunOptions {
@@ -257,9 +260,13 @@ function buildDeps(
       ? createOmegaInvestigator(config)
       : undefined);
   const scan = options.ports?.scan ?? createScan(config);
+  const triage =
+    options.ports?.triage ??
+    (config.triage !== undefined && options.ports?.coder === undefined ? createTriage(config) : undefined);
   const deps: CrewDeps = { config, ledger, queue, sonar, forge, workspace, coder, scan };
   if (investigator !== undefined) deps.investigator = investigator;
   if (options.ports?.fallback !== undefined) deps.fallback = options.ports.fallback;
+  if (triage !== undefined) deps.triage = triage;
   if (options.now !== undefined) deps.now = options.now;
   return deps;
 }

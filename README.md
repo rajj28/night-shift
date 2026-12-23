@@ -15,6 +15,7 @@ The default shift in `shift.json` covers four forks, in this order: mathjs (`nig
 | Coder | Runs Tirion headless in the item's worktree to make the fix. | Gatekeeper |
 | Gatekeeper | Checks the diff, runs tests and lint, commits and pushes, opens or finds the pull request, waits for the SonarQube gate on the pushed commit, and merges only when it is green. | Dispatcher (merged or needs-you), Coder (retry with findings), Night Editor (report) |
 | Night Editor | Writes the morning report from the run ledger only. | Nobody |
+| Triage desk | Reads the project's open bug reports once a night, checks each against the code with the Investigator's read-only tools, and sorts them into ready, duplicate, needs-info and not-a-bug for the morning report; it never starts a fix. | Nobody |
 
 Tirion makes every code change to the target repository. No other agent writes code.
 

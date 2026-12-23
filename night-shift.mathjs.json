@@ -175,6 +175,11 @@
       "symptom": "zeta(-6) returns 0.000108 and zeta(-8) returns 0.1003, both must be 0; zeta(-7.5) returns 0.02228, correct 0.00326903957260022; zeta(-9.0686) returns 3.2065, correct -0.00775027580602894."
     }
   ],
+  "triage": {
+    "repo": "josdejong/mathjs",
+    "label": "bug",
+    "max": 60
+  },
   "investigator": {
     "baseUrl": "https://api.sarvam.ai/v2"
   },

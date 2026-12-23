@@ -3,6 +3,7 @@ import { creditWaitMs, creditsFromEvents, estimateCredits } from "./credits.ts";
 import { collectBugsProven } from "./proof.ts";
 import { isInfrastructureProblem, lessonKey } from "./lessons.ts";
 import { formatDuration } from "./night-log.ts";
+import { renderTriageSection } from "./triage.ts";
 import type { CreditsConfig, LedgerEvent } from "./types.ts";
 
 export const NOT_RECORDED = "not recorded";
@@ -1572,6 +1573,8 @@ export function buildMorningReport(events: LedgerEvent[], runId: string): string
   if (proofSection !== "") {
     parts.push(proofSection, "");
   }
+  const triageSection = renderTriageSection(events);
+  if (triageSection !== "") parts.push(triageSection, "");
   const failureEntries = renderFailureEntries(events);
   const crashLine = renderCrashLine(events);
   const waitLines = renderServiceWaitLines(events);
