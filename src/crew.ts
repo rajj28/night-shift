@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -1236,6 +1237,49 @@ function findingsForAttempt(ledger: Ledger, itemId: string, attempt: number): st
   return [];
 }
 
+function diffHash(diff: string): string {
+  return createHash("sha256").update(diff).digest("hex");
+}
+
+interface EarlierTry {
+  attempt: number;
+  finding: string;
+}
+
+function earlierIdenticalTry(
+  ledger: Ledger,
+  itemId: string,
+  attempt: number,
+  hash: string
+): EarlierTry | null {
+  let earliest: number | null = null;
+  for (const event of ledger.read()) {
+    if (
+      event.kind !== "step.finished" ||
+      event.itemId !== itemId ||
+      event.step !== "guard" ||
+      event.attempt === undefined ||
+      event.attempt >= attempt ||
+      !isRecord(event.data) ||
+      event.data.diffHash !== hash
+    ) {
+      continue;
+    }
+    if (earliest === null || event.attempt < earliest) earliest = event.attempt;
+  }
+  if (earliest === null) return null;
+  const findings = findingsForAttempt(ledger, itemId, earliest + 1);
+  const finding = findings.length > 0 ? findings.join("; ") : "it failed";
+  return { attempt: earliest, finding };
+}
+
+function stuckReasonFor(deps: CrewDeps, item: Item, reason: string): string {
+  if (item.attempts <= 1) return reason;
+  const previous = findingsForAttempt(deps.ledger, item.id, item.attempts).join("; ");
+  if (previous === "" || previous !== reason) return reason;
+  return `the crew was stuck on: ${reason}`;
+}
+
 function mergedIds(ledger: Ledger): string[] {
   const ids = new Set<string>();
   for (const event of ledger.read()) {
@@ -1971,13 +2015,20 @@ async function guardStep(ctx: StepContext): Promise<StepResult> {
     }
     return { ok: false, noDiff: true, findings: ["no diff produced"], error: "no diff produced" };
   }
+  const hash = diffHash(diff);
+  const earlier = earlierIdenticalTry(deps.ledger, item.id, ctx.attempt, hash);
+  if (earlier !== null) {
+    const finding = `this is the same change as try ${earlier.attempt}, which failed because: ${earlier.finding}; take a different approach`;
+    return { ok: false, findings: [finding], changedLines: 0, files: [], diffHash: hash };
+  }
   const allowedFiles = allowedFilesFor(deps, item);
   const result = checkDiff(diff, item, deps.config.limits, deps.config.proof, allowedFiles);
   return {
     ok: result.ok,
     findings: result.findings,
     changedLines: result.changedLines,
-    files: result.files
+    files: result.files,
+    diffHash: hash
   };
 }
 
@@ -2024,7 +2075,7 @@ async function testStep(ctx: StepContext): Promise<StepResult> {
   const coverageDir = coverageDirFor(deps.config, item.id);
   rmSync(coverageDir, { recursive: true, force: true });
   mkdirSync(coverageDir, { recursive: true });
-  const commandsToRun = [deps.config.commands.test, deps.config.commands.lint].filter(
+  const commandsToRun = [deps.config.commands.lint, deps.config.commands.test].filter(
     (command) => command.trim() !== ""
   );
   let testPassed = false;
@@ -2986,7 +3037,8 @@ async function handleStepOutcome(
   }
   const failureAgent: AgentName =
     step === "code" ? "coder" : step === "review" ? "reviewer" : "gatekeeper";
-  return { kind: "done", outcome: await markNeedsYou(deps, runId, item, reason, failureAgent) };
+  const finalReason = stuckReasonFor(deps, item, reason);
+  return { kind: "done", outcome: await markNeedsYou(deps, runId, item, finalReason, failureAgent) };
 }
 
 async function processItem(
