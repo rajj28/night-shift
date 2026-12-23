@@ -1,0 +1,4 @@
+{"ts":"2026-12-23T10:55:10.217Z","shiftId":"shift-20261223T105510","kind":"night.started","data":{"pid":1955,"by":"hand"}}
+{"ts":"2026-12-23T10:55:10.226Z","shiftId":"shift-20261223T105510","kind":"night.crew-started","data":{"pid":1968,"restart":0}}
+{"ts":"2026-12-23T17:05:45.269Z","shiftId":"shift-20261223T105510","kind":"night.crew-ended","data":{"pid":1968,"exitCode":0,"signal":null,"ranMs":22235042,"known":true}}
+{"ts":"2026-12-23T17:05:45.295Z","shiftId":"shift-20261223T105510","kind":"night.finished","data":{"reason":"all targets finished"}}

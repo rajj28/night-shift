@@ -1,0 +1,161 @@
+{
+  "target": {
+    "owner": "rajj28",
+    "repo": "mathjs",
+    "branch": "develop",
+    "upstream": "josdejong/mathjs"
+  },
+  "github": {
+    "apiUrl": "https://api.github.com"
+  },
+  "sonar": {
+    "hostUrl": "https://sonarcloud.io",
+    "organization": "rajj28",
+    "projectKey": "rajj28_mathjs",
+    "scan": "crew",
+    "sources": "src",
+    "exclusions": "test/**"
+  },
+  "commands": {
+    "test": "bash -c 'npx c8 --reporter=lcovonly --reports-dir=\"$NIGHT_SHIFT_COVERAGE_DIR\" --temp-directory=\"$NIGHT_SHIFT_COVERAGE_DIR/tmp\" npm run test:src'",
+    "lint": "npx eslint --no-eslintrc -c .eslintrc.cjs --resolve-plugins-relative-to . --max-warnings 0 src/ test/ types/"
+  },
+  "rules": {
+    "allow": [
+      "javascript:S5850",
+      "javascript:S8786"
+    ],
+    "include": [
+      "src/"
+    ],
+    "exclude": [
+      "test/"
+    ]
+  },
+  "limits": {
+    "retries": 2,
+    "maxChangedLines": 200,
+    "itemTimeoutMs": 1800000,
+    "nightHours": 8
+  },
+  "tirion": {
+    "modelProfile": "sarvam",
+    "configSet": "night-shift-coder",
+    "maxModelRequests": 60,
+    "profiles": {
+      "sarvam": {
+        "provider": "sarvam",
+        "model": "deepseekv4.1-flash-1214",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 14,
+          "cachedInputPerMillion": 0.25,
+          "outputPerMillion": 55
+        }
+      }
+    }
+  },
+  "proof": {
+    "rules": [
+      "night-shift:reported-bug",
+      "javascript:S5850",
+      "javascript:S8786"
+    ],
+    "required": [
+      "javascript:S8786"
+    ],
+    "file": "test/unit-tests/night-shift/{id}.test.js",
+    "command": "npx mocha --exit -t 60000 {file}",
+    "hint": "Mocha tests with assert: import assert from 'assert'; import math from '../../../src/defaultInstance.js'; use describe('...', function () { it('...', function () { assert.strictEqual(...); }); }); The package is ESM, so use import, not require. For S5850, assert the boolean result for inputs that exercise the condition. For a slow regular expression, first work out which input makes it backtrack: usually a long run of characters that one part can match, followed by something that makes the overall match fail. Build it with 'x'.repeat(n) using about 200000 characters, because growth is often only quadratic and small inputs finish quickly. Check that the input reaches the expression and is not cut, trimmed or rejected first. Take Date.now() just before and after the call and assert that the difference is below 1000 ms. Keep the call synchronous if possible. You cannot run the test, so choose a larger input rather than a smaller one. Do not read files, start processes or depend on the test's folder or how it was started."
+  },
+  "reports": [
+    {
+      "number": 3782,
+      "project": "mathjs",
+      "title": "combinationsWithRep returns tiny fractions for whole-number results",
+      "file": "src/function/probability/combinationsWithRep.js",
+      "symptom": "combinationsWithRep(33, 12) returns 21090682613.000004, correct 21090682613."
+    },
+    {
+      "number": 3604,
+      "project": "mathjs",
+      "title": "lgamma returns NaN for every negative number",
+      "file": "src/plain/number/probability.js",
+      "symptom": "lgamma(-1.5) returns NaN, correct 0.860047015376481; lgamma(-0.5) returns NaN, correct 1.2655121234846454; lgamma(-2.5) returns NaN, correct -0.056243716497674054."
+    },
+    {
+      "number": 3674,
+      "project": "mathjs",
+      "title": "setUnion puts shared elements at the end",
+      "file": "src/function/set/setUnion.js",
+      "symptom": "setUnion([1, 2, 3], [3, 4]) returns [1, 2, 4, 3], correct [1, 2, 3, 4]."
+    },
+    {
+      "number": 3563,
+      "project": "mathjs",
+      "title": "adding two percentages is read as a modulo",
+      "file": "src/expression/parse.js",
+      "symptom": "evaluate('10% + 20%') returns 0, correct 0.3."
+    },
+    {
+      "number": 1905,
+      "project": "mathjs",
+      "title": "help(not) throws a syntax error",
+      "file": "src/expression/parse.js",
+      "symptom": "evaluate('help(not)') throws 'Value expected (char 9)', correct: it returns the help page of the not function, as evaluate('help(and)') does for and."
+    }
+  ],
+  "triage": {
+    "repo": "josdejong/mathjs",
+    "label": "bug",
+    "max": 60
+  },
+  "investigator": {
+    "baseUrl": "https://api.sarvam.ai/v2"
+  },
+  "fallback": [
+    {
+      "name": "claude-code",
+      "coder": {
+        "configSet": "night-shift-coder-claude",
+        "model": "claude-haiku-5-5"
+      },
+      "agents": {
+        "kind": "claude-code",
+        "model": "claude-haiku-5-5"
+      }
+    },
+    {
+      "name": "nvidia",
+      "coder": {
+        "configSet": "night-shift-coder-nvidia",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      },
+      "agents": {
+        "kind": "chat",
+        "baseUrl": "https://integrate.api.nvidia.com/v1",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "keyEnv": "NVIDIA_API_KEY",
+        "pricing": {
+          "currency": "INR",
+          "inputPerMillion": 0,
+          "cachedInputPerMillion": 0,
+          "outputPerMillion": 0
+        }
+      }
+    }
+  ],
+  "paths": {
+    "stateDir": "state/mathjs",
+    "runsDir": "runs",
+    "worktreesDir": ".worktrees",
+    "targetDir": "../mathjs-fork",
+    "linkNodeModules": true
+  }
+}
