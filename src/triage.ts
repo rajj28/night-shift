@@ -776,10 +776,8 @@ export function escapeTriageText(text: string): string {
   const html = collapsed
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-  return html.replace(/[\\`*_{}\[\]()#!|~>]/g, "\\$&");
+    .replace(/>/g, "&gt;");
+  return html.replace(/[\\`*_{}\[\]()#!|~>@]/g, "\\$&");
 }
 
 const KIND_ORDER: Record<TriageDisplayKind, number> = {
@@ -796,8 +794,12 @@ const SEVERITY_ORDER: Record<TriageSeverity, number> = {
   other: 2
 };
 
+const MAX_VISIBLE_TRIAGE_ROWS = 10;
+
 function sortTriageResults(reports: TriageReportResult[]): TriageReportResult[] {
   return [...reports].sort((a, b) => {
+    const pickedDiff = Number(b.pickedByPerson === true) - Number(a.pickedByPerson === true);
+    if (pickedDiff !== 0) return pickedDiff;
     const kindDiff = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
     if (kindDiff !== 0) return kindDiff;
     const sevA = a.severity !== undefined ? SEVERITY_ORDER[a.severity] : 3;
@@ -822,6 +824,12 @@ function renderTriageRow(report: TriageReportResult): string {
   return `| ${number} | ${title} | ${kind} | ${file} | ${why} |`;
 }
 
+function renderTriageTable(reports: TriageReportResult[]): string[] {
+  const lines = ["| Number | Title | Kind | Likely file | Why |", "|---|---|---|---|---|"];
+  for (const report of reports) lines.push(renderTriageRow(report));
+  return lines;
+}
+
 /** Render the "Bug reports sorted" section from the ledger only. */
 export function renderTriageSection(events: LedgerEvent[]): string {
   const groups = extractTriageResults(events);
@@ -831,12 +839,20 @@ export function renderTriageSection(events: LedgerEvent[]): string {
     if (groups.length > 1) lines.push(`### ${escapeTriageText(group.repo)}`, "");
     if (group.reports.length > 0) {
       lines.push(triageCountsLine(group.reports), "");
-      lines.push("| Number | Title | Kind | Likely file | Why |");
-      lines.push("|---|---|---|---|---|");
-      for (const report of sortTriageResults(group.reports)) {
-        lines.push(renderTriageRow(report));
-      }
+      const sorted = sortTriageResults(group.reports);
+      const visible = sorted.slice(0, MAX_VISIBLE_TRIAGE_ROWS);
+      const rest = sorted.slice(MAX_VISIBLE_TRIAGE_ROWS);
+      lines.push(...renderTriageTable(visible));
       lines.push("");
+      if (rest.length > 0) {
+        lines.push("<details>");
+        lines.push(`<summary>All ${sorted.length} sorted reports</summary>`);
+        lines.push("");
+        lines.push(...renderTriageTable(rest));
+        lines.push("");
+        lines.push("</details>");
+        lines.push("");
+      }
     }
     const notes = [...group.notes];
     if (group.stopped && group.reason !== undefined && !notes.includes(group.reason)) {

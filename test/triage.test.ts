@@ -16,10 +16,12 @@ import {
 import type {
   BugReport,
   Config,
+  LedgerEvent,
   TriageBatchRequest,
   TriageBatchResult,
   TriageConfig,
-  TriagePort
+  TriagePort,
+  TriageReportResult
 } from "../src/types.ts";
 
 const dirs: string[] = [];
@@ -127,6 +129,49 @@ function reports(count: number): BugReport[] {
     title: `report ${index + 1}`,
     body: "body"
   }));
+}
+
+function triageEvents(results: TriageReportResult[], picked: number[] = []): LedgerEvent[] {
+  const ts = "2026-01-01T00:00:00.000Z";
+  const reports = results.map((result) => ({ number: result.number, title: result.title }));
+  return [
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.started",
+      data: { repo: "josdejong/mathjs", label: "bug", max: 60, total: results.length, reports, picked }
+    },
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.batch",
+      data: {
+        repo: "josdejong/mathjs",
+        numbers: results.map((result) => result.number),
+        reports,
+        answers: results.map((result) => ({
+          number: result.number,
+          kind: result.kind,
+          ...(result.duplicateOf !== undefined ? { duplicateOf: result.duplicateOf } : {}),
+          ...(result.file !== undefined ? { file: result.file } : {}),
+          ...(result.severity !== undefined ? { severity: result.severity } : {}),
+          ...(result.why !== undefined ? { why: result.why } : {})
+        })),
+        modelCalls: 1,
+        toolCalls: 0,
+        durationMs: 1
+      }
+    },
+    {
+      ts,
+      runId: "run-1",
+      agent: "triage",
+      kind: "triage.finished",
+      data: { repo: "josdejong/mathjs", total: results.length, stopped: false }
+    }
+  ];
 }
 
 describe("createTriageReader", () => {
@@ -717,5 +762,100 @@ describe("runTriage", () => {
     const section = renderTriageSection(ledger.read());
     const rows = section.split("\n").filter((line) => /^\| \d+ \|/.test(line));
     expect(rows.map((line) => line.split("|")[1]?.trim())).toEqual(["4", "3", "5", "2", "1"]);
+  });
+});
+
+describe("renderTriageSection", () => {
+  it("keeps single and double quotes readable in titles and reasons", () => {
+    const section = renderTriageSection(
+      triageEvents([
+        {
+          number: 1,
+          title: `It's a "quoted" title`,
+          kind: "ready",
+          file: "src/foo.js",
+          severity: "other",
+          why: `for strings like 'a' and "b"`
+        }
+      ])
+    );
+    expect(section).toContain(`It's a "quoted" title`);
+    expect(section).toContain(`for strings like 'a' and "b"`);
+    expect(section).not.toContain("&#39;");
+    expect(section).not.toContain("&quot;");
+    expect(section).not.toContain("\\#39");
+  });
+
+  it("keeps a hostile reason harmless", () => {
+    const section = renderTriageSection(
+      triageEvents([
+        {
+          number: 1,
+          title: "hostile",
+          kind: "ready",
+          file: "src/foo.js",
+          severity: "other",
+          why: "<script>alert(1)</script> | `code` @someone"
+        }
+      ])
+    );
+    expect(section).not.toContain("<script>");
+    expect(section).toContain("&lt;script&gt;");
+    expect(section).toContain("\\|");
+    expect(section).toContain("\\`code\\`");
+    expect(section).toContain("\\@someone");
+  });
+
+  it("shows 10 rows and puts the rest in a closed details block", () => {
+    const results: TriageReportResult[] = Array.from({ length: 59 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results));
+    const [beforeDetails = "", details = ""] = section.split("<details>");
+    const mainRows = beforeDetails.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    const detailRows = details.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(mainRows).toHaveLength(10);
+    expect(detailRows).toHaveLength(49);
+    expect(section).toContain("<summary>All 59 sorted reports</summary>");
+    expect(section).toContain("</details>");
+    expect(section).not.toContain("<details open");
+  });
+
+  it("shows picked reports first in the table", () => {
+    const results: TriageReportResult[] = Array.from({ length: 12 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results, [12]));
+    const mainRows = (section.split("<details>")[0] ?? "")
+      .split("\n")
+      .filter((line) => /^\| \d+ \|/.test(line));
+    expect(mainRows[0]).toContain("| 12 |");
+    expect(mainRows[0]).toContain("picked by a person");
+    expect(mainRows[0]).toContain("result: not started");
+  });
+
+  it("shows no details block when there are 10 or fewer reports", () => {
+    const results: TriageReportResult[] = Array.from({ length: 5 }, (_, index) => ({
+      number: index + 1,
+      title: `report ${index + 1}`,
+      kind: "ready",
+      file: "src/foo.js",
+      severity: "other",
+      why: "Why."
+    }));
+    const section = renderTriageSection(triageEvents(results));
+    expect(section).not.toContain("<details>");
+    const rows = section.split("\n").filter((line) => /^\| \d+ \|/.test(line));
+    expect(rows).toHaveLength(5);
   });
 });
